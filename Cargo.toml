@@ -1,0 +1,37 @@
+[workspace]
+members = ["programs/*"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+# The host toolchain is pinned to Rust 1.89 for Anchor IDL generation, while
+# Solana 2.3's SBF platform tools compile programs with Rust 1.84.
+rust-version = "1.84.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+anchor-lang = { version = "=0.32.1" }
+anchor-spl = { version = "=0.32.1", features = ["associated_token", "metadata", "token", "token_2022"] }
+solana-program = "=2.3.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "warn"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+
+[profile.release.build-override]
+codegen-units = 1
+incremental = false
+opt-level = 3

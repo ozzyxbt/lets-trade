@@ -1,0 +1,30 @@
+[toolchain]
+anchor_version = "0.32.1"
+package_manager = "pnpm"
+solana_version = "2.3.0"
+
+[features]
+resolution = true
+skip-lint = false
+
+# This generated public key is a non-deployed scaffold identifier. Generate a
+# controlled local/devnet deployment keypair and run `anchor keys sync` before
+# any deploy; never treat this identifier as evidence of a deployed program.
+[programs.localnet]
+desk_settlement = "7b65PDRrqdsUuuAfcyBytzRUEVWae8kegi5Fyp1qJx6j"
+
+[programs.devnet]
+desk_settlement = "7b65PDRrqdsUuuAfcyBytzRUEVWae8kegi5Fyp1qJx6j"
+
+[provider]
+cluster = "localnet"
+wallet = ".local/keys/admin.json"
+
+[scripts]
+test = "cargo test --workspace"
+
+[test]
+startup_wait = 10000
+
+[workspace]
+types = "packages/solana-client/src/generated"

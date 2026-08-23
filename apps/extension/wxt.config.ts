@@ -1,0 +1,57 @@
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'wxt';
+
+const MARKETPLACE_MATCHES = [
+  'https://collectorcrypt.com/*',
+  'https://www.collectorcrypt.com/*',
+  'https://phygitals.com/*',
+  'https://www.phygitals.com/*',
+] as const;
+
+function originPattern(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const origin = new URL(raw).origin;
+    return `${origin}/*`;
+  } catch {
+    throw new Error(`Invalid public extension URL: ${raw}`);
+  }
+}
+
+export default defineConfig({
+  manifestVersion: 3,
+  modules: ['@wxt-dev/module-react'],
+  vite: () => ({ plugins: [tailwindcss()] }),
+  manifest: ({ mode }) => {
+    const publicOrigins = [
+      originPattern(process.env.WXT_PUBLIC_API_URL),
+      originPattern(process.env.WXT_PUBLIC_SOLANA_RPC_HTTP),
+      mode === 'development' ? 'http://127.0.0.1/*' : null,
+      mode === 'development' ? 'http://localhost/*' : null,
+    ].filter((value): value is string => value !== null);
+
+    const connectOrigins = publicOrigins.map((pattern) => pattern.slice(0, -2));
+    return {
+      name: process.env.WXT_PUBLIC_PRODUCT_NAME || 'Desk Swap',
+      description: 'Atomic Solana swaps for allowlisted vaulted collectibles.',
+      version: '0.1.0',
+      permissions: [
+        'sidePanel',
+        'storage',
+        'activeTab',
+        'scripting',
+        ...(process.env.ENABLE_BROWSER_NOTIFICATIONS === 'true'
+          ? (['notifications'] as const)
+          : []),
+      ],
+      host_permissions: [...MARKETPLACE_MATCHES, ...publicOrigins],
+      action: { default_title: 'Open Desk Swap' },
+      content_security_policy: {
+        extension_pages: `script-src 'self'; object-src 'none'; connect-src 'self' ${connectOrigins.join(' ')}`,
+      },
+      externally_connectable: undefined,
+    };
+  },
+});
+
+export { MARKETPLACE_MATCHES };

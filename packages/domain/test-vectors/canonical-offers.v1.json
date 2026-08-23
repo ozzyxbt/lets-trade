@@ -1,0 +1,136 @@
+{
+  "format": "desk-canonical-offer-v1",
+  "vectors": [
+    {
+      "name": "zero_nfts_usdc_only",
+      "envelope": {
+        "canonical": {
+          "version": 1,
+          "chain": "solana",
+          "clusterGenesisHash": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi",
+          "programId": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+          "maker": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+          "get": [
+            {
+              "type": "nft",
+              "mint": "GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            }
+          ],
+          "taker": null,
+          "give": [
+            {
+              "type": "spl_token",
+              "mint": "QWmroo4YnnMqYW3cnxWkFdaTxGD3P7vMSzwMHGbUzwF",
+              "amountBaseUnits": "72623859790382856"
+            }
+          ],
+          "expiryUnix": "2000000000",
+          "nonce": "0",
+          "salt": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "presentation": {
+          "note": "USDC-only proposal"
+        }
+      },
+      "canonicalHex": "4445534b5f4f464645520100010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303000404040404040404040404040404040404040404040404040404040404040404050505050505050505050505050505050505050505050505050505050505050500000106060606060606060606060606060606060606060606060606060606060606060807060504030201009435770000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "canonicalBase64": "REVTS19PRkZFUgEAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQECAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUAAAEGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBggHBgUEAwIBAJQ1dwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "offerHashHex": "4d9163429217d0eb220d55c05e9f0fb38132c16500ad2e13c993da6247cc551b"
+    },
+    {
+      "name": "one_nft_specific_taker_no_usdc",
+      "envelope": {
+        "canonical": {
+          "version": 1,
+          "chain": "solana",
+          "clusterGenesisHash": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi",
+          "programId": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+          "maker": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+          "get": [
+            {
+              "type": "nft",
+              "mint": "GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            }
+          ],
+          "taker": "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
+          "give": [
+            {
+              "type": "nft",
+              "mint": "YMN9Qj5jPNp7j14VPcML1B6xGgcPWVZUGLFU3Mnyfaf",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            }
+          ],
+          "expiryUnix": "2147483647",
+          "nonce": "42",
+          "salt": "abababababababababababababababababababababababababababababababab"
+        },
+        "presentation": {
+          "marketplace": "phygitals"
+        }
+      },
+      "canonicalHex": "4445534b5f4f4646455201000101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030107070707070707070707070707070707070707070707070707070707070707070404040404040404040404040404040404040404040404040404040404040404050505050505050505050505050505050505050505050505050505050505050501000808080808080808080808080808080808080808080808080808080808080808050505050505050505050505050505050505050505050505050505050505050500ffffff7f000000002a00000000000000abababababababababababababababababababababababababababababababab",
+      "canonicalBase64": "REVTS19PRkZFUgEAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQECAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQEACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQD///9/AAAAACoAAAAAAAAAq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=",
+      "offerHashHex": "449fc664e0e0486f9f31d9d8eff8513f9f221099bb0f7f74943f602488668700"
+    },
+    {
+      "name": "many_nfts_with_usdc",
+      "envelope": {
+        "canonical": {
+          "version": 1,
+          "chain": "solana",
+          "clusterGenesisHash": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi",
+          "programId": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+          "maker": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+          "get": [
+            {
+              "type": "nft",
+              "mint": "GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            }
+          ],
+          "taker": null,
+          "give": [
+            {
+              "type": "nft",
+              "mint": "cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQPizuN",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            },
+            {
+              "type": "spl_token",
+              "mint": "gBxS1f6uyyGPuW5MzGBukidSb71jdsCb5fZaoSzULE5",
+              "amountBaseUnits": "18446744073709551615"
+            },
+            {
+              "type": "nft",
+              "mint": "QWmroo4YnnMqYW3cnxWkFdaTxGD3P7vMSzwMHGbUzwF",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            },
+            {
+              "type": "nft",
+              "mint": "YMN9Qj5jPNp7j14VPcML1B6xGgcPWVZUGLFU3Mnyfaf",
+              "tokenProgram": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+              "amount": "1"
+            }
+          ],
+          "expiryUnix": "9223372036854775807",
+          "nonce": "18446744073709551615",
+          "salt": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        },
+        "presentation": {
+          "note": "交換 प्रस्ताव 🧊 — bu not imzalı yükün dışındadır",
+          "marketplace": "collector_crypt"
+        }
+      },
+      "canonicalHex": "4445534b5f4f46464552010001010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030300040404040404040404040404040404040404040404040404040404040404040405050505050505050505050505050505050505050505050505050505050505050300060606060606060606060606060606060606060606060606060606060606060605050505050505050505050505050505050505050505050505050505050505050808080808080808080808080808080808080808080808080808080808080808050505050505050505050505050505050505050505050505050505050505050509090909090909090909090909090909090909090909090909090909090909090505050505050505050505050505050505050505050505050505050505050505010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affffffffffffffffffffffffffffff7fffffffffffffffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "canonicalBase64": "REVTS19PRkZFUgEAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQECAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUDAAYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQEKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCv///////////////////3///////////wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+      "offerHashHex": "72cb7e5c8f963f8775e5339228ab526658afe46546d2f14628fff04668583d67"
+    }
+  ]
+}

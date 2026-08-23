@@ -1,0 +1,14 @@
+node_modules
+.turbo
+coverage
+dist
+target
+test-results
+.output
+.wxt
+.local
+.anchor
+test-ledger
+pnpm-lock.yaml
+Cargo.lock
+packages/solana-client/src/generated

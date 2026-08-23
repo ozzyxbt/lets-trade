@@ -1,0 +1,47 @@
+# JavaScript and build artifacts
+node_modules/
+.turbo/
+coverage/
+dist/
+test-results/
+playwright-report/
+*.tsbuildinfo
+apps/extension/.output/
+apps/extension/.wxt/
+
+# Rust, Anchor, and local validator artifacts
+target/
+.anchor/
+test-ledger/
+ledger/
+.local/
+target/deploy/*-keypair.json
+**/*-keypair.json
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
+*.secret
+
+# Database data and dumps
+postgres-data/
+*.backup
+*.dump
+*.sql
+!packages/db/migrations/**/*.sql
+
+# Packaged extension signing artifacts
+*.crx
+*.xpi
+
+# Logs and OS/editor state
+*.log
+.DS_Store
+.idea/
+.vscode/
+*.swp

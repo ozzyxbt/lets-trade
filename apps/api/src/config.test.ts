@@ -1,0 +1,27 @@
+import { describe, expect, it } from 'vitest';
+
+import { CLASSIC_SPL_TOKEN_PROGRAM_ID, loadApiRuntimeConfig } from './config.js';
+
+const environment = {
+  SOLANA_CLUSTER: 'localnet',
+  SOLANA_GENESIS_HASH: '4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi',
+  SOLANA_PROGRAM_ID: '8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR',
+  SOLANA_USDC_MINT: 'CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8',
+} satisfies NodeJS.ProcessEnv;
+
+describe('API runtime config', () => {
+  it('defaults to the only token program implemented by the V1 handler', () => {
+    expect(loadApiRuntimeConfig(environment).allowedTokenPrograms).toEqual([
+      CLASSIC_SPL_TOKEN_PROGRAM_ID,
+    ]);
+  });
+
+  it('fails startup if Token-2022 is enabled before its settlement capability ships', () => {
+    expect(() =>
+      loadApiRuntimeConfig({
+        ...environment,
+        SOLANA_ALLOWED_TOKEN_PROGRAMS: 'TokenzQdYhjkVh3gfrwWo5Qbqk1sL4u2N5Kz9p1sT2022',
+      }),
+    ).toThrow();
+  });
+});

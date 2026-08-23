@@ -1,0 +1,316 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+
+import { MemoryDeskRepository } from '@desk/db';
+import {
+  bytesToBase64,
+  encodeBase58,
+  encodeCanonicalOffer,
+  type CanonicalOfferInput,
+} from '@desk/domain';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { OfferChainValidator } from './chain-validator.js';
+import type { ApiRuntimeConfig } from './config.js';
+import { buildApiServer } from './server.js';
+import { createCanonicalOfferSignatureEnvelope } from './signature.js';
+
+const ADDRESS = [
+  '11111111111111111111111111111111',
+  '4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi',
+  '8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR',
+  'CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8',
+  'GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq',
+  'LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY',
+  'QWmroo4YnnMqYW3cnxWkFdaTxGD3P7vMSzwMHGbUzwF',
+  'US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx',
+] as const;
+
+const NOW = new Date('2026-08-24T00:00:00.000Z');
+const CHAIN_UNIX = '2000000000';
+const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+const config: ApiRuntimeConfig = {
+  cluster: 'localnet',
+  clusterGenesisHash: ADDRESS[1],
+  programId: ADDRESS[2],
+  usdcMint: ADDRESS[6],
+  allowedTokenPrograms: [TOKEN_PROGRAM],
+  maxGiveNfts: 4,
+  maxOfferTtlSeconds: 3600,
+  idempotencyTtlSeconds: 3600,
+  offerRateLimitPerIpHour: 100,
+  offerRateLimitPerMakerHour: 100,
+  offerRateLimitPerAssetHour: 100,
+  offerRateLimitPerMakerAssetHour: 100,
+  allowedOrigins: ['chrome-extension://unit-test'],
+  feeBps: 0,
+  commitment: 'confirmed',
+  finality: 'finalized',
+};
+
+const unitValidator: OfferChainValidator = {
+  async checkHealth() {
+    return true;
+  },
+  async validateForCreation() {
+    return {
+      checkedAt: NOW.toISOString(),
+      checkedSlot: '42',
+      chainUnix: CHAIN_UNIX,
+      minNonce: '0',
+      usdcDecimals: 6,
+    };
+  },
+};
+
+function signedRequest(overrides: { readonly note?: string; readonly getMint?: string } = {}) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const maker = encodeBase58(new Uint8Array(spki.subarray(spki.length - 32)));
+  const canonical: CanonicalOfferInput = {
+    version: 1,
+    chain: 'solana',
+    clusterGenesisHash: config.clusterGenesisHash,
+    programId: config.programId,
+    maker,
+    taker: null,
+    get: [
+      {
+        type: 'nft',
+        mint: overrides.getMint ?? ADDRESS[3],
+        tokenProgram: TOKEN_PROGRAM,
+        amount: '1',
+      },
+    ],
+    give: [
+      { type: 'nft', mint: ADDRESS[4], tokenProgram: TOKEN_PROGRAM, amount: '1' },
+      { type: 'spl_token', mint: config.usdcMint, amountBaseUnits: '18446744073709551615' },
+    ],
+    expiryUnix: (BigInt(CHAIN_UNIX) + 300n).toString(),
+    nonce: '0',
+    salt: '12'.repeat(32),
+  };
+  const canonicalBytes = encodeCanonicalOffer(canonical);
+  const offerSignatureEnvelope = createCanonicalOfferSignatureEnvelope(canonicalBytes);
+  const signature = sign(null, offerSignatureEnvelope, privateKey);
+  return {
+    canonicalBytes,
+    privateKey,
+    body: {
+      canonicalBytesBase64: bytesToBase64(canonicalBytes),
+      makerSignatureBase58: encodeBase58(new Uint8Array(signature)),
+      sourceAccounts: {
+        giveNfts: [{ mint: ADDRESS[4], tokenAccount: ADDRESS[7] }],
+        usdcTokenAccount: ADDRESS[0],
+      },
+      presentation: {
+        note: overrides.note ?? 'Trade proposal',
+        marketplace: 'collector_crypt' as const,
+        pageUrl: 'https://collectorcrypt.com/assets/solana/target',
+      },
+      idempotencyKey: '72f91f3c-1183-4c9e-8581-4b85a6d22bd0',
+    },
+  };
+}
+
+const servers: ReturnType<typeof buildApiServer>[] = [];
+
+function createServer(options: { readonly validator?: OfferChainValidator } = {}) {
+  const server = buildApiServer({
+    repository: new MemoryDeskRepository({ now: () => NOW }),
+    validator: options.validator ?? unitValidator,
+    config,
+    logger: false,
+    now: () => NOW,
+  });
+  servers.push(server);
+  return server;
+}
+
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => server.close()));
+});
+
+describe('Fastify API v1', () => {
+  it('serves health, readiness, and non-secret protocol config', async () => {
+    const server = createServer();
+    expect((await server.inject({ method: 'GET', url: '/health' })).json()).toEqual({
+      status: 'ok',
+    });
+    expect((await server.inject({ method: 'GET', url: '/ready' })).json()).toMatchObject({
+      status: 'ready',
+    });
+    const publicConfig = (await server.inject({ method: 'GET', url: '/v1/config' })).json();
+    expect(publicConfig).toMatchObject({ feeBps: 0, programId: config.programId });
+    expect(JSON.stringify(publicConfig)).not.toContain('DATABASE_URL');
+  });
+
+  it('publishes a signed offer idempotently and reads it by exact mint/hash', async () => {
+    const server = createServer();
+    const request = signedRequest();
+    const first = await server.inject({ method: 'POST', url: '/v1/offers', payload: request.body });
+    expect(first.statusCode).toBe(201);
+    const created = first.json<{ offerHash: string; status: string }>();
+    expect(created).toMatchObject({
+      offerHash: createHash('sha256').update(request.canonicalBytes).digest('hex'),
+      status: 'open',
+    });
+
+    const replay = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: request.body,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toEqual(first.json());
+
+    const list = await server.inject({
+      method: 'GET',
+      url: `/v1/offers?chain=solana&mint=${ADDRESS[3]}&status=open`,
+    });
+    expect(list.statusCode).toBe(200);
+    const listed = list.json<{ items: { offerHash: string; give: unknown[] }[] }>();
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]?.offerHash).toBe(created.offerHash);
+    expect(JSON.stringify(listed.items[0]?.give)).toContain('18446744073709551615');
+
+    const nearMint = await server.inject({
+      method: 'GET',
+      url: `/v1/offers?chain=solana&mint=${ADDRESS[4]}&status=open`,
+    });
+    expect(nearMint.json<{ items: unknown[] }>().items).toHaveLength(0);
+
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/v1/offers/${created.offerHash}`,
+    });
+    expect(detail.json()).toMatchObject({
+      canonicalBytesBase64: request.body.canonicalBytesBase64,
+      makerSignatureBase58: request.body.makerSignatureBase58,
+    });
+  });
+
+  it('rejects signature substitution before insertion', async () => {
+    const server = createServer();
+    const request = signedRequest();
+    const other = signedRequest();
+    const response = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: { ...request.body, makerSignatureBase58: other.body.makerSignatureBase58 },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({
+      error: { code: 'INVALID_OFFER_SIGNATURE', retryable: false, requestId: expect.any(String) },
+    });
+    const hash = createHash('sha256').update(request.canonicalBytes).digest('hex');
+    expect((await server.inject({ method: 'GET', url: `/v1/offers/${hash}` })).statusCode).toBe(
+      404,
+    );
+  });
+
+  it('rejects the legacy signature over raw canonical bytes', async () => {
+    const server = createServer();
+    const request = signedRequest();
+    const legacySignature = sign(null, Buffer.from(request.canonicalBytes), request.privateKey);
+    const response = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        makerSignatureBase58: encodeBase58(new Uint8Array(legacySignature)),
+      },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({ error: { code: 'INVALID_OFFER_SIGNATURE' } });
+  });
+
+  it('rejects non-canonical bytes, unknown fields, unsafe notes, and source mismatches', async () => {
+    const server = createServer();
+    const request = signedRequest();
+    const malformed = request.canonicalBytes.slice();
+    malformed[0] = malformed[0]! ^ 0xff;
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/v1/offers',
+          payload: { ...request.body, canonicalBytesBase64: bytesToBase64(malformed) },
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'INVALID_CANONICAL_OFFER' } });
+
+    const unsafeNote = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: { ...request.body, presentation: { note: '<img onerror=alert(1)>' } },
+    });
+    expect(unsafeNote.statusCode).toBe(400);
+    expect(unsafeNote.json()).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+
+    const untrustedPageUrl = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        presentation: {
+          marketplace: 'collector_crypt',
+          pageUrl: 'https://attacker.example/assets/target',
+        },
+      },
+    });
+    expect(untrustedPageUrl.statusCode).toBe(400);
+    expect(untrustedPageUrl.json()).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+
+    const unknownField = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: { ...request.body, economicAmount: 1 },
+    });
+    expect(unknownField.statusCode).toBe(400);
+
+    const wrongSource = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        sourceAccounts: {
+          ...request.body.sourceAccounts,
+          giveNfts: [{ mint: ADDRESS[7], tokenAccount: ADDRESS[4] }],
+        },
+      },
+    });
+    expect(wrongSource.statusCode).toBe(422);
+    expect(wrongSource.json()).toMatchObject({ error: { code: 'SOURCE_ACCOUNT_MISMATCH' } });
+  });
+
+  it('uses a standard fail-closed error envelope and exact CORS origins', async () => {
+    const unavailable: OfferChainValidator = {
+      async checkHealth() {
+        return false;
+      },
+      async validateForCreation() {
+        throw new Error('not called');
+      },
+    };
+    const server = createServer({ validator: unavailable });
+    const ready = await server.inject({ method: 'GET', url: '/ready' });
+    expect(ready.statusCode).toBe(503);
+    expect(ready.json()).toMatchObject({
+      error: { code: 'SERVICE_NOT_READY', retryable: true, details: { rpc: 'unavailable' } },
+    });
+
+    const denied = await server.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { origin: 'https://attacker.example' },
+    });
+    expect(denied.statusCode).toBe(403);
+    const allowed = await server.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { origin: 'chrome-extension://unit-test' },
+    });
+    expect(allowed.headers['access-control-allow-origin']).toBe('chrome-extension://unit-test');
+  });
+});

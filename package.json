@@ -1,0 +1,62 @@
+{
+  "name": "desk-swap",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Solana-first atomic collectible swap extension monorepo",
+  "license": "UNLICENSED",
+  "type": "module",
+  "packageManager": "pnpm@9.0.5",
+  "engines": {
+    "node": ">=22.0.0 <23",
+    "pnpm": "9.0.5"
+  },
+  "pnpm": {
+    "peerDependencyRules": {
+      "allowedVersions": {
+        "ws@7.5.13>utf-8-validate": "6.0.6"
+      }
+    }
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev --parallel",
+    "dev:api": "pnpm --filter @desk/api dev",
+    "dev:indexer": "pnpm --filter @desk/indexer dev",
+    "lint": "turbo run lint",
+    "lint:root": "eslint --max-warnings=0 eslint.config.mjs scripts",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test && pnpm test:foundation",
+    "test:e2e:extension": "pnpm --filter @desk/extension test:e2e",
+    "test:e2e:extension:chrome": "pnpm --filter @desk/extension test:e2e:chrome",
+    "test:e2e:extension:brave": "pnpm --filter @desk/extension test:e2e:brave",
+    "test:foundation": "node --test scripts/foundation-smoke.test.mjs",
+    "toolchain:check": "node scripts/check-toolchain.mjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "pnpm format:check && pnpm lint && pnpm lint:root && pnpm typecheck && pnpm test && pnpm build",
+    "clean": "turbo run clean",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:logs": "docker compose logs -f postgres",
+    "db:migrate": "pnpm --filter @desk/db db:migrate",
+    "anchor:build": "anchor build",
+    "anchor:test": "anchor test",
+    "package:extension:local": "node scripts/package-extension.mjs --target=localnet",
+    "package:extension:devnet": "node scripts/package-extension.mjs --target=devnet",
+    "cargo:fmt": "cargo fmt --all -- --check",
+    "cargo:clippy": "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.4",
+    "@playwright/test": "1.62.1",
+    "@types/node": "22.20.1",
+    "eslint": "9.39.4",
+    "globals": "16.5.0",
+    "prettier": "3.8.5",
+    "tsx": "4.23.1",
+    "turbo": "2.10.10",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.62.0",
+    "vitest": "4.1.9"
+  }
+}

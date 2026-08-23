@@ -1,0 +1,20 @@
+{
+  "name": "@desk/indexer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsx watch src/cli.ts",
+    "lint": "eslint --max-warnings=0 src",
+    "start": "node dist/cli.js",
+    "test": "vitest run src",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@desk/db": "workspace:*",
+    "@desk/domain": "workspace:*",
+    "@solana/web3.js": "1.98.4",
+    "zod": "3.25.76"
+  }
+}
