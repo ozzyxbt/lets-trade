@@ -2,7 +2,7 @@
 
 Status: **Provisional design contract**
 
-Last reviewed: 2026-08-24
+Last reviewed: 2026-08-26
 
 ## Source and evidence notice
 
@@ -12,7 +12,7 @@ This document contains no live program ID, genesis hash, USDC mint, maximum-bask
 
 ## Purpose
 
-V1 represents an off-chain maker-signed offer to receive exactly one Solana NFT in exchange for one or more maker NFTs and, optionally, maker-funded SPL USDC. Acceptance settles every leg in one transaction. The offer itself is not fully stored on-chain; deterministic receipts and maker state provide fill/cancel/replay control.
+V1 represents an off-chain maker-signed offer to receive exactly one Solana NFT in exchange for zero or more maker NFTs and, optionally, maker-funded SPL USDC. At least one maker NFT or a positive USDC leg is required. The Desk MVP composer applies a narrower product policy and requires at least one maker NFT; canonical V1 deliberately retains the USDC-only protocol form. Acceptance settles every leg in one transaction. The offer itself is not fully stored on-chain; deterministic receipts and maker state provide fill/cancel/replay control.
 
 The keywords `MUST`, `MUST NOT`, `SHOULD`, and `MAY` are normative design requirements, not implementation claims.
 
@@ -31,16 +31,17 @@ The keywords `MUST`, `MUST NOT`, `SHOULD`, and `MAY` are normative design requir
 
 1. `schema_version` is exactly `1` and `chain` is implicitly Solana through the binary domain and cluster/program binding.
 2. There is exactly one get NFT. Its amount is implicitly `1`.
-3. There are `1..N` give NFTs, bounded by the on-chain `ProtocolConfig.max_give_nfts` value measured for that deployment.
+3. There are `0..N` give NFTs, bounded by the on-chain `ProtocolConfig.max_give_nfts` value measured for that deployment.
 4. There is at most one USDC leg. When present, its amount is a positive `u64` base-unit value and the mint equals `ProtocolConfig.usdc_mint`.
-5. USDC flows only from maker to acceptor.
-6. Every NFT mint is unique; the get mint and give set are disjoint.
-7. Each NFT mint has supply `1`, decimals `0`, an allowed token program/capability, and active on-chain allowlist evidence.
-8. All public keys parse to exactly 32 bytes. Textual base58 is an API/UI representation only.
-9. `expiry_unix` must satisfy server creation policy and is valid on-chain only while `Clock.unix_timestamp < expiry_unix`.
-10. `nonce` must be at least the current maker minimum nonce at fill time.
-11. `salt` is 32 bytes from a cryptographically secure random source and must not be reused intentionally.
-12. Notes, labels, page URLs, images, marketplace names, source token accounts, advisory values, and fiat estimates are not part of the canonical bytes.
+5. At least one give NFT or the positive USDC leg is present. The all-empty maker side is invalid.
+6. USDC flows only from maker to acceptor.
+7. Every NFT mint is unique; the get mint and give set are disjoint.
+8. Each NFT mint has supply `1`, decimals `0`, an allowed token program/capability, and active on-chain allowlist evidence.
+9. All public keys parse to exactly 32 bytes. Textual base58 is an API/UI representation only.
+10. `expiry_unix` must satisfy server creation policy and is valid on-chain only while `Clock.unix_timestamp < expiry_unix`.
+11. `nonce` must be at least the current maker minimum nonce at fill time.
+12. `salt` is 32 bytes from a cryptographically secure random source and must not be reused intentionally.
+13. Notes, labels, page URLs, images, marketplace names, source token accounts, advisory values, and fiat estimates are not part of the canonical bytes.
 
 ## Canonical binary encoding
 
@@ -72,7 +73,7 @@ The decoder MUST reject:
 
 - a wrong tag or version;
 - any presence flag other than `0` or `1`;
-- a zero give count, a count above on-chain policy, or truncated entries;
+- a give count above on-chain policy, truncated entries, or a zero give count without a present positive USDC leg;
 - duplicate or cross-side mints;
 - present USDC with amount zero;
 - invalid public keys, integer overflow, underflow, or trailing bytes;
@@ -277,6 +278,7 @@ Numeric error codes must be derived from the compiled IDL; this document does no
 
 Golden vectors must cover zero/one optional fields and invalid boundaries, including:
 
+- the protocol-valid USDC-only form and rejection of an all-empty maker side;
 - one and many give NFTs;
 - absent/present taker;
 - absent/present USDC and maximum `u64`;

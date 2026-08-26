@@ -22,7 +22,7 @@ No live marketplace selectors or endpoints, Solana program IDs, cluster addresse
 - V1 is Solana-only.
 - The supported browsing surfaces are Collector Crypt and Phygitals asset pages. Both require independent, evidence-backed adapters.
 - A visitor MUST be able to view offers for the exact page mint without connecting a wallet.
-- An offer requests exactly one target NFT. The maker gives one or more allowlisted NFTs and MAY add one SPL USDC leg.
+- An offer requests exactly one target NFT. Canonical V1 can represent zero or more maker NFTs plus an optional SPL USDC leg, but at least one maker-side NFT or a positive USDC leg is required. The Desk MVP composer MUST require at least one allowlisted maker NFT and MAY add USDC; it does not expose cash-only offer creation.
 - Only the current owner of the requested target NFT may accept. A specifically addressed taker must also match that owner.
 - All NFT and USDC legs MUST settle in one Solana transaction, all-or-nothing. Partial fills are forbidden.
 - V1 protocol fees MUST be zero on every path. A dormant future fee field MAY exist, but V1 MUST NOT transfer or collect a fee.
@@ -34,7 +34,8 @@ No live marketplace selectors or endpoints, Solana program IDs, cluster addresse
 ## Economic and protocol invariants
 
 - `get` contains exactly one NFT with amount `1`.
-- `give` contains `1..N` NFTs and at most one positive USDC leg. In V1, USDC flows only from maker to target owner.
+- At the protocol boundary, `give` contains `0..N` NFTs and at most one positive USDC leg; zero NFTs is valid only when the positive USDC leg is present. In V1, USDC flows only from maker to target owner.
+- At the Desk MVP product boundary, the offer composer requires `1..N` NFTs and MAY add the positive USDC leg. This UI policy does not narrow or version the canonical V1 wire format.
 - A mint cannot appear twice or on both sides of an offer.
 - NFT mint accounts must have `supply = 1` and `decimals = 0`.
 - Token quantities cross TypeScript boundaries as decimal strings or `bigint`, never JavaScript `number`.
@@ -78,6 +79,7 @@ The allowlist is enforced on-chain using a verified collection entry or an exact
 - Collector Crypt and Phygitals MUST have separate route rules, selectors, payload decoders, evidence enums, and sanitized fixtures.
 - Resolution requires an exact allowed host, a recognized asset route, consistent canonical/structured evidence, a valid Solana public key, an existing mint account, and supported allowlist capability.
 - Conflicting candidates, missing evidence, unsupported variants, or site drift produce `unresolved` or `unsupported`; the implementation MUST NOT guess.
+- Marketplace-native offers MAY later be displayed as external, read-only references when their source, asset identity, terms, observation time, and destination link are independently verified. They MUST be labeled as external and MUST NOT be represented as Desk-signed or Desk-settleable offers without a dedicated protocol integration.
 - Limited production host/route evidence was observed on 2026-08-24: Collector Crypt at `collectorcrypt.com` with exact assets under `/assets/solana/<mint>`, and Phygitals at `www.phygitals.com` with cards under `/card/<slug>` and matching Next.js hydration data. No DOM selector or resolver API was established, and the observed Phygitals `CORE_NFT`/historical `CNFT` samples are detect/display-only. See [adapter-maintenance.md](./adapter-maintenance.md) for the exact evidence limits.
 
 ## Operational scope
@@ -97,7 +99,7 @@ The system includes:
 
 - Physical custody, shipment, grading, redemption, or fulfillment.
 - EVM, Base, cross-chain settlement, or EVM libraries.
-- Fiat, custodial or embedded wallets, backend private-key signing, gToken/Forge Pay, mobile, order books, gacha, or social feeds.
+- Fiat, custodial or embedded wallets, backend private-key signing, gToken/Forge Pay, mobile, operating a Desk-owned order book, gacha, or social feeds. A future external marketplace-offer view remains read-only and source-attributed.
 - Programmable or compressed NFT settlement before a dedicated protocol design.
 - Guaranteed valuations, guaranteed execution, or marketplace partnership claims.
 - Mainnet deployment as part of the MVP.
@@ -138,7 +140,8 @@ These are evidence gaps, not permission to invent defaults:
 4. Confirm whether to keep the provisional safe local/devnet default—an unmistakably labeled “Test USDC”—or use actual Circle devnet USDC after its mint is independently verified. This remains a user/source-spec choice, not a silent deployment fact.
 5. Record program ID, genesis hash, USDC mint, deploy slot, and admin/upgrade authority only after an actual deployment and verification.
 6. Define the organization-specific authority owner, incident contacts, RPC provider, finality policy, retention policy, and privacy/legal review owners.
-7. Resolve the brief's internal offer-shape conflict: its top-level success text requires `1..N` give NFTs, while its detailed invariant and golden-vector requirement permit zero give NFTs when positive USDC is present. The current encoder/program allow the USDC-only form, while the provisional normative text above requires at least one NFT; economic activation remains blocked until one rule is selected and applied consistently.
+
+The offer-shape conflict is resolved provisionally by [A11](./adr/A11-protocol-usdc-only-ui-policy.md): canonical V1 retains its USDC-only capability, while the Desk MVP composer requires at least one maker NFT. Reconcile this layered decision if the missing authoritative specification says otherwise.
 
 ## Related decisions
 
@@ -152,3 +155,4 @@ These are evidence gaps, not permission to invent defaults:
 - [A8: owner-bound open offers](./adr/A8-owner-bound-open-offers.md)
 - [A9: on-chain expiry clock](./adr/A9-onchain-expiry-clock.md)
 - [A10: compact signature and reviewed v0/ALT](./adr/A10-compact-signature-v0-alt.md)
+- [A11: protocol USDC-only capability and MVP composer policy](./adr/A11-protocol-usdc-only-ui-policy.md)
