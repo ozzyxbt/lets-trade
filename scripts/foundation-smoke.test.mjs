@@ -91,6 +91,9 @@ test('CI keeps install, quality, audit, and secret-scan gates', async () => {
     'cargo audit',
     'solanafoundation/anchor:v0.32.1',
     'gitleaks/gitleaks-action@v2',
+    'apps/extension/.output/',
+    'include-hidden-files: true',
+    'if-no-files-found: error',
   ]) {
     assert.ok(workflow.includes(requiredGate), `CI must include ${requiredGate}`);
   }

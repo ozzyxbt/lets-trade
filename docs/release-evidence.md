@@ -10,7 +10,7 @@ they are not deployment evidence and do not make the project release-ready.
 
 | Gate                                | Command or scope                                                                    | Recorded result                                                                                                                                                                                                                      |
 | ----------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Frozen JavaScript install           | `pnpm install --frozen-lockfile`                                                    | Passed for all 11 workspace projects using a reachable package mirror with lockfile integrity enforced. The official-registry GitHub run remains pending until after push.                                                           |
+| Frozen JavaScript install           | `pnpm install --frozen-lockfile`                                                    | Passed for all 11 workspace projects locally with lockfile integrity enforced and again against the official registry in [GitHub Actions run 32928506930](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930).            |
 | Formatting                          | `pnpm format:check`; `cargo fmt --all -- --check`                                   | Passed.                                                                                                                                                                                                                              |
 | Workspace lint                      | All 10 workspace lint gates                                                         | Passed.                                                                                                                                                                                                                              |
 | Workspace type safety               | All 10 workspace typecheck gates                                                    | Passed.                                                                                                                                                                                                                              |
@@ -21,6 +21,7 @@ they are not deployment evidence and do not make the project release-ready.
 | Local extension package             | `pnpm package:extension:local`                                                      | Policy gate passed and produced `apps/extension/.output/deskextension-0.1.0-chrome.zip`; SHA-256 `253b46fc3cbf04f54cffca7a3cda9318ac2f3be091e0e23ed4736943c375c357`.                                                                 |
 | Rust static and unit gates          | Locked Rust formatting, Clippy with warnings denied, workspace tests, and IDL check | Formatting, Clippy, and IDL check passed; 20/20 Rust tests passed.                                                                                                                                                                   |
 | Reproducible Anchor build           | Two clean builds using official `solanafoundation/anchor:v0.32.1`                   | Both builds passed and produced byte-identical program, IDL, and generated TypeScript outputs.                                                                                                                                       |
+| GitHub CI                           | Push run `32928506930`                                                              | All four jobs passed: JavaScript/PostgreSQL/package/audit, unpacked Chrome E2E, Anchor/Rust audit, and secret scan. Its non-fatal hidden-directory artifact warning led to the upload-policy fix in this checkpoint.                 |
 
 The 186 normal-run JavaScript tests break down as follows:
 
@@ -64,8 +65,9 @@ artifacts and not proof that the scaffold program ID was deployed.
   incomplete.
 - There is no devnet deployment, `verify:devnet` result, explorer transaction,
   or deployment-backed release artifact.
-- The local frozen install used a reachable package mirror. GitHub Actions using
-  the official package registry is to be rerun after the checkpoint is pushed.
+- The local frozen install used a reachable package mirror. The linked GitHub
+  Actions run repeated the frozen install and production audit against the
+  official package registry.
 - The Git repository root is `desk-swap`, its private origin is
   `ozzyxbt/desk-swap`, and `.github/workflows/ci.yml` is discoverable from that
   root. Workflow placement is not release evidence.

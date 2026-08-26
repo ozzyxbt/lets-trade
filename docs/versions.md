@@ -40,7 +40,8 @@ Both deterministic dependency inputs exist:
 - `pnpm-lock.yaml` uses lockfile format `9.0`. All 11 workspace projects are
   installed, and `pnpm install --frozen-lockfile` completed successfully using a
   reachable package mirror with lockfile integrity enforced. The
-  official-registry GitHub CI run is to be repeated after push.
+  official-registry install and audit passed in
+  [GitHub Actions run 32928506930](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930).
 - `Cargo.lock` is present. Workspace-local Cargo successfully parsed it with
   `cargo metadata --locked --no-deps --format-version 1`.
 

@@ -167,5 +167,5 @@ results establish reproducibility for the tested tree, not release readiness.
 `desk-swap` is the actual Git repository root and is published privately at
 `ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
 The local frozen install used a reachable package mirror; the official-registry
-GitHub workflow is to be rerun after this checkpoint is pushed. Do not infer
-release readiness from workflow discovery alone.
+[GitHub workflow run](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930)
+also passed. Do not infer release readiness from workflow success alone.
