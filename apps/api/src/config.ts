@@ -18,7 +18,11 @@ export const ApiRuntimeConfigSchema = z
     // The current onchain transfer handler rejects Token-2022. Expanding this
     // tuple requires a coordinated program capability release and audit.
     allowedTokenPrograms: z.tuple([z.literal(CLASSIC_SPL_TOKEN_PROGRAM_ID)]),
-    maxGiveNfts: z.number().int().min(0).max(64),
+    // Native Agave 2.3.0 evidence for the exact P0 v0/ALT transaction shows
+    // N=2 at 1,143 bytes and N=3 at 1,258 bytes (> Solana's 1,232-byte packet
+    // limit). A later protocol/client redesign needs new retained evidence
+    // before this deployment boundary may increase.
+    maxGiveNfts: z.number().int().min(1).max(2),
     maxOfferTtlSeconds: z.number().int().positive().max(31_536_000),
     idempotencyTtlSeconds: z.number().int().positive().max(604_800).default(86_400),
     offerRateLimitPerIpHour: z.number().int().positive().max(100_000).default(120),
@@ -52,7 +56,7 @@ export function loadApiRuntimeConfig(environment: NodeJS.ProcessEnv): ApiRuntime
       .split(',')
       .map((value) => value.trim())
       .filter((value) => value.length > 0),
-    maxGiveNfts: PositiveIntegerStringSchema.parse(environment.MAX_GIVE_NFTS ?? '4'),
+    maxGiveNfts: PositiveIntegerStringSchema.parse(environment.MAX_GIVE_NFTS ?? '2'),
     maxOfferTtlSeconds: PositiveIntegerStringSchema.parse(
       environment.MAX_OFFER_TTL_SECONDS ?? '259200',
     ),

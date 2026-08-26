@@ -8,10 +8,15 @@ import {
   encodeCanonicalOffer,
   type CanonicalOffer,
 } from '@desk/domain';
-import { PublicKey } from '@solana/web3.js';
+import {
+  AllowlistKind,
+  assertOfferCreationAtomicFillLookupSnapshot,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+} from '@desk/solana-client';
+import { AddressLookupTableAccount, AddressLookupTableProgram, PublicKey } from '@solana/web3.js';
 import { z } from 'zod';
 
-import type { SourceAccounts } from './schemas.js';
+import type { LookupTableSnapshot, SourceAccounts } from './schemas.js';
 
 const CLASSIC_SPL_CAPABILITY = 1;
 const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
@@ -19,6 +24,7 @@ const METADATA_PROGRAM_ID = 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s';
 const METADATA_V1_KEY = 4;
 const NON_FUNGIBLE_TOKEN_STANDARD = 0;
 const NON_FUNGIBLE_EDITION_TOKEN_STANDARD = 3;
+const MAX_COHERENT_SNAPSHOT_ATTEMPTS = 3;
 
 export type OfferChainValidation = {
   readonly checkedAt: string;
@@ -31,6 +37,8 @@ export type OfferChainValidation = {
 export type OfferChainValidationInput = {
   readonly offer: CanonicalOffer;
   readonly sourceAccounts: SourceAccounts;
+  /** Required by the create-offer API; optional for legacy direct validator fixtures. */
+  readonly lookupTable?: LookupTableSnapshot;
 };
 
 export class OfferChainValidationError extends Error {
@@ -292,6 +300,11 @@ type AllowlistCandidate = {
   readonly bump: number;
 };
 
+type ValidatedAllowlistSelection = Readonly<{
+  kind: AllowlistKind;
+  key: string;
+}>;
+
 type NftMetadataRecord = {
   readonly mint: string;
   readonly collectionMint: string | null;
@@ -356,7 +369,13 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
       );
       const program = accounts.value[0];
       const config = accounts.value[1];
-      if (program === null || program === undefined || !program.executable || config == null) {
+      if (
+        program === null ||
+        program === undefined ||
+        !program.executable ||
+        program.owner !== BPF_LOADER_UPGRADEABLE_PROGRAM_ID.toBase58() ||
+        config == null
+      ) {
         return false;
       }
       this.#validateProtocolConfig(config, configPda.bump);
@@ -419,56 +438,76 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
       );
     }
 
+    const initialFloorRaw = await this.#rpc('getSlot', [{ commitment: 'finalized' }]);
+    let snapshotFloor = z.number().int().nonnegative().safe().parse(initialFloorRaw);
     const nftLegs = [input.offer.get[0], ...input.offer.give.filter((leg) => leg.type === 'nft')];
-    const metadata = await this.#loadAndValidateMetadata(nftLegs);
-    const metadataByMint = new Map(metadata.records.map((record) => [record.mint, record]));
-    const control = await this.#loadAndValidateControlAccounts(
-      input,
-      metadataByMint,
-      metadata.slot,
-    );
-    const sourceValidation = await this.#validateEconomicAccounts(
-      input,
-      Math.max(metadata.slot, control.slot),
-    );
-    const finalizedSlotRaw = await this.#rpc('getSlot', [
-      {
-        commitment: 'finalized',
-        minContextSlot: Math.max(metadata.slot, control.slot, sourceValidation.slot),
-      },
-    ]);
-    const finalizedSlot = z.number().int().nonnegative().safe().parse(finalizedSlotRaw);
-    const blockTimeRaw = await this.#rpc('getBlockTime', [finalizedSlot]);
-    const blockTime = z.number().int().safe().nullable().parse(blockTimeRaw);
-    if (blockTime === null) {
-      throw new OfferChainValidationError(
-        'CHAIN_CLOCK_UNAVAILABLE',
-        'Finalized chain time is temporarily unavailable.',
-        true,
+
+    for (let attempt = 0; attempt < MAX_COHERENT_SNAPSHOT_ATTEMPTS; attempt += 1) {
+      const metadata = await this.#loadAndValidateMetadata(nftLegs, snapshotFloor);
+      const metadataByMint = new Map(metadata.records.map((record) => [record.mint, record]));
+      const control = await this.#loadAndValidateControlAccounts(
+        input,
+        metadataByMint,
+        metadata.slot,
       );
-    }
-    return {
-      checkedAt: this.#now().toISOString(),
-      checkedSlot: Math.max(
+      const sourceValidation = await this.#validateEconomicAccounts(input, control.slot);
+      if (input.lookupTable !== undefined) {
+        await this.#assertDeterministicLookupTable(
+          { ...input, lookupTable: input.lookupTable },
+          control.allowlistByMint,
+        );
+      }
+      const lookupValidation =
+        input.lookupTable === undefined
+          ? null
+          : await this.#validateLookupTable(input.lookupTable, sourceValidation.slot);
+      const observedSlots = [
         metadata.slot,
         control.slot,
         sourceValidation.slot,
-        finalizedSlot,
-      ).toString(),
-      chainUnix: blockTime.toString(),
-      minNonce: control.minNonce,
-      usdcDecimals: sourceValidation.usdcDecimals,
-    };
+        ...(lookupValidation === null ? [] : [lookupValidation.slot]),
+      ];
+      const snapshotSlot = observedSlots[0]!;
+      if (
+        snapshotSlot >= snapshotFloor &&
+        observedSlots.every((observedSlot) => observedSlot === snapshotSlot)
+      ) {
+        const blockTimeRaw = await this.#rpc('getBlockTime', [snapshotSlot]);
+        const blockTime = z.number().int().safe().nullable().parse(blockTimeRaw);
+        if (blockTime === null) {
+          throw new OfferChainValidationError(
+            'CHAIN_CLOCK_UNAVAILABLE',
+            'Finalized chain time is temporarily unavailable.',
+            true,
+          );
+        }
+        return {
+          checkedAt: this.#now().toISOString(),
+          checkedSlot: snapshotSlot.toString(),
+          chainUnix: blockTime.toString(),
+          minNonce: control.minNonce,
+          usdcDecimals: sourceValidation.usdcDecimals,
+        };
+      }
+      snapshotFloor = Math.max(snapshotFloor, ...observedSlots);
+    }
+
+    throw new OfferChainValidationError(
+      'CHAIN_SNAPSHOT_UNAVAILABLE',
+      'Finalized account state advanced during validation; retry a coherent snapshot.',
+      true,
+    );
   }
 
   async #loadAndValidateMetadata(
     nftLegs: readonly { readonly mint: string }[],
+    minContextSlot: number,
   ): Promise<{ readonly slot: number; readonly records: readonly NftMetadataRecord[] }> {
     const metadataAddresses = nftLegs.map(({ mint }) => this.#metadataAddress(mint));
     const raw = RawMultipleAccountsSchema.parse(
       await this.#rpc('getMultipleAccounts', [
         metadataAddresses,
-        { encoding: 'base64', commitment: 'finalized' },
+        { encoding: 'base64', commitment: 'finalized', minContextSlot },
       ]),
     );
     if (
@@ -492,7 +531,11 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
     input: OfferChainValidationInput,
     metadataByMint: ReadonlyMap<string, NftMetadataRecord>,
     minContextSlot: number,
-  ): Promise<{ readonly slot: number; readonly minNonce: string }> {
+  ): Promise<{
+    readonly slot: number;
+    readonly minNonce: string;
+    readonly allowlistByMint: ReadonlyMap<string, ValidatedAllowlistSelection>;
+  }> {
     const configPda = this.#derivePda([Buffer.from('config')]);
     const makerPda = this.#derivePda([
       Buffer.from('maker'),
@@ -522,6 +565,7 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
       }
     }
     const addresses = [
+      this.#programId,
       configPda.address,
       makerPda.address,
       fillReceiptPda.address,
@@ -540,8 +584,20 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
         'Control account response length did not match the request.',
       );
     }
-    const config = raw.value[0];
-    const maker = raw.value[1];
+    const program = raw.value[0];
+    const config = raw.value[1];
+    const maker = raw.value[2];
+    if (
+      program === null ||
+      program === undefined ||
+      !program.executable ||
+      program.owner !== BPF_LOADER_UPGRADEABLE_PROGRAM_ID.toBase58()
+    ) {
+      throw new OfferChainValidationError(
+        'PROGRAM_NOT_EXECUTABLE',
+        'The configured settlement program is not an executable upgradeable-loader program.',
+      );
+    }
     if (config === null || config === undefined || maker === null || maker === undefined) {
       throw new OfferChainValidationError(
         'CHAIN_ACCOUNT_MISSING',
@@ -550,13 +606,13 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
     }
     this.#validateProtocolConfig(config, configPda.bump);
     const minNonce = this.#validateMakerState(maker, input.offer.maker, makerPda.bump);
-    const fillReceipt = raw.value[2];
-    const cancelReceipt = raw.value[3];
+    const fillReceipt = raw.value[3];
+    const cancelReceipt = raw.value[4];
     this.#assertReceiptAbsent(fillReceipt, 'fill');
     this.#assertReceiptAbsent(cancelReceipt, 'cancel');
 
-    const candidateAccounts = raw.value.slice(4);
-    const allowlistedMints = new Set<string>();
+    const candidateAccounts = raw.value.slice(5);
+    const allowlistByMint = new Map<string, ValidatedAllowlistSelection>();
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]!;
       const account = candidateAccounts[index];
@@ -583,20 +639,94 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
           continue;
         }
       }
-      allowlistedMints.add(candidate.mint);
+      const existing = allowlistByMint.get(candidate.mint);
+      if (
+        existing === undefined ||
+        (candidate.kind === 1 && existing.kind !== AllowlistKind.Mint)
+      ) {
+        allowlistByMint.set(candidate.mint, {
+          kind: candidate.kind === 1 ? AllowlistKind.Mint : AllowlistKind.VerifiedCollection,
+          key: candidate.key,
+        });
+      }
     }
     for (const mint of new Set([
       input.offer.get[0].mint,
       ...input.offer.give.filter((leg) => leg.type === 'nft').map((leg) => leg.mint),
     ])) {
-      if (!allowlistedMints.has(mint)) {
+      if (!allowlistByMint.has(mint)) {
         throw new OfferChainValidationError(
           'ASSET_NOT_ALLOWLISTED',
           `Asset ${mint} has no active classic-SPL onchain allowlist entry.`,
         );
       }
     }
-    return { slot: raw.context.slot, minNonce };
+    return { slot: raw.context.slot, minNonce, allowlistByMint };
+  }
+
+  async #assertDeterministicLookupTable(
+    input: OfferChainValidationInput & { readonly lookupTable: LookupTableSnapshot },
+    allowlistByMint: ReadonlyMap<string, ValidatedAllowlistSelection>,
+  ): Promise<void> {
+    const sourceByMint = new Map(
+      input.sourceAccounts.giveNfts.map((source) => [source.mint, source.tokenAccount] as const),
+    );
+    if (sourceByMint.size !== input.sourceAccounts.giveNfts.length) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'Maker lookup sources contain a duplicate mint.',
+      );
+    }
+    const targetAllowlist = allowlistByMint.get(input.offer.get[0].mint);
+    if (targetAllowlist === undefined) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'Target NFT has no deterministic allowlist selection.',
+      );
+    }
+    const giveNfts = input.offer.give
+      .filter((leg) => leg.type === 'nft')
+      .map((leg) => {
+        const source = sourceByMint.get(leg.mint);
+        const allowlist = allowlistByMint.get(leg.mint);
+        if (source === undefined || allowlist === undefined) {
+          throw new OfferChainValidationError(
+            'ADDRESS_LOOKUP_INVALID',
+            `Maker NFT ${leg.mint} has no deterministic source or allowlist selection.`,
+          );
+        }
+        return { source, mint: leg.mint, allowlist };
+      });
+    const usdcLeg = input.offer.give.find((leg) => leg.type === 'spl_token');
+    const usdc = (() => {
+      if (usdcLeg === undefined) return undefined;
+      if (input.sourceAccounts.usdcTokenAccount === undefined) {
+        throw new OfferChainValidationError(
+          'ADDRESS_LOOKUP_INVALID',
+          'Maker USDC lookup source is missing.',
+        );
+      }
+      return {
+        source: input.sourceAccounts.usdcTokenAccount,
+        mint: usdcLeg.mint,
+      };
+    })();
+    try {
+      await assertOfferCreationAtomicFillLookupSnapshot(input.lookupTable, {
+        programId: this.#programId,
+        expectedClusterGenesisHash: this.#clusterGenesisHash,
+        canonicalOffer: encodeCanonicalOffer(input.offer),
+        targetNftAllowlist: targetAllowlist,
+        giveNfts,
+        ...(usdc === undefined ? {} : { usdc }),
+      });
+    } catch (error) {
+      if (error instanceof OfferChainValidationError) throw error;
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'Lookup table contents do not match the deterministic offer role set.',
+      );
+    }
   }
 
   async #validateEconomicAccounts(
@@ -698,6 +828,74 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
       );
     }
     return { slot: accounts.context.slot, usdcDecimals };
+  }
+
+  async #validateLookupTable(
+    snapshot: LookupTableSnapshot,
+    minContextSlot: number,
+  ): Promise<{ readonly slot: number }> {
+    const response = RawMultipleAccountsSchema.parse(
+      await this.#rpc('getMultipleAccounts', [
+        [snapshot.address],
+        { encoding: 'base64', commitment: 'finalized', minContextSlot },
+      ]),
+    );
+    const raw = response.value[0];
+    if (response.value.length !== 1 || raw === null || raw === undefined) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_NOT_READY',
+        'The reviewed Address Lookup Table is not available at finalized commitment.',
+        true,
+      );
+    }
+    if (
+      raw.executable ||
+      raw.owner !== AddressLookupTableProgram.programId.toBase58() ||
+      snapshot.addresses.length > 256
+    ) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'The reviewed account is not a valid Address Lookup Table.',
+      );
+    }
+
+    let table: AddressLookupTableAccount;
+    try {
+      table = new AddressLookupTableAccount({
+        key: new PublicKey(snapshot.address),
+        state: AddressLookupTableAccount.deserialize(base64ToBytes(raw.data[0])),
+      });
+    } catch {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'The Address Lookup Table account data is malformed.',
+      );
+    }
+    if (!table.isActive() || table.state.authority !== undefined) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'Offer publication requires an active, frozen Address Lookup Table.',
+      );
+    }
+    if (response.context.slot <= table.state.lastExtendedSlot) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_NOT_READY',
+        'The Address Lookup Table has not activated in a later finalized slot.',
+        true,
+      );
+    }
+    const actual = table.state.addresses.map((address) => address.toBase58());
+    if (
+      actual.length !== snapshot.addresses.length ||
+      actual.some((address, index) => address !== snapshot.addresses[index]) ||
+      new Set(actual).size !== actual.length
+    ) {
+      throw new OfferChainValidationError(
+        'ADDRESS_LOOKUP_INVALID',
+        'Finalized Address Lookup Table contents differ from the submitted ordered snapshot.',
+      );
+    }
+    return { slot: response.context.slot };
   }
 
   #configuredUsdcDecimals(account: z.infer<typeof ParsedAccountSchema>): number {

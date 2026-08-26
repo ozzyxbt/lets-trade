@@ -144,6 +144,27 @@ const OfferPresentationSchema = z
   .strict()
   .superRefine(validateMarketplacePageUrl);
 
+export const LookupTableSnapshotSchema = z
+  .object({
+    address: SolanaAddressSchema,
+    addresses: z.array(SolanaAddressSchema).min(1).max(256),
+  })
+  .strict()
+  .superRefine((snapshot, context) => {
+    const seen = new Set<string>();
+    for (let index = 0; index < snapshot.addresses.length; index += 1) {
+      const address = snapshot.addresses[index]!;
+      if (seen.has(address)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['addresses', index],
+          message: 'Lookup table addresses must be unique and retain exact order',
+        });
+      }
+      seen.add(address);
+    }
+  });
+
 export const OfferListItemSchema = z
   .object({
     offerHash: OfferHashSchema,
@@ -176,6 +197,7 @@ export const OfferDetailResponseSchema = OfferListItemSchema.extend({
       usdcTokenAccount: SolanaAddressSchema.optional(),
     })
     .strict(),
+  lookupTable: LookupTableSnapshotSchema.nullable(),
 }).strict();
 
 export const CreateOfferRequestSchema = z
@@ -190,6 +212,7 @@ export const CreateOfferRequestSchema = z
         usdcTokenAccount: SolanaAddressSchema.optional(),
       })
       .strict(),
+    lookupTable: LookupTableSnapshotSchema,
     presentation: z
       .object({
         note: OfferNoteSchema.optional(),

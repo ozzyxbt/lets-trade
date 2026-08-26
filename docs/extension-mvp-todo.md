@@ -1,0 +1,86 @@
+# Extension MVP TODO
+
+Status: current working-tree checkpoint, 2026-08-27. A checked item means the
+named implementation or narrowly scoped local evidence exists; it does not mean
+the extension is release-ready or deployed.
+
+## Product boundary
+
+- Canonical V1 retains the protocol-valid USDC-only offer form.
+- The Desk composer intentionally requires 1–2 maker NFTs and allows optional
+  maker-funded USDC. Marketplace-native cash offers may later appear as
+  external, read-only records; they do not change Desk settlement semantics.
+- Economic actions stay disabled until the P0 signing and end-to-end blockers
+  below are complete.
+
+## P0 — safe local economic flow
+
+- [x] Resolve supported Collector Crypt and Phygitals routes/mints with
+      adapter-specific evidence and safe failure.
+- [x] Render wallet-disconnected, read-only offer, inbox, cancellation-review,
+      and owned-asset surfaces.
+- [x] Build canonical composer drafts with exact decimal-to-`u64` conversion,
+      chain-time expiry, CSPRNG salt, bounded note, deterministic ordering, and
+      the 1–2 NFT plus optional USDC product rule.
+- [x] Run finalized preflight for program/config, fee `0`, pause state, maker
+      state, receipts, allowlist/capability, metadata, ownership, delegation,
+      balances, destinations, expiry, and configured USDC.
+- [x] Plan exact per-offer ALT create/extend/freeze steps, authenticate the
+      frozen finalized snapshot, persist the offer-table binding in the API,
+      and reject mismatched or mutable tables.
+- [x] Retain disposable native-local evidence for nine exact frozen ALT
+      lifecycles and the current local `max_give_nfts = 2` candidate. See the
+      [sanitized localnet summary](../packages/localnet-p0/evidence/localnet-p0-summary.json).
+- [x] Persist extension-private, exact-bound reviewed workflows with a 24-hour
+      usability cap, prepare/simulate/sign/send phase ordering, single-flight
+      claims, expiry, ambiguity handling, interruption recovery, context
+      rechecks, and terminal idempotency.
+- [x] Establish canonical/program, API/database, Solana-client, and indexer
+      foundations for offer validation and chain-derived lifecycle projection.
+- [ ] Implement a separately authenticated Desk-controlled wallet transport
+      that never crosses the marketplace page world, then satisfy
+      [ADR A12](adr/A12-trusted-wallet-transport.md) before enabling any wallet
+      call.
+- [ ] Complete the signed maker flow in the UI: connect through the trusted
+      transport, approve assets, create/extend/freeze the ALT, sign the exact
+      offer envelope, publish idempotently, and recover safely after each step.
+- [ ] Complete the signed accept flow in the UI: refresh finalized state, build
+      and review the exact v0 transaction, simulate, sign the same bytes, send
+      once, and reconcile finality.
+- [ ] Complete exact-offer and nonce-based cancellation UI, optional approval
+      cleanup, simulation, signing, finality, and recovery.
+- [ ] Pass a real extension-path browser-wallet/local-validator E2E covering
+      create, ALT lifecycle, publish, accept, cancel, failure recovery, and
+      indexer convergence. The existing native harness is not this browser E2E.
+
+## P1 — verified devnet demo
+
+- [ ] Deploy and verify the exact program/config/authority/allowlist build on
+      devnet; record genesis, program data, slots, artifact correlation, and
+      whether the configured fungible mint is Circle devnet USDC or Test USDC.
+- [ ] Run the authenticated real-wallet create/accept/cancel flow against
+      devnet with decoded review, simulation, finalized receipts and balance
+      deltas, and indexer convergence.
+- [ ] Finish WebSocket ingestion, finalized backfill/reconciliation, durable
+      cursors, lag handling, and configured RPC-provider failover.
+- [ ] Retain Chrome and Brave package-policy/E2E results, manifest and bundle
+      scans, reproducible artifact hashes, database migration evidence, and
+      secret/dependency checks for the exact candidate build.
+- [ ] Complete adapter fixture review and dated read-only smoke checks for every
+      supported marketplace route before a shared demo.
+
+## P2 — post-MVP breadth and operations
+
+- [ ] Show marketplace-native Collector Crypt and Phygitals offers as clearly
+      labeled external/read-only data without implying Desk settlement,
+      custody, or marketplace affiliation.
+- [ ] Add advisory valuation/ranking only with source and freshness labels,
+      graceful missing data, and no fair-value guarantee.
+- [ ] Evaluate additional token capabilities such as pNFT, cNFT, or Token-2022
+      only through an explicit capability matrix, new protocol review where
+      required, and measured transaction limits.
+- [ ] Add production-grade abuse controls, privacy-reviewed telemetry,
+      monitoring/SLOs, backup/restore and pause drills, and authority governance.
+- [ ] Treat any mainnet proposal as a separate audited readiness decision with
+      reconciled authoritative specifications, deployment evidence, and matched
+      source/program/package artifacts.

@@ -11,9 +11,13 @@ const environment = {
 
 describe('API runtime config', () => {
   it('defaults to the only token program implemented by the V1 handler', () => {
-    expect(loadApiRuntimeConfig(environment).allowedTokenPrograms).toEqual([
-      CLASSIC_SPL_TOKEN_PROGRAM_ID,
-    ]);
+    const config = loadApiRuntimeConfig(environment);
+    expect(config.allowedTokenPrograms).toEqual([CLASSIC_SPL_TOKEN_PROGRAM_ID]);
+    expect(config.maxGiveNfts).toBe(2);
+  });
+
+  it('fails startup above the retained P0 packet-safe basket bound', () => {
+    expect(() => loadApiRuntimeConfig({ ...environment, MAX_GIVE_NFTS: '3' })).toThrow();
   });
 
   it('fails startup if Token-2022 is enabled before its settlement capability ships', () => {

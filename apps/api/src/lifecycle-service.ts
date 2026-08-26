@@ -213,14 +213,25 @@ export class LifecycleService {
     const offer = await this.#repository.getOffer(offerHash);
     if (offer === null) this.#offerNotFound();
     const target = await this.#repository.getAsset(offer.getMint);
-    if (
-      target?.owner !== request.signer ||
-      (offer.taker !== null && offer.taker !== request.signer)
-    ) {
+    if (offer.taker !== null && offer.taker !== request.signer) {
+      throw new ApiError({
+        code: 'NOT_CURRENT_TARGET_OWNER',
+        message: 'Only the taker named by this offer may report its fill attempt.',
+        statusCode: 403,
+      });
+    }
+    let exactFinalizedSettlementTaker: string | null = null;
+    if (target?.owner !== request.signer && offer.settlementTxSignature === request.txSignature) {
+      exactFinalizedSettlementTaker = await this.#repository.getFinalizedSettlementTaker(
+        offerHash,
+        request.txSignature,
+      );
+    }
+    if (target?.owner !== request.signer && exactFinalizedSettlementTaker !== request.signer) {
       throw new ApiError({
         code: 'NOT_CURRENT_TARGET_OWNER',
         message:
-          'Only the indexed current target owner authorized by the offer may report a fill attempt.',
+          'Only the indexed current target owner or the taker proven by this exact finalized settlement may report a fill attempt.',
         statusCode: 403,
       });
     }

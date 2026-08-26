@@ -1,4 +1,4 @@
-import { bytesToBase64, encodeCanonicalOffer } from '@desk/domain';
+import { bytesToBase64, encodeBase58, encodeCanonicalOffer } from '@desk/domain';
 import {
   AddressLookupTableInstruction,
   AddressLookupTableProgram,
@@ -8,10 +8,17 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   ADDRESS_LOOKUP_TABLE_EXTEND_CHUNK_SIZE,
+  clearAddressLookupTableLifecycleSubmission,
+  createAddressLookupTableLifecycleState,
   deriveAtomicFillMakerKnownLookupAddresses,
+  deserializeFrozenAddressLookupTableLifecyclePlan,
   loadFrozenAddressLookupTableForSigning,
   loadReviewedAddressLookupTable,
+  parseAddressLookupTableLifecycleState,
   planFrozenAddressLookupTableLifecycle,
+  reconcileAddressLookupTableLifecycle,
+  recordAddressLookupTableLifecycleSubmission,
+  serializeFrozenAddressLookupTableLifecyclePlan,
 } from './alt.js';
 import { AllowlistKind, CLASSIC_TOKEN_PROGRAM_ID } from './constants.js';
 import { buildAtomicFillInstructionSequence } from './instructions.js';
@@ -174,6 +181,210 @@ describe('deterministic ALT lifecycle planning', () => {
       planFrozenAddressLookupTableLifecycle({
         ...base,
         makerKnownAddresses: Array.from({ length: 257 }, (_, index) => key(index)),
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+  });
+
+  it('round-trips a JSON plan and rejects a tampered deterministic table address', () => {
+    const plan = planFrozenAddressLookupTableLifecycle({
+      authority: AUTHORITY,
+      payer: MAKER,
+      recentSlot: 123n,
+      makerKnownAddresses: [key(100), key(101)],
+    });
+    const serialized = serializeFrozenAddressLookupTableLifecyclePlan(plan);
+    const restored = deserializeFrozenAddressLookupTableLifecyclePlan(
+      JSON.parse(JSON.stringify(serialized)),
+    );
+    expect(restored.tableAddress.equals(plan.tableAddress)).toBe(true);
+    expect(restored.steps.map((step) => step.kind)).toEqual(['create', 'extend', 'freeze']);
+    expect(() =>
+      deserializeFrozenAddressLookupTableLifecyclePlan({
+        ...serialized,
+        tableAddress: key(99).toBase58(),
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+  });
+
+  it('reconciles finalized create/extend/freeze/activation and survives in-flight recovery', () => {
+    const addresses = Array.from({ length: 25 }, (_, index) => key(index + 100));
+    const plan = planFrozenAddressLookupTableLifecycle({
+      authority: AUTHORITY,
+      payer: MAKER,
+      recentSlot: 123n,
+      makerKnownAddresses: addresses,
+    });
+    const signature = (seed: number) => encodeBase58(Uint8Array.from({ length: 64 }, () => seed));
+    let state = createAddressLookupTableLifecycleState(plan);
+
+    let result = reconcileAddressLookupTableLifecycle(state, {
+      kind: 'missing',
+      observedSlot: 130,
+    });
+    expect(result.action).toMatchObject({ kind: 'submit_step', stepIndex: 0 });
+    state = recordAddressLookupTableLifecycleSubmission(result.state, {
+      stepIndex: 0,
+      signature: signature(1),
+      submittedAtSlot: 131,
+    });
+    expect(parseAddressLookupTableLifecycleState(state)).toEqual(state);
+    result = reconcileAddressLookupTableLifecycle(state, {
+      kind: 'missing',
+      observedSlot: 131,
+    });
+    expect(result.action).toMatchObject({
+      kind: 'wait_for_finalization',
+      signature: signature(1),
+    });
+    expect(result.state.lastObservedSlot).toBe(131);
+    expect(parseAddressLookupTableLifecycleState(result.state)).toEqual(result.state);
+    expect(
+      parseAddressLookupTableLifecycleState({ ...result.state, lastObservedSlot: 132 })
+        .lastObservedSlot,
+    ).toBe(132);
+
+    result = reconcileAddressLookupTableLifecycle(result.state, {
+      kind: 'present',
+      observedSlot: 132,
+      tableAddress: plan.tableAddress.toBase58(),
+      addresses: [],
+      authority: AUTHORITY.toBase58(),
+      active: true,
+      lastExtendedSlot: 123,
+      lastExtendedSlotStartIndex: 0,
+    });
+    expect(result.action).toMatchObject({ kind: 'submit_step', stepIndex: 1 });
+    state = recordAddressLookupTableLifecycleSubmission(result.state, {
+      stepIndex: 1,
+      signature: signature(2),
+      submittedAtSlot: 132,
+    });
+    result = reconcileAddressLookupTableLifecycle(state, {
+      kind: 'present',
+      observedSlot: 140,
+      tableAddress: plan.tableAddress.toBase58(),
+      addresses: addresses.slice(0, 20).map((address) => address.toBase58()),
+      authority: AUTHORITY.toBase58(),
+      active: true,
+      lastExtendedSlot: 139,
+      lastExtendedSlotStartIndex: 0,
+    });
+    expect(result.action).toMatchObject({ kind: 'submit_step', stepIndex: 2 });
+
+    result = reconcileAddressLookupTableLifecycle(result.state, {
+      kind: 'present',
+      observedSlot: 150,
+      tableAddress: plan.tableAddress.toBase58(),
+      addresses: addresses.map((address) => address.toBase58()),
+      authority: AUTHORITY.toBase58(),
+      active: true,
+      lastExtendedSlot: 149,
+      lastExtendedSlotStartIndex: 20,
+    });
+    expect(result.action).toMatchObject({ kind: 'submit_step', stepIndex: 3 });
+
+    result = reconcileAddressLookupTableLifecycle(result.state, {
+      kind: 'present',
+      observedSlot: 150,
+      tableAddress: plan.tableAddress.toBase58(),
+      addresses: addresses.map((address) => address.toBase58()),
+      authority: null,
+      active: true,
+      lastExtendedSlot: 150,
+      lastExtendedSlotStartIndex: 20,
+    });
+    expect(result.action).toEqual({
+      kind: 'wait_for_activation',
+      lastExtendedSlot: 150,
+      observedSlot: 150,
+    });
+    result = reconcileAddressLookupTableLifecycle(result.state, {
+      kind: 'present',
+      observedSlot: 151,
+      tableAddress: plan.tableAddress.toBase58(),
+      addresses: addresses.map((address) => address.toBase58()),
+      authority: null,
+      active: true,
+      lastExtendedSlot: 150,
+      lastExtendedSlotStartIndex: 20,
+    });
+    expect(result.action.kind).toBe('ready');
+    expect(result.state.status).toBe('ready');
+
+    const pending = recordAddressLookupTableLifecycleSubmission(
+      reconcileAddressLookupTableLifecycle(createAddressLookupTableLifecycleState(plan), {
+        kind: 'missing',
+        observedSlot: 130,
+      }).state,
+      { stepIndex: 0, signature: signature(3), submittedAtSlot: 130 },
+    );
+    expect(clearAddressLookupTableLifecycleSubmission(pending, signature(3)).inFlight).toBeNull();
+  });
+
+  it('fails closed on non-prefix contents, premature freeze, and out-of-order submissions', () => {
+    const addresses = [key(100), key(101)];
+    const plan = planFrozenAddressLookupTableLifecycle({
+      authority: AUTHORITY,
+      payer: MAKER,
+      recentSlot: 123n,
+      makerKnownAddresses: addresses,
+    });
+    const state = reconcileAddressLookupTableLifecycle(
+      createAddressLookupTableLifecycleState(plan),
+      { kind: 'missing', observedSlot: 130 },
+    ).state;
+    expect(() =>
+      recordAddressLookupTableLifecycleSubmission(state, {
+        stepIndex: 1,
+        signature: encodeBase58(new Uint8Array(64).fill(1)),
+        submittedAtSlot: 130,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+    expect(() =>
+      reconcileAddressLookupTableLifecycle(state, {
+        kind: 'present',
+        observedSlot: 131,
+        tableAddress: plan.tableAddress.toBase58(),
+        addresses: [key(100), key(102)].map((address) => address.toBase58()),
+        authority: AUTHORITY.toBase58(),
+        active: true,
+        lastExtendedSlot: 130,
+        lastExtendedSlotStartIndex: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+    expect(() =>
+      reconcileAddressLookupTableLifecycle(state, {
+        kind: 'present',
+        observedSlot: 131,
+        tableAddress: plan.tableAddress.toBase58(),
+        addresses: [],
+        authority: null,
+        active: true,
+        lastExtendedSlot: 123,
+        lastExtendedSlotStartIndex: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+
+    expect(() =>
+      parseAddressLookupTableLifecycleState({
+        ...state,
+        status: 'freeze_required',
+        observedAddressCount: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+    expect(() =>
+      parseAddressLookupTableLifecycleState({
+        ...state,
+        status: 'ready',
+        observedAddressCount: addresses.length,
+        observedFrozen: false,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
+    expect(() =>
+      parseAddressLookupTableLifecycleState({
+        ...state,
+        status: 'waiting_for_finalization',
+        inFlight: null,
       }),
     ).toThrowError(expect.objectContaining({ code: 'ADDRESS_LOOKUP_MISMATCH' }));
   });

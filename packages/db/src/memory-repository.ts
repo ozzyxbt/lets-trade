@@ -64,6 +64,10 @@ function cloneOffer(offer: StoredOffer): StoredOffer {
     canonicalBytes: cloneBytes(offer.canonicalBytes),
     makerSignature: cloneBytes(offer.makerSignature),
     salt: cloneBytes(offer.salt),
+    lookupTable:
+      offer.lookupTable === null
+        ? null
+        : { address: offer.lookupTable.address, addresses: [...offer.lookupTable.addresses] },
     giveNfts: offer.giveNfts.map((leg) => ({ ...leg })),
     usdc: offer.usdc === null ? null : { ...offer.usdc },
   };
@@ -195,6 +199,7 @@ export class MemoryDeskRepository implements DeskRepository {
         existingOffer ??
         cloneOffer({
           ...input,
+          lookupTable: input.lookupTable ?? null,
           createdAt: input.createdAt ?? nowIso,
           updatedAt: input.updatedAt ?? nowIso,
         });
@@ -264,6 +269,25 @@ export class MemoryDeskRepository implements DeskRepository {
   public async getOffer(offerHash: string): Promise<StoredOffer | null> {
     const offer = this.#offers.get(offerHash);
     return offer === undefined ? null : cloneOffer(offer);
+  }
+
+  public async getFinalizedSettlementTaker(
+    offerHash: string,
+    txSignature: string,
+  ): Promise<string | null> {
+    for (const { event } of this.#events.values()) {
+      if (
+        event.kind === 'offer_settled_v1' &&
+        event.offerHash === offerHash &&
+        event.txSignature === txSignature &&
+        event.commitment === 'finalized' &&
+        event.programIdVerified &&
+        event.fillReceiptVerified
+      ) {
+        return event.taker;
+      }
+    }
+    return null;
   }
 
   public async listOffers(query: ListOffersQuery): Promise<OfferPage> {

@@ -2,13 +2,17 @@
 
 Status: **Provisional design contract**
 
-Last reviewed: 2026-08-26
+Last reviewed: 2026-08-27
 
 ## Source and evidence notice
 
 The build brief identifies `/opt/data/forge/EXTENSION_MVP_SPEC.md` as authoritative. That file is missing, so this contract is derived only from the brief and is provisional. Reconcile the wire format and all invariants with the source specification before treating V1 as frozen.
 
-This document contains no live program ID, genesis hash, USDC mint, maximum-basket benchmark, deployed account, or release evidence. Values shown as symbolic names are resolved from verified cluster configuration.
+This document contains no live program ID, genesis hash, USDC mint, deployed
+account, or release evidence. The explicitly labeled native-local measurements
+below are from one disposable candidate run, not a devnet deployment or a
+production basket limit. Values shown as symbolic names are resolved from
+verified cluster configuration.
 
 ## Purpose
 
@@ -136,7 +140,7 @@ The note is limited and rendered as untrusted plain text. It does not affect byt
 8. Publish canonical bytes, signature, source accounts, separate presentation data, and a stable idempotency key.
 9. The API re-decodes/re-encodes, verifies signature/domain/policy/allowlist/ownership/delegation, then inserts or returns the existing hash-equivalent result.
 
-If approval succeeds but publishing fails, recovery storage may contain only public offer material, approval transaction signature, and idempotency state. It must not contain a seed phrase, private key, or wallet provider object.
+If approval succeeds but publishing fails, the post-confirmation publish-recovery record may contain only the public offer material, approval transaction signature, and idempotency state needed for that publish attempt. Separately, extension-private interruption recovery may temporarily retain an exact-bound reviewed command/message or signed transaction under threat-model E-07. Neither record may contain a seed phrase, private key, wallet provider object, raw DOM, or unrelated browsing data.
 
 ## Fill transaction
 
@@ -160,32 +164,52 @@ strengthening this binding.
 
 ### Versioned transaction and lookup-table checkpoint
 
-The current deterministic size fixture models a worst-case open offer with
-optional USDC present, two compute-budget instructions, an idempotent ATA-create
-instruction for every destination, and one ALT containing only addresses known
-when the offer is created. It deliberately leaves the taker signer, the taker's
-current get-NFT source, and taker-owned destinations out of that table.
+#### Disposable native-local candidate
 
-| Give NFTs | Canonical bytes | Instructions | ALT addresses | v0 wire bytes | 1232-byte packet |
-| --------: | --------------: | -----------: | ------------: | ------------: | :--------------- |
-|         1 |             328 |            7 |            20 |           996 | fits             |
-|         2 |             392 |            8 |            24 |          1111 | fits             |
-|         3 |             456 |            9 |            28 |          1226 | fits by 6 bytes  |
-|         4 |             520 |           10 |            32 |          1341 | too large        |
-|         5 |             584 |           11 |            36 |          1456 | too large        |
-|         6 |             648 |           12 |            40 |          1571 | too large        |
-|         7 |             712 |           13 |            44 |          1686 | too large        |
-|         8 |             776 |           14 |            48 |          1801 | too large        |
+The native harness builds the exact taker-bound v0 settlement shape with Test
+USDC, two compute-budget instructions, every destination ATA initially absent,
+and one exact frozen finalized ALT per offer. Each packet-safe N uses an isolated
+disposable taker. It repeats native simulation three times and submits only a
+repeatedly successful transaction for finalized execution.
 
-These are deterministic serialization measurements, not validator compute-unit
-evidence and not a safe `max_give_nfts` decision. The repository can build and
-verify an unsigned v0 transaction against an exact, active, single-table
-snapshot. It now deterministically plans separate create/extend/freeze steps and
-authenticates a frozen, activated table from finalized RPC state against its full
-reviewed contents. It does not submit or confirm those lifecycle transactions,
-persist/recover the plan, rotate/deactivate/close tables, or invoke a wallet via
-the required one-shot boundary. Economic extension actions therefore remain
-disabled. See [ADR A10](adr/A10-compact-signature-v0-alt.md).
+| Give NFTs | Wire bytes | Accounts | Native simulation CU | Finalized CU | Outcome                                                                    |
+| --------: | ---------: | -------: | -------------------- | -----------: | -------------------------------------------------------------------------- |
+|         1 |       1028 |       28 | 139,872 × 3          |      139,872 | Success                                                                    |
+|         2 |       1143 |       33 | 188,640 × 3          |      188,640 | Success                                                                    |
+|         3 |       1258 |       38 | Not run              |      Not run | Rejected by the 1232-byte transport limit before simulation/program/config |
+|         4 |       1373 |       43 | Not run              |      Not run | Rejected by the 1232-byte transport limit before simulation/program/config |
+
+This exact run therefore recommends `max_give_nfts = 2` only for the disposable
+native-local P0 candidate. It does not set a devnet, production, or deployed
+limit. The sanitized record is
+[`packages/localnet-p0/evidence/localnet-p0-summary.json`](../packages/localnet-p0/evidence/localnet-p0-summary.json);
+the full machine report, keys, addresses, signatures, and logs remain ignored.
+
+#### Superseded open-offer serialization model
+
+The older deterministic fixture modeled an open offer whose ALT held only
+maker-known addresses. It deliberately excluded the future taker signer, the
+taker's current get-NFT source, and taker-owned destinations. That model measured
+996, 1111, 1226, and 1341 wire bytes for N=1..4 respectively. Its N=3 result fit
+by only six bytes, but it was neither a provisioned native execution nor a safe
+configuration decision. The taker-bound native boundary above supersedes it for
+the current P0 candidate.
+
+The repository now implements deterministic create/20-address-extend/freeze
+planning, serializable finalized reconciliation, extension-private exact-byte
+workflow recovery with a 24-hour usability cap, and frozen-table RPC
+authentication against the full reviewed snapshot. The API persists the exact offer-table binding and revalidates it at
+finalized commitment. The native harness finalized nine exact per-offer table
+lifecycles and verified lifecycle state after validator restart; no shared union
+table was used.
+
+Those facts do not prove a browser-wallet ALT lifecycle. The marketplace
+`MAIN` world is not an authentication boundary, so neither a persistent bridge
+nor a one-shot provider call is allowed. Economic extension actions remain
+fail-closed until the separately authenticated signer transport in
+[ADR A12](adr/A12-trusted-wallet-transport.md), the remaining lifecycle UI, and
+a real browser-wallet/local-validator E2E exist. See
+[ADR A10](adr/A10-compact-signature-v0-alt.md).
 
 Before a wallet prompt, the client:
 

@@ -110,6 +110,10 @@ async function validFixture(signatureMode: 'compact' | 'legacy' = 'compact'): Pr
       giveNfts: [{ mint: address(4), tokenAccount: address(6) }],
       usdcTokenAccount: address(7),
     },
+    lookupTable: {
+      address: address(8),
+      addresses: [address(9)],
+    },
   } satisfies OfferDetailResponse;
   return { detail, config, targetMint };
 }

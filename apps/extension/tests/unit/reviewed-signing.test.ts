@@ -1,4 +1,4 @@
-import { bytesToBase64, encodeCanonicalOffer } from '@desk/domain';
+import { base64ToBytes, bytesToBase64, encodeCanonicalOffer } from '@desk/domain';
 import {
   AllowlistKind,
   buildAtomicFillInstructionSequence,
@@ -10,10 +10,12 @@ import {
 import {
   AddressLookupTableAccount,
   AddressLookupTableProgram,
+  ComputeBudgetProgram,
   Keypair,
   PublicKey,
-  SystemProgram,
-  Transaction,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from '@solana/web3.js';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -73,84 +75,10 @@ function altRpcResponse(input: {
   );
 }
 
-function selfDescribedCommand(action: 'delegation' | 'atomic_fill' = 'delegation') {
-  const payer = Keypair.generate();
-  const targetMint = key(4);
-  const program = key(2);
-  const instruction = SystemProgram.transfer({
-    fromPubkey: payer.publicKey,
-    toPubkey: key(30),
-    lamports: 1,
-  });
-  const transaction = new Transaction({
-    feePayer: payer.publicKey,
-    recentBlockhash: blockhash,
-  }).add(instruction);
-  const canonicalOffer = encodeCanonicalOffer({
-    version: 1,
-    chain: 'solana',
-    clusterGenesisHash: key(1).toBase58(),
-    programId: program.toBase58(),
-    maker: key(3).toBase58(),
-    taker: payer.publicKey.toBase58(),
-    get: [
-      {
-        type: 'nft',
-        mint: targetMint.toBase58(),
-        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID.toBase58(),
-        amount: '1',
-      },
-    ],
-    give: [{ type: 'spl_token', mint: key(5).toBase58(), amountBaseUnits: '1' }],
-    expiryUnix: '2000000000',
-    nonce: '7',
-    salt: 'ab'.repeat(32),
-  });
-  return {
-    payer,
-    command: {
-      type: 'SIGN_REVIEWED_TRANSACTION' as const,
-      tabId: 7,
-      routeKey: 'https://collectorcrypt.com/assets/solana/example',
-      targetMint: targetMint.toBase58(),
-      walletId: 'legacy:phantom',
-      address: payer.publicKey.toBase58(),
-      chain: 'solana:localnet' as const,
-      transactionBase64: bytesToBase64(
-        transaction.serialize({ requireAllSignatures: false, verifySignatures: false }),
-      ),
-      transactionKind: 'legacy' as const,
-      timeoutMs: 60_000,
-      review: {
-        action,
-        payer: payer.publicKey.toBase58(),
-        recentBlockhash: blockhash,
-        instructions: [
-          {
-            programId: instruction.programId.toBase58(),
-            accounts: instruction.keys.map((account) => ({
-              pubkey: account.pubkey.toBase58(),
-              isSigner: account.isSigner,
-              isWritable: account.isWritable,
-            })),
-            dataBase64: bytesToBase64(new Uint8Array(instruction.data)),
-          },
-        ],
-        ...(action === 'atomic_fill'
-          ? {
-              atomicFill: {
-                programId: program.toBase58(),
-                canonicalOfferBase64: bytesToBase64(canonicalOffer),
-                makerSignatureBase64: bytesToBase64(new Uint8Array(64).fill(9)),
-              },
-            }
-          : {}),
-      },
-    },
-  };
-}
-
-async function versionedAtomicCommand(tableKey = key(80)) {
+async function versionedAtomicCommand(
+  tableKey = key(80),
+  computeBudgetInstructions: readonly TransactionInstruction[] = [],
+) {
   const payer = Keypair.generate();
   const targetMint = key(4);
   const giveMint = key(6);
@@ -190,6 +118,7 @@ async function versionedAtomicCommand(tableKey = key(80)) {
     expectedClusterGenesisHash: cluster,
     canonicalOffer,
     makerSignature,
+    computeBudgetInstructions,
     accounts: {
       taker: payer.publicKey,
       getNft: {
@@ -236,12 +165,14 @@ async function versionedAtomicCommand(tableKey = key(80)) {
   });
   return {
     addresses,
+    payer,
     command: {
       type: 'SIGN_REVIEWED_TRANSACTION' as const,
       tabId: 7,
+      origin: 'https://collectorcrypt.com',
       routeKey: 'https://collectorcrypt.com/assets/solana/example',
       targetMint: targetMint.toBase58(),
-      walletId: 'standard:test',
+      walletId: 'standard:phantom' as const,
       address: payer.publicKey.toBase58(),
       chain: 'solana:localnet' as const,
       transactionBase64: bytesToBase64(built.serializedTransaction),
@@ -251,6 +182,10 @@ async function versionedAtomicCommand(tableKey = key(80)) {
         action: 'atomic_fill' as const,
         payer: payer.publicKey.toBase58(),
         recentBlockhash: blockhash,
+        expectedClusterGenesisHash: cluster.toBase58(),
+        programId: program.toBase58(),
+        canonicalOfferBase64: bytesToBase64(canonicalOffer),
+        makerSignatureBase64: bytesToBase64(makerSignature),
         instructions: instructions.map((instruction) => ({
           programId: instruction.programId.toBase58(),
           accounts: instruction.keys.map((accountMeta) => ({
@@ -260,11 +195,82 @@ async function versionedAtomicCommand(tableKey = key(80)) {
           })),
           dataBase64: bytesToBase64(new Uint8Array(instruction.data)),
         })),
-        atomicFill: {
-          programId: program.toBase58(),
-          canonicalOfferBase64: bytesToBase64(canonicalOffer),
-          makerSignatureBase64: bytesToBase64(makerSignature),
+        lookupTable: {
+          address: tableKey.toBase58(),
+          addresses: addresses.map((address) => address.toBase58()),
         },
+      },
+    },
+  };
+}
+
+async function rebuildAtomicCommandWithFillSubstitution(
+  fixture: Awaited<ReturnType<typeof versionedAtomicCommand>>,
+  accountIndex: number,
+) {
+  const command = fixture.command;
+  const instructions = command.review.instructions.map(
+    (instruction) =>
+      new TransactionInstruction({
+        programId: new PublicKey(instruction.programId),
+        keys: instruction.accounts.map((account) => ({
+          pubkey: new PublicKey(account.pubkey),
+          isSigner: account.isSigner,
+          isWritable: account.isWritable,
+        })),
+        data: base64ToBytes(instruction.dataBase64) as TransactionInstruction['data'],
+      }),
+  );
+  const fill = instructions.at(-1)!;
+  const substituted = new TransactionInstruction({
+    programId: fill.programId,
+    keys: fill.keys.map((account, index) =>
+      index === accountIndex ? { ...account, pubkey: key(100 + accountIndex) } : { ...account },
+    ),
+    data: fill.data,
+  });
+  instructions[instructions.length - 1] = substituted;
+
+  const canonicalOffer = base64ToBytes(command.review.canonicalOfferBase64);
+  const addresses = deriveAtomicFillMakerKnownLookupAddresses({
+    payer: fixture.payer.publicKey,
+    instructions,
+    canonicalOffer,
+  });
+  const tableKey = new PublicKey(command.review.lookupTable.address);
+  const table = new AddressLookupTableAccount({
+    key: tableKey,
+    state: {
+      deactivationSlot: activeDeactivationSlot,
+      lastExtendedSlot: 10,
+      lastExtendedSlotStartIndex: 0,
+      addresses,
+    },
+  });
+  const transaction = new VersionedTransaction(
+    new TransactionMessage({
+      payerKey: fixture.payer.publicKey,
+      recentBlockhash: command.review.recentBlockhash,
+      instructions,
+    }).compileToV0Message([table]),
+  );
+
+  return {
+    addresses,
+    command: {
+      ...command,
+      transactionBase64: bytesToBase64(transaction.serialize()),
+      review: {
+        ...command.review,
+        instructions: instructions.map((instruction) => ({
+          programId: instruction.programId.toBase58(),
+          accounts: instruction.keys.map((account) => ({
+            pubkey: account.pubkey.toBase58(),
+            isSigner: account.isSigner,
+            isWritable: account.isWritable,
+          })),
+          dataBase64: bytesToBase64(new Uint8Array(instruction.data)),
+        })),
         lookupTable: {
           address: tableKey.toBase58(),
           addresses: addresses.map((address) => address.toBase58()),
@@ -275,45 +281,116 @@ async function versionedAtomicCommand(tableKey = key(80)) {
 }
 
 describe('reviewed wallet transaction gate', () => {
-  it('keeps non-fill actions disabled until each has semantic validation', async () => {
-    const { command } = selfDescribedCommand();
-    await expect(validateReviewedTransactionCommand(command)).rejects.toThrow(
-      /only enables semantic validation for atomic fills/,
-    );
+  it.each(['create_prep', 'alt_lifecycle'] as const)(
+    'rejects expired maker %s before transaction/RPC side effects',
+    async (action) => {
+      const { command } = await versionedAtomicCommand();
+      const maker = key(3).toBase58();
+      const commonReview = {
+        payer: maker,
+        recentBlockhash: command.review.recentBlockhash,
+        expectedClusterGenesisHash: command.review.expectedClusterGenesisHash,
+        programId: command.review.programId,
+        canonicalOfferBase64: command.review.canonicalOfferBase64,
+      };
+      const reviewed =
+        action === 'create_prep'
+          ? {
+              ...commonReview,
+              action,
+              makerStateExists: false,
+              giveNfts: [{ source: key(21).toBase58(), mint: key(6).toBase58() }],
+            }
+          : {
+              ...commonReview,
+              action,
+              targetNftAllowlist: { kind: 1 as const, key: key(4).toBase58() },
+              giveNfts: [
+                {
+                  source: key(21).toBase58(),
+                  mint: key(6).toBase58(),
+                  allowlist: { kind: 1 as const, key: key(6).toBase58() },
+                },
+              ],
+              plan: {
+                version: 1 as const,
+                tableAddress: key(80).toBase58(),
+                authority: maker,
+                payer: maker,
+                recentSlot: '50',
+                addresses: [key(81).toBase58()],
+              },
+              stepIndex: 0,
+            };
+      const fetchMock = vi.fn<typeof fetch>();
+      await expect(
+        validateReviewedTransactionCommand(
+          {
+            ...command,
+            address: maker,
+            review: reviewed,
+          },
+          2_000_000_000n,
+          { rpcUrl: 'http://127.0.0.1:8899', fetch: fetchMock },
+        ),
+      ).rejects.toMatchObject({ code: 'OFFER_EXPIRED' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects an unrecognized action instead of trusting self-description', async () => {
+    const { command } = await versionedAtomicCommand();
+    await expect(
+      validateReviewedTransactionCommand({
+        ...command,
+        review: { ...command.review, action: 'delegation' },
+      }),
+    ).rejects.toThrow(/Invalid discriminator/);
   });
 
-  it('rejects a self-described transfer presented as an atomic fill', async () => {
-    const { command } = selfDescribedCommand('atomic_fill');
-    await expect(validateReviewedTransactionCommand(command, 1_900_000_000n)).rejects.toThrow(
-      /Fill transaction is incomplete/,
-    );
+  it('rejects the wrong reviewed signer before an atomic-fill RPC call', async () => {
+    const { command } = await versionedAtomicCommand();
+    const fetchMock = vi.fn<typeof fetch>();
+    await expect(
+      validateReviewedTransactionCommand(
+        { ...command, address: key(91).toBase58() },
+        1_900_000_000n,
+        { rpcUrl: 'http://127.0.0.1:8899', fetch: fetchMock },
+      ),
+    ).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('rejects bytes signed before the exact atomic review gate', async () => {
-    const { command, payer } = selfDescribedCommand('atomic_fill');
-    const signed = Transaction.from(
-      Uint8Array.from(atob(command.transactionBase64), (character) => character.charCodeAt(0)),
+    const fixture = await versionedAtomicCommand();
+    const signed = VersionedTransaction.deserialize(
+      Uint8Array.from(atob(fixture.command.transactionBase64), (character) =>
+        character.charCodeAt(0),
+      ),
     );
-    signed.partialSign(payer);
+    signed.sign([fixture.payer]);
     await expect(
       validateReviewedTransactionCommand(
-        { ...command, transactionBase64: bytesToBase64(signed.serialize()) },
+        { ...fixture.command, transactionBase64: bytesToBase64(signed.serialize()) },
         1_900_000_000n,
+        {
+          rpcUrl: 'http://127.0.0.1:8899',
+          fetch: vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(altRpcResponse({ addresses: fixture.addresses })),
+        },
       ),
-    ).rejects.toThrow(/only accepts unsigned transactions/);
+    ).rejects.toThrow(/unsigned transaction before reviewed wallet signing/);
   });
 
   it('rejects versioned review without an authenticated ALT snapshot and RPC', async () => {
-    const { command } = selfDescribedCommand('atomic_fill');
-    await expect(
-      validateReviewedTransactionCommand(
-        { ...command, transactionKind: 'versioned' },
-        1_900_000_000n,
-      ),
-    ).rejects.toMatchObject({
-      code: 'ADDRESS_LOOKUP_REQUIRED',
-      message: expect.stringMatching(/complete lookup snapshot and configured RPC/),
-    });
+    const { command } = await versionedAtomicCommand();
+    await expect(validateReviewedTransactionCommand(command, 1_900_000_000n)).rejects.toMatchObject(
+      {
+        code: 'ADDRESS_LOOKUP_REQUIRED',
+        message: expect.stringMatching(/complete frozen lookup snapshot and configured RPC/),
+      },
+    );
   });
 
   it('authenticates a frozen activated ALT and exact resolved v0 intent', async () => {
@@ -329,6 +406,71 @@ describe('reviewed wallet transaction gate', () => {
       action: 'atomic_fill',
       walletPayload: { transactionKind: 'versioned' },
     });
+  });
+
+  it.each([
+    ['fixed control role', 0],
+    ['target destination', 12],
+    ['give destination', 17],
+  ] as const)(
+    'rejects a self-consistent rebuilt v0/review with a substituted %s before prompt or send',
+    async (_label, accountIndex) => {
+      const adversarial = await rebuildAtomicCommandWithFillSubstitution(
+        await versionedAtomicCommand(),
+        accountIndex,
+      );
+      const prompt = vi.fn();
+      const send = vi.fn();
+      const guardedExecution = async () => {
+        await validateReviewedTransactionCommand(adversarial.command, 1_900_000_000n, {
+          rpcUrl: 'http://127.0.0.1:8899',
+          fetch: vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(altRpcResponse({ addresses: adversarial.addresses })),
+        });
+        await prompt();
+        await send();
+      };
+
+      await expect(guardedExecution()).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
+      expect(prompt).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects nonzero compute-unit price and limits above 1,400,000 at the signing boundary', async () => {
+    for (const instruction of [
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1 }),
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_001 }),
+    ]) {
+      const fixture = await versionedAtomicCommand(key(80), [instruction]);
+      const fetchMock = vi.fn<typeof fetch>();
+      await expect(
+        validateReviewedTransactionCommand(fixture.command, 1_900_000_000n, {
+          rpcUrl: 'http://127.0.0.1:8899',
+          fetch: fetchMock,
+        }),
+      ).rejects.toMatchObject({
+        code: 'INTENT_MISMATCH',
+        message: expect.stringMatching(/compute unit|priority fees/i),
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('allows a zero compute-unit price and the exact 1,400,000 CU ceiling', async () => {
+    const fixture = await versionedAtomicCommand(key(80), [
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 0 }),
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ]);
+    await expect(
+      validateReviewedTransactionCommand(fixture.command, 1_900_000_000n, {
+        rpcUrl: 'http://127.0.0.1:8899',
+        fetch: vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(altRpcResponse({ addresses: fixture.addresses })),
+      }),
+    ).resolves.toMatchObject({ action: 'atomic_fill' });
   });
 
   it('rejects mutable, same-slot, and content-raced lookup tables', async () => {

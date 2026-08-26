@@ -69,6 +69,7 @@ export interface DeskRepository {
   ): Promise<CreateOfferResult>;
   bindCreateOfferReplay(binding: CreateOfferReplayBinding): Promise<CreateOfferResult | null>;
   getOffer(offerHash: string): Promise<StoredOffer | null>;
+  getFinalizedSettlementTaker(offerHash: string, txSignature: string): Promise<string | null>;
   listOffers(query: ListOffersQuery): Promise<OfferPage>;
   listInbox(query: ListInboxQuery): Promise<OfferPage>;
   getAsset(mint: string): Promise<StoredAsset | null>;

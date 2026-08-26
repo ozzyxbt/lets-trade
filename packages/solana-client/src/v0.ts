@@ -11,6 +11,7 @@ import {
 import { SolanaClientError } from './errors.js';
 import { assertAtomicFillInstructionSequence } from './instructions.js';
 import {
+  validateSignedReviewedTransaction,
   validateUnsignedReviewedTransaction,
   type DecodedTransactionIntent,
   type ReviewedUnsignedTransaction,
@@ -296,6 +297,40 @@ export async function validateUnsignedV0AtomicFillTransaction(
     throw new SolanaClientError('INTENT_MISMATCH', 'Expected a version-0 transaction.');
   }
 
+  await assertAtomicFillInstructionSequence(decoded.instructions, reviewed);
+  return decoded;
+}
+
+/** Post-wallet accept gate: exact reviewed v0/ALT intent plus every required signature present. */
+export async function validateSignedV0AtomicFillTransaction(
+  serializedSignedTransaction: Uint8Array,
+  reviewed: ReviewedUnsignedTransaction & AtomicFillReview,
+  lookupTable: ReviewedAddressLookupTable,
+): Promise<DecodedTransactionIntent> {
+  assertAddressLookupTableSnapshot(lookupTable);
+  if (serializedSignedTransaction.length > PACKET_DATA_SIZE) {
+    throw new SolanaClientError(
+      'TRANSACTION_TOO_LARGE',
+      `Serialized transaction exceeds the ${PACKET_DATA_SIZE}-byte packet limit.`,
+    );
+  }
+  let transaction: VersionedTransaction;
+  try {
+    transaction = VersionedTransaction.deserialize(serializedSignedTransaction);
+  } catch (cause) {
+    throw new SolanaClientError(
+      'MALFORMED_TRANSACTION',
+      'Signed version-0 transaction bytes could not be decoded safely.',
+      cause,
+    );
+  }
+  assertSingleReviewedLookup(transaction.message, lookupTable);
+  const decoded = validateSignedReviewedTransaction(serializedSignedTransaction, reviewed, [
+    lookupTable.account,
+  ]);
+  if (decoded.version !== 0) {
+    throw new SolanaClientError('INTENT_MISMATCH', 'Expected a version-0 transaction.');
+  }
   await assertAtomicFillInstructionSequence(decoded.instructions, reviewed);
   return decoded;
 }

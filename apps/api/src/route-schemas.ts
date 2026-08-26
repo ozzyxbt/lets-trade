@@ -15,6 +15,22 @@ const offerStatuses = [
   'settled',
 ] as const;
 
+const lookupTableSnapshot = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['address', 'addresses'],
+  properties: {
+    address: solanaAddress,
+    addresses: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 256,
+      uniqueItems: true,
+      items: solanaAddress,
+    },
+  },
+} as const;
+
 const nftAsset = {
   type: 'object',
   additionalProperties: false,
@@ -215,6 +231,7 @@ export const OFFER_DETAIL_ROUTE_SCHEMA: FastifySchema = {
         'canonicalBytesBase64',
         'makerSignatureBase58',
         'sourceAccounts',
+        'lookupTable',
       ],
       properties: {
         ...offerListItem.properties,
@@ -237,6 +254,7 @@ export const OFFER_DETAIL_ROUTE_SCHEMA: FastifySchema = {
             usdcTokenAccount: solanaAddress,
           },
         },
+        lookupTable: { anyOf: [lookupTableSnapshot, { type: 'null' }] },
       },
     },
   },
@@ -263,7 +281,13 @@ export const CREATE_OFFER_ROUTE_SCHEMA: FastifySchema = {
   body: {
     type: 'object',
     additionalProperties: false,
-    required: ['canonicalBytesBase64', 'makerSignatureBase58', 'sourceAccounts', 'idempotencyKey'],
+    required: [
+      'canonicalBytesBase64',
+      'makerSignatureBase58',
+      'sourceAccounts',
+      'lookupTable',
+      'idempotencyKey',
+    ],
     properties: {
       canonicalBytesBase64: { type: 'string', minLength: 1, maxLength: 12_000 },
       makerSignatureBase58: { type: 'string', minLength: 64, maxLength: 88 },
@@ -285,6 +309,7 @@ export const CREATE_OFFER_ROUTE_SCHEMA: FastifySchema = {
           usdcTokenAccount: solanaAddress,
         },
       },
+      lookupTable: lookupTableSnapshot,
       presentation: {
         type: 'object',
         additionalProperties: false,

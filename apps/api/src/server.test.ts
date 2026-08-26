@@ -105,6 +105,10 @@ function signedRequest(overrides: { readonly note?: string; readonly getMint?: s
         giveNfts: [{ mint: ADDRESS[4], tokenAccount: ADDRESS[7] }],
         usdcTokenAccount: ADDRESS[0],
       },
+      lookupTable: {
+        address: ADDRESS[5],
+        addresses: [ADDRESS[1], ADDRESS[2]],
+      },
       presentation: {
         note: overrides.note ?? 'Trade proposal',
         marketplace: 'collector_crypt' as const,
@@ -122,13 +126,17 @@ function createServer(
     readonly validator?: OfferChainValidator;
     readonly assets?: readonly StoredAsset[];
     readonly config?: ApiRuntimeConfig;
+    readonly repository?: MemoryDeskRepository;
   } = {},
 ) {
-  const server = buildApiServer({
-    repository: new MemoryDeskRepository({
+  const repository =
+    options.repository ??
+    new MemoryDeskRepository({
       now: () => NOW,
       assets: options.assets ?? [],
-    }),
+    });
+  const server = buildApiServer({
+    repository,
     validator: options.validator ?? unitValidator,
     config: options.config ?? config,
     logger: false,
@@ -260,6 +268,24 @@ describe('Fastify API v1', () => {
     });
     expect(validationCalls).toBe(1);
 
+    const changedLookupTable = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        lookupTable: {
+          ...request.body.lookupTable,
+          addresses: [request.body.lookupTable.addresses[0], ADDRESS[3]],
+        },
+        idempotencyKey: '14e96e9a-b62b-48e9-bbda-22fdceef7b1b',
+      },
+    });
+    expect(changedLookupTable.statusCode).toBe(409);
+    expect(changedLookupTable.json()).toMatchObject({
+      error: { code: 'OFFER_REPLAY_MISMATCH' },
+    });
+    expect(validationCalls).toBe(1);
+
     const list = await server.inject({
       method: 'GET',
       url: `/v1/offers?chain=solana&mint=${ADDRESS[3]}&status=open`,
@@ -283,6 +309,7 @@ describe('Fastify API v1', () => {
     expect(detail.json()).toMatchObject({
       canonicalBytesBase64: request.body.canonicalBytesBase64,
       makerSignatureBase58: request.body.makerSignatureBase58,
+      lookupTable: request.body.lookupTable,
     });
   });
 
@@ -564,6 +591,108 @@ describe('Fastify API v1', () => {
 
     const detail = await server.inject({ method: 'GET', url: `/v1/offers/${offerHash}` });
     expect(detail.json()).toMatchObject({ status: 'open', validity: { state: 'valid' } });
+  });
+
+  it('accepts a post-fill attempt only from the taker proven by the exact finalized settlement', async () => {
+    const offerRequest = signedRequest();
+    const taker = wallet();
+    const outsider = wallet();
+    const repository = new MemoryDeskRepository({
+      now: () => NOW,
+      assets: [
+        {
+          mint: ADDRESS[3],
+          collectionMint: null,
+          collectionVerified: false,
+          standard: 'metaplex_nft',
+          tokenProgram: TOKEN_PROGRAM,
+          metadataJson: null,
+          // A finalized fill has already transferred the target away from the taker.
+          owner: offerRequest.maker,
+          ownerSlot: '50',
+          capability: 'classic_nft',
+          allowlisted: true,
+          updatedAt: NOW.toISOString(),
+        },
+      ],
+    });
+    const server = createServer({ repository });
+    const created = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: offerRequest.body,
+    });
+    const offerHash = created.json<{ offerHash: string }>().offerHash;
+    const txSignature = encodeBase58(new Uint8Array(64).fill(11));
+    await repository.applyIndexedEvent({
+      kind: 'offer_settled_v1',
+      txSignature,
+      instructionIndex: 1,
+      eventIndex: 0,
+      slot: '50',
+      commitment: 'finalized',
+      programIdVerified: true,
+      offerHash,
+      maker: offerRequest.maker,
+      taker: taker.address,
+      getMint: ADDRESS[3],
+      giveMints: [ADDRESS[4]],
+      usdcMint: config.usdcMint,
+      usdcAmount: '18446744073709551615',
+      feeBps: 0,
+      filledAt: Math.floor(NOW.getTime() / 1000).toString(),
+      fillReceiptVerified: true,
+      observedAt: NOW.toISOString(),
+    });
+
+    const common = {
+      intentVersion: 1 as const,
+      chain: 'solana' as const,
+      clusterGenesisHash: config.clusterGenesisHash,
+      programId: config.programId,
+      action: 'offer_attempt' as const,
+      offerHash,
+      txSignature,
+      outcome: 'submitted' as const,
+      errorCode: null,
+      ...intentTime(),
+    };
+    const valid = signedIntent(
+      {
+        ...common,
+        signer: taker.address,
+        nonce: 'b87ef6ec-9458-45fd-8e4a-aa528d6e1315',
+      },
+      taker.privateKey,
+    );
+    const accepted = await server.inject({
+      method: 'POST',
+      url: `/v1/offers/${offerHash}/attempts`,
+      payload: valid,
+    });
+    expect(accepted.statusCode).toBe(202);
+    expect(accepted.json()).toMatchObject({
+      observation: 'unverified',
+      state: 'client_submitted',
+      status: 'settled',
+      txSignature,
+    });
+
+    const copied = signedIntent(
+      {
+        ...common,
+        signer: outsider.address,
+        nonce: 'ff0659bb-e878-47ef-bd1c-f7f7a19fc6d7',
+      },
+      outsider.privateKey,
+    );
+    const rejected = await server.inject({
+      method: 'POST',
+      url: `/v1/offers/${offerHash}/attempts`,
+      payload: copied,
+    });
+    expect(rejected.statusCode).toBe(403);
+    expect(rejected.json()).toMatchObject({ error: { code: 'NOT_CURRENT_TARGET_OWNER' } });
   });
 
   it('rejects expired, substituted, unauthorized, and replay-conflicting signed intents', async () => {

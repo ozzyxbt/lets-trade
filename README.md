@@ -11,19 +11,22 @@ This repository is an implementation checkpoint, not a release-ready MVP. It
 currently contains the monorepo foundation, canonical domain protocol primitives,
 marketplace adapters and a disconnected read path, signed lifecycle API/database
 endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlement
-program, and deterministic v0/Address Lookup Table review primitives.
+program, deterministic frozen-ALT/v0 builders, extension-private exact-bound
+transaction recovery state with a 24-hour usability cap, finalized extension
+preflight/composer views, and a disposable native local-validator proof harness.
 
 The following required paths are not complete:
 
-- economic create, accept, and cancel actions in the extension;
-- a non-page-observable one-shot wallet invocation path (the persistent page
-  bridge was removed and wallet actions fail closed);
-- ALT submission/persistence/recovery, validator compute benchmarks, simulation,
-  send/confirmation, and indexer-convergence wiring;
+- a separately authenticated Desk-controlled wallet transport; marketplace
+  page-world providers are rejected and all wallet/economic actions fail closed;
+- signed create, later ALT lifecycle steps, offer publication, accept, cancel,
+  send/finality, and indexer-convergence wiring in the extension UI;
+- a real-browser wallet/local-validator economic E2E (the native harness proves
+  program/client transactions but does not exercise a browser wallet);
 - WebSocket/confirmed low-latency indexing, live asset ingestion, provider
-  failover, and a local-validator restart/disconnect integration test;
-- local-validator transaction/browser-wallet E2E and real devnet deployment or
-  explorer verification;
+  failover, and deployment-backed disconnect/restart, lag, and indexer
+  convergence evidence;
+- real devnet deployment or explorer verification;
 - a non-placeholder deployed program ID and deployment-backed release artifacts.
 
 The current program ID is a non-deployed scaffold identifier. Mainnet deployment
@@ -32,8 +35,8 @@ is outside this build's scope.
 ## Trust boundaries
 
 - Marketplace DOM and page JavaScript are untrusted.
-- No persistent page-world wallet command bridge is installed; route signals are
-  untrusted and signing remains unavailable in this checkpoint.
+- No wallet command crosses marketplace page world. Route signals are untrusted;
+  signing remains unavailable until the trusted transport in ADR A12 exists.
 - An extracted mint is not economically actionable until RPC and allowlist checks
   succeed.
 - The backend is a discovery/projection service. It holds no wallet private keys,
@@ -47,7 +50,9 @@ is outside this build's scope.
 
 See [product constraints](docs/product-constraints.md), the
 [offer protocol](docs/offer-protocol.md), and the
-[threat model](docs/threat-model.md) before changing economic behavior.
+[threat model](docs/threat-model.md) before changing economic behavior. The
+current implementation checklist is in
+[Extension MVP TODO](docs/extension-mvp-todo.md).
 
 ## Repository layout
 
@@ -58,6 +63,7 @@ apps/indexer         event projection and reconciliation core
 packages/domain      browser-safe schemas, state machine, and canonical encoding
 packages/db          Drizzle schema, migrations, and repositories
 packages/solana-client  PDA and transaction client utilities
+packages/localnet-p0 disposable native Agave lifecycle/benchmark harness
 programs/desk_settlement Anchor settlement program
 docs                 decisions, protocol, operations, and evidence
 ```
@@ -98,6 +104,18 @@ pnpm lint
 pnpm typecheck
 pnpm test
 ```
+
+The native macOS-arm64 local-validator proof uses a checksum-pinned Agave 2.3.0
+bundle under the ignored `.local/` directory:
+
+```bash
+pnpm localnet:toolchain:install
+pnpm test:p0:localnet
+```
+
+Its full machine report remains ignored because it contains disposable local
+addresses and signatures. A sanitized candidate summary is tracked at
+`packages/localnet-p0/evidence/localnet-p0-summary.json`.
 
 ## PostgreSQL
 
@@ -166,6 +184,9 @@ results establish reproducibility for the tested tree, not release readiness.
 
 `desk-swap` is the actual Git repository root and is published privately at
 `ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
-The local frozen install used a reachable package mirror; the official-registry
+The exact current tree passed a local frozen install for all 12 workspace
+projects. The linked
 [GitHub workflow run](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930)
-also passed. Do not infer release readiness from workflow success alone.
+passed for an earlier pre-P0 tree and is historical context, not exact-tree
+evidence. A new push, reachable dependency-advisory query, and green workflow
+remain release gates.

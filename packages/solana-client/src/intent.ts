@@ -246,6 +246,36 @@ export function validateUnsignedReviewedTransaction(
   return decoded;
 }
 
+/** Final post-wallet gate: the reviewed message is exact and all required signatures exist. */
+export function validateSignedReviewedTransaction(
+  serializedSignedTransaction: Uint8Array,
+  reviewed: ReviewedUnsignedTransaction,
+  addressLookupTableAccounts: readonly AddressLookupTableAccount[] = [],
+): DecodedTransactionIntent {
+  const exact: ExactTransactionIntent = {
+    payer: reviewed.payer,
+    instructions: reviewed.instructions.map(instructionToExactIntent),
+    ...(reviewed.recentBlockhash === undefined
+      ? {}
+      : { recentBlockhash: reviewed.recentBlockhash }),
+  };
+  const decoded = validateSerializedTransactionIntent(
+    serializedSignedTransaction,
+    exact,
+    addressLookupTableAccounts,
+  );
+  if (
+    decoded.signatureCount === 0 ||
+    decoded.signatures.some((signature) => signature.every((byte) => byte === 0))
+  ) {
+    throw new SolanaClientError(
+      'INVALID_SIGNATURE',
+      'Every required transaction signature must be present after wallet signing.',
+    );
+  }
+  return decoded;
+}
+
 /** Exact pre-signing validation plus V1's compute → ATA → Ed25519 → fill rule. */
 export async function validateUnsignedAtomicFillTransaction(
   serializedUnsignedTransaction: Uint8Array,

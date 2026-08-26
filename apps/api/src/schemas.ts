@@ -102,11 +102,35 @@ export const SourceAccountsSchema = z
 
 export type SourceAccounts = z.infer<typeof SourceAccountsSchema>;
 
+export const LookupTableSnapshotSchema = z
+  .object({
+    address: SolanaAddressSchema,
+    addresses: z.array(SolanaAddressSchema).min(1).max(256),
+  })
+  .strict()
+  .superRefine((snapshot, context) => {
+    const seen = new Set<string>();
+    for (let index = 0; index < snapshot.addresses.length; index += 1) {
+      const address = snapshot.addresses[index]!;
+      if (seen.has(address)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['addresses', index],
+          message: 'Lookup table addresses must be unique and retain exact order',
+        });
+      }
+      seen.add(address);
+    }
+  });
+
+export type LookupTableSnapshot = z.infer<typeof LookupTableSnapshotSchema>;
+
 export const CreateOfferRequestSchema = z
   .object({
     canonicalBytesBase64: CanonicalBase64Schema,
     makerSignatureBase58: Ed25519SignatureBase58Schema,
     sourceAccounts: SourceAccountsSchema,
+    lookupTable: LookupTableSnapshotSchema,
     presentation: MarketplacePresentationSchema.optional(),
     idempotencyKey: UuidV4Schema,
   })

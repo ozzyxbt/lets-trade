@@ -211,6 +211,10 @@ describe.runIf(enabled && testDatabaseUrl !== undefined)('PostgresDeskRepository
       note: null,
       marketplace: null,
       pageUrl: null,
+      lookupTable: {
+        address: `lookup-${unique}`,
+        addresses: [`program-${unique}`, `source-${unique}`],
+      },
       giveNfts: [],
       usdc: {
         mint: `usdc-${unique}`,
@@ -357,7 +361,51 @@ describe.runIf(enabled && testDatabaseUrl !== undefined)('PostgresDeskRepository
       expect(await repository.listAssetPreferences(owner)).toMatchObject([
         { mint, owner, acceptingOffers: true },
       ]);
-      expect((await repository.getOffer(offerHash))?.status).toBe('open');
+      expect(await repository.getOffer(offerHash)).toMatchObject({
+        status: 'open',
+        lookupTable: {
+          address: `lookup-${unique}`,
+          addresses: [`program-${unique}`, `source-${unique}`],
+        },
+      });
+
+      const settledOfferHash = createHash('sha256').update(`settled:${unique}`).digest('hex');
+      const settlementSignature = `settlement-${unique}`;
+      const settlementTaker = `settlement-taker-${unique}`;
+      await repository.createOffer(
+        { ...storedOffer, offerHash: settledOfferHash },
+        {
+          ...idempotency,
+          key: `settled-${unique}`,
+          requestHash: createHash('sha256').update(`settled-request:${unique}`).digest('hex'),
+        },
+      );
+      await repository.applyIndexedEvent({
+        kind: 'offer_settled_v1',
+        txSignature: settlementSignature,
+        instructionIndex: 1,
+        eventIndex: 0,
+        slot: '49',
+        commitment: 'finalized',
+        programIdVerified: true,
+        offerHash: settledOfferHash,
+        maker,
+        taker: settlementTaker,
+        getMint: mint,
+        giveMints: [],
+        usdcMint: `usdc-${unique}`,
+        usdcAmount: '1',
+        feeBps: 0,
+        filledAt: '2000000000',
+        fillReceiptVerified: true,
+        observedAt: now,
+      });
+      await expect(
+        repository.getFinalizedSettlementTaker(settledOfferHash, settlementSignature),
+      ).resolves.toBe(settlementTaker);
+      await expect(
+        repository.getFinalizedSettlementTaker(settledOfferHash, `wrong-${unique}`),
+      ).resolves.toBeNull();
 
       await repository.applyIndexedEvent({
         kind: 'offer_cancelled_v1',

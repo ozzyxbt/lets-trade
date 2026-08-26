@@ -38,25 +38,29 @@ function fillAccounts(): FillOfferAccounts {
     taker: TAKER,
     getNft: {
       source: key(20),
-      destination: key(21),
+      destination: deriveAssociatedTokenAddress({ owner: MAKER, mint: GET_MINT }),
       mint: GET_MINT,
       allowlist: { kind: AllowlistKind.Mint, key: GET_MINT },
     },
     giveNfts: [
       {
         source: key(22),
-        destination: key(23),
+        destination: deriveAssociatedTokenAddress({ owner: TAKER, mint: GIVE_MINT_A }),
         mint: GIVE_MINT_A,
         allowlist: { kind: AllowlistKind.Mint, key: GIVE_MINT_A },
       },
       {
         source: key(24),
-        destination: key(25),
+        destination: deriveAssociatedTokenAddress({ owner: TAKER, mint: GIVE_MINT_B }),
         mint: GIVE_MINT_B,
         allowlist: { kind: AllowlistKind.Mint, key: GIVE_MINT_B },
       },
     ],
-    usdc: { source: key(26), destination: key(27), mint: USDC_MINT },
+    usdc: {
+      source: key(26),
+      destination: deriveAssociatedTokenAddress({ owner: TAKER, mint: USDC_MINT }),
+      mint: USDC_MINT,
+    },
   };
 }
 
@@ -178,6 +182,7 @@ describe('Anchor instruction builders', () => {
     await expect(
       assertAtomicFillInstructionSequence(instructions, {
         programId: PROGRAM,
+        payer: TAKER,
         canonicalOffer,
         makerSignature: SIGNATURE,
       }),
@@ -186,6 +191,7 @@ describe('Anchor instruction builders', () => {
     await expect(
       assertAtomicFillInstructionSequence([instructions[0]!, instructions[2]!, instructions[1]!], {
         programId: PROGRAM,
+        payer: TAKER,
         canonicalOffer,
         makerSignature: SIGNATURE,
       }),
@@ -228,13 +234,13 @@ describe('Anchor instruction builders', () => {
     await expect(
       assertAtomicFillInstructionSequence(
         [instructions[0]!, malformedAta, instructions[2]!, instructions[3]!],
-        { programId: PROGRAM, canonicalOffer, makerSignature: SIGNATURE },
+        { programId: PROGRAM, payer: TAKER, canonicalOffer, makerSignature: SIGNATURE },
       ),
     ).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
     await expect(
       assertAtomicFillInstructionSequence(
         [instructions[0]!, instructions[0]!, instructions[2]!, instructions[3]!],
-        { programId: PROGRAM, canonicalOffer, makerSignature: SIGNATURE },
+        { programId: PROGRAM, payer: TAKER, canonicalOffer, makerSignature: SIGNATURE },
       ),
     ).rejects.toMatchObject({ code: 'WRONG_INSTRUCTION_ORDER' });
 
@@ -254,6 +260,59 @@ describe('Anchor instruction builders', () => {
         ],
       }),
     ).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
+  });
+
+  it('rejects self-consistent noncanonical fill destinations and fixed account roles', async () => {
+    const canonicalOffer = canonicalOfferBytes();
+    const instructions = await buildAtomicFillInstructionSequence({
+      programId: PROGRAM,
+      expectedClusterGenesisHash: CLUSTER,
+      canonicalOffer,
+      makerSignature: SIGNATURE,
+      accounts: fillAccounts(),
+    });
+    const fill = instructions.at(-1)!;
+    const substitute = (index: number, pubkey = key(31)) =>
+      new TransactionInstruction({
+        programId: fill.programId,
+        keys: fill.keys.map((meta, metaIndex) =>
+          metaIndex === index ? { ...meta, pubkey } : { ...meta },
+        ),
+        data: fill.data,
+      });
+    for (const index of [0, 12, 17, 22, 27] as const) {
+      await expect(
+        assertAtomicFillInstructionSequence([...instructions.slice(0, -1), substitute(index)], {
+          programId: PROGRAM,
+          payer: TAKER,
+          canonicalOffer,
+          makerSignature: SIGNATURE,
+        }),
+      ).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
+    }
+
+    const substitutedTaker = key(31);
+    const coordinated = new TransactionInstruction({
+      programId: fill.programId,
+      keys: fill.keys.map((meta, index) => {
+        const replacements = new Map([
+          [1, substitutedTaker],
+          [17, deriveAssociatedTokenAddress({ owner: substitutedTaker, mint: GIVE_MINT_A })],
+          [22, deriveAssociatedTokenAddress({ owner: substitutedTaker, mint: GIVE_MINT_B })],
+          [27, deriveAssociatedTokenAddress({ owner: substitutedTaker, mint: USDC_MINT })],
+        ]);
+        return { ...meta, pubkey: replacements.get(index) ?? meta.pubkey };
+      }),
+      data: fill.data,
+    });
+    await expect(
+      assertAtomicFillInstructionSequence([...instructions.slice(0, -1), coordinated], {
+        programId: PROGRAM,
+        payer: TAKER,
+        canonicalOffer,
+        makerSignature: SIGNATURE,
+      }),
+    ).rejects.toMatchObject({ code: 'OWNER_MISMATCH' });
   });
 
   it('rejects wrong program domains and mismatched economic accounts', async () => {

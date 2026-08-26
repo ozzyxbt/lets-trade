@@ -2,7 +2,7 @@
 
 Status: **Provisional**
 
-Last reviewed: 2026-08-26
+Last reviewed: 2026-08-27
 
 ## Source status
 
@@ -70,7 +70,7 @@ The allowlist is enforced on-chain using a verified collection entry or an exact
 - A mint detected from a page is not economic authority. It must pass exact adapter evidence, public-key parsing, RPC existence, and allowlist/capability checks.
 - The side panel constructs economic intent from canonical API/RPC records, not arbitrary DOM text.
 - The backend discovers and projects offers; it does not custody funds, hold user signing keys, sign settlements, or determine on-chain validity.
-- No persistent page-world wallet command bridge is installed. The MAIN-world route watcher emits untrusted navigation signals only; wallet discovery, connection, and signing remain disabled until a reviewed one-shot invocation design is implemented and malicious-page tests pass.
+- No marketplace page-world wallet command path is installed. The MAIN-world route watcher emits untrusted navigation signals only; wallet discovery, connection, and signing remain disabled until a separately authenticated Desk-controlled transport satisfies [A12](./adr/A12-trusted-wallet-transport.md) and its malicious-proxy tests.
 - A serialized transaction is decoded and compared with the expected program, instructions, accounts, assets, and amounts before a wallet prompt.
 - Admin and upgrade authorities are separate from extension and API runtime credentials.
 
@@ -136,10 +136,10 @@ These are evidence gaps, not permission to invent defaults:
 
 1. Obtain `/opt/data/forge/EXTENSION_MVP_SPEC.md` and reconcile it with this provisional baseline.
 2. Keep the now-recorded full public fixture addresses and sanitized route/hydration fixtures aligned with dated observations. Any DOM selector or public resolver path remains unestablished and requires new read-only reconnaissance.
-3. Measure the safe maximum give-NFT count. The brief's value `4` is an initial suggestion, not a benchmark result.
+3. Re-measure the safe maximum give-NFT count on the selected deployed cluster and release transaction shape. The retained native-local candidate is `2`; the brief's value `4` is not a benchmark result or production limit.
 4. Confirm whether to keep the provisional safe local/devnet default—an unmistakably labeled “Test USDC”—or use actual Circle devnet USDC after its mint is independently verified. This remains a user/source-spec choice, not a silent deployment fact.
 5. Record program ID, genesis hash, USDC mint, deploy slot, and admin/upgrade authority only after an actual deployment and verification.
-6. Define the organization-specific authority owner, incident contacts, RPC provider, finality policy, retention policy, and privacy/legal review owners.
+6. Define the organization-specific authority owner, incident contacts, RPC provider, finality policy, backend/telemetry retention policy, and privacy/legal review owners. Extension-private recovery records already have the separate bounded policy in threat-model E-07.
 
 The offer-shape conflict is resolved provisionally by [A11](./adr/A11-protocol-usdc-only-ui-policy.md): canonical V1 retains its USDC-only capability, while the Desk MVP composer requires at least one maker NFT. Reconcile this layered decision if the missing authoritative specification says otherwise.
 
@@ -156,3 +156,4 @@ The offer-shape conflict is resolved provisionally by [A11](./adr/A11-protocol-u
 - [A9: on-chain expiry clock](./adr/A9-onchain-expiry-clock.md)
 - [A10: compact signature and reviewed v0/ALT](./adr/A10-compact-signature-v0-alt.md)
 - [A11: protocol USDC-only capability and MVP composer policy](./adr/A11-protocol-usdc-only-ui-policy.md)
+- [A12: trusted wallet transport outside marketplace page world](./adr/A12-trusted-wallet-transport.md)

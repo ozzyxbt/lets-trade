@@ -23,12 +23,20 @@ const REQUIRED_OUTPUTS = [
   'manifest.json',
   'sidepanel.html',
 ];
-const FORBIDDEN_OUTPUT_NAME = /^wallet-bridge(?:\s+\d+)?\.js$/;
+const FORBIDDEN_OUTPUT_NAME = /^(?:wallet-bridge|one-shot-phantom)(?:\s+\d+)?\.js$/;
 const FORBIDDEN_BUNDLE_MARKERS = [
   'SOLANA_ADMIN_KEYPAIR',
   'POSTGRES_PASSWORD',
   'RPC_PROVIDER_API_KEY',
   'RPC_WEBHOOK_SECRET',
+];
+const FORBIDDEN_MARKETPLACE_WALLET_MARKERS = [
+  '__deskWalletBridgeStateV1',
+  'desk-wallet-bridge',
+  'invokePhantomWalletOnce',
+  'one-shot-phantom',
+  'runPhantomRequestInMainWorld',
+  'wallet-standard:app-ready',
 ];
 const BASE58 = new Map(
   [...'123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'].map((character, index) => [
@@ -110,9 +118,12 @@ const rpcOrigin = publicUrl(
   target === 'localnet' ? 'http://127.0.0.1:8899' : undefined,
   target,
 );
-const programId = process.env.WXT_PUBLIC_PROGRAM_ID;
+const programId =
+  process.env.WXT_PUBLIC_PROGRAM_ID || (target === 'localnet' ? PLACEHOLDER_PROGRAM_ID : undefined);
+if (decodeBase58Length(programId) !== 32) {
+  fail(`WXT_PUBLIC_PROGRAM_ID must be a 32-byte key for ${target}`);
+}
 if (target === 'devnet') {
-  if (decodeBase58Length(programId) !== 32) fail('WXT_PUBLIC_PROGRAM_ID must be a 32-byte key');
   if (programId === PLACEHOLDER_PROGRAM_ID)
     fail('the scaffold program ID is not a devnet deployment');
 }
@@ -127,7 +138,7 @@ const build = spawnSync(process.execPath, [packageManager, '--filter', '@desk/ex
     WXT_PUBLIC_API_URL: apiOrigin,
     WXT_PUBLIC_SOLANA_CLUSTER: target,
     WXT_PUBLIC_SOLANA_RPC_HTTP: rpcOrigin,
-    ...(programId ? { WXT_PUBLIC_PROGRAM_ID: programId } : {}),
+    WXT_PUBLIC_PROGRAM_ID: programId,
   },
 });
 if (build.status !== 0) fail(`WXT zip failed with exit code ${String(build.status)}`);
@@ -139,7 +150,7 @@ for (const relative of REQUIRED_OUTPUTS) {
 for (const path of walkFiles(outputRoot)) {
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (FORBIDDEN_OUTPUT_NAME.test(name)) {
-    fail(`persistent page-world wallet bridge output is forbidden: ${name}`);
+    fail(`marketplace page-world wallet transport output is forbidden: ${name}`);
   }
 }
 
@@ -176,11 +187,21 @@ for (const origin of new Set([apiOrigin, rpcOrigin])) {
   if (!csp.includes(origin)) fail(`extension CSP is missing connect-src origin ${origin}`);
 }
 
+let compiledProgramIdFound = false;
 for (const path of walkFiles(outputRoot).filter((value) => /\.(?:html|js|json)$/.test(value))) {
   const contents = readFileSync(path, 'utf8');
+  if (contents.includes(programId)) compiledProgramIdFound = true;
   for (const marker of FORBIDDEN_BUNDLE_MARKERS) {
     if (contents.includes(marker)) fail(`server-only environment name ${marker} found in bundle`);
   }
+  for (const marker of FORBIDDEN_MARKETPLACE_WALLET_MARKERS) {
+    if (contents.includes(marker)) {
+      fail(`marketplace page-world wallet transport marker ${marker} found in bundle`);
+    }
+  }
+}
+if (!compiledProgramIdFound) {
+  fail('configured settlement program ID is missing from the compiled extension');
 }
 
 const zipFiles = readdirSync(resolve(root, 'apps/extension/.output'))

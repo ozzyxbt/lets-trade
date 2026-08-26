@@ -2,7 +2,7 @@
 
 - Status: Accepted for implementation; economic activation blocked
 - Date: 2026-08-24
-- Updated: 2026-08-26
+- Updated: 2026-08-27
 
 ## Context
 
@@ -40,9 +40,12 @@ to reviewed intent, and rejects packets over 1232 bytes.
 The lifecycle planner deterministically derives the table address from the
 authority and recent slot, emits separate create, 20-address extend, and final
 freeze steps, rejects duplicate/empty/over-capacity plans, and pins the exact
-ordered snapshot. Submission is intentionally left to a higher-level workflow:
-every extend must finalize, the completed table must become usable in a later
-slot, and freeze must finalize before signing review.
+ordered snapshot. A serializable reconciliation state machine requires each
+submission to finalize, requires the completed table to become usable in a
+later slot, and requires freeze to finalize before signing review. The
+extension persists exact-byte workflow state and can prepare and simulate the
+first step, but later lifecycle prompts remain unavailable while the trusted
+wallet transport is disabled.
 
 The browser review gate derives table contents from V1 account roles rather
 than accepting an arbitrary caller list. The acceptor signer, current target
@@ -55,11 +58,11 @@ decompiles against that exact account and compares every resolved program,
 account privilege, and data byte to reviewed intent.
 
 Size tests distinguish an impossible all-address lower bound from a
-create-time-provisionable open-offer table. The latter excludes the accepting
-signer, current get-NFT source, and accepting-owner destinations. Its worst-case
-fixture includes USDC, two compute-budget instructions, and every possible
-idempotent destination-ATA creation. The measured 1-through-8 results are
-recorded in `docs/offer-protocol.md` and pinned in tests.
+create-time-provisionable open-offer table. Native local-validator evidence then
+uses a stricter taker-bound transaction with Test USDC, two compute-budget
+instructions, and every destination ATA initially absent. The exact N=1..4
+results and the older serialization model are separately identified in
+`docs/offer-protocol.md`.
 
 ## Consequences
 
@@ -68,23 +71,33 @@ recorded in `docs/offer-protocol.md` and pinned in tests.
   client, and program expectations.
 - Removing the redundant signature argument and compacting the Ed25519 message
   materially reduces wire size.
-- A create-time-provisionable table fits the modeled 1-, 2-, and 3-NFT packets;
-  3 NFTs has only 6 bytes of packet headroom, and 4 NFTs does not fit.
-- These byte measurements do not establish compute-unit headroom. They cannot
-  be used alone to set `ProtocolConfig.max_give_nfts`.
-- Deterministic create/extend/freeze planning and frozen finalized RPC review
-  are implemented and unit tested. Transaction submission, confirmation waits,
-  lifecycle persistence/recovery, and operational retry/idempotency are not.
+- With an isolated disposable taker and every destination ATA absent before
+  each submission, the native taker-bound N=1 transaction is 1028 bytes across
+  28 accounts. Its three simulations and finalized execution each consumed
+  139,872 CU. N=2 is 1143 bytes across 33 accounts; its three simulations and
+  finalized execution each consumed 188,640 CU.
+- N=3 is 1258 bytes and N=4 is 1373 bytes. Both exceed Solana's 1232-byte
+  packet limit, so the harness rejects them before simulation and before the
+  program or its config is evaluated. This supports `max_give_nfts = 2` only
+  as the current disposable native-local P0 candidate; it is not a production
+  or devnet limit.
+- Deterministic create/extend/freeze planning, serializable reconciliation,
+  exact workflow persistence, bounded recovery, and frozen finalized RPC review
+  are implemented and tested. The native harness finalized nine exact
+  per-offer table lifecycles and verified lifecycle state again after validator
+  restart.
 - Frozen tables are deliberately required for signing. Mutable, unauthorized,
   missing, deactivated, wrong-content, wrong-address, and same-slot tables fail
   closed. Rotation/deactivation/close are not part of the frozen V1 policy.
-- The measured packet-safe modeled bound is 3 give NFTs. This is not a
-  compute-safe maximum and must not set `ProtocolConfig.max_give_nfts` without
-  validator compute measurements.
-- The persistent page `postMessage` wallet bridge was removed because a host
-  page can observe any channel carried on that same boundary. Reviewed wallet
-  invocation now fails closed until a direct one-shot MAIN-world mechanism and
-  real wallet E2E exist.
-- Economic actions remain disabled until lifecycle submission/recovery,
-  validator compute benchmarks, simulation, local-validator integration, the
-  one-shot wallet invocation, and wallet E2E are complete.
+- The previous modeled open-offer bound of three was superseded for MVP
+  configuration by the native taker-bound packet boundary and validator run.
+- Neither a persistent bridge nor a one-shot marketplace `MAIN`-world provider
+  call is an authentication boundary: a hostile page can substitute a provider
+  and proxy different bytes into the real wallet. Every production wallet call
+  therefore fails closed under [ADR A12](A12-trusted-wallet-transport.md).
+- Economic actions remain disabled until a separately authenticated
+  Desk-controlled wallet transport, the remaining lifecycle UI steps, and a
+  real browser-wallet/local-validator submit-to-finality E2E are complete.
+
+The sanitized native-local candidate record is retained in
+[`packages/localnet-p0/evidence/localnet-p0-summary.json`](../../packages/localnet-p0/evidence/localnet-p0-summary.json).

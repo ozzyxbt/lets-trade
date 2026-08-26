@@ -27,6 +27,16 @@ export type StoredUsdc = {
   readonly sourceTokenAccount: string;
 };
 
+/**
+ * Frozen Address Lookup Table transport metadata for the exact offer. The
+ * ordered address list is security-sensitive: clients authenticate it against
+ * finalized chain data before compiling or signing a v0 fill transaction.
+ */
+export type StoredOfferLookupTable = {
+  readonly address: string;
+  readonly addresses: readonly string[];
+};
+
 export type StoredOffer = {
   readonly offerHash: string;
   readonly version: number;
@@ -53,13 +63,16 @@ export type StoredOffer = {
   readonly note: string | null;
   readonly marketplace: 'collector_crypt' | 'phygitals' | null;
   readonly pageUrl: string | null;
+  readonly lookupTable: StoredOfferLookupTable | null;
   readonly giveNfts: readonly StoredGiveNft[];
   readonly usdc: StoredUsdc | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 };
 
-export type NewStoredOffer = Omit<StoredOffer, 'createdAt' | 'updatedAt'> & {
+export type NewStoredOffer = Omit<StoredOffer, 'createdAt' | 'updatedAt' | 'lookupTable'> & {
+  /** Optional only for importing pre-ALT legacy rows; new Desk offers set it. */
+  readonly lookupTable?: StoredOfferLookupTable | null;
   readonly createdAt?: string;
   readonly updatedAt?: string;
 };

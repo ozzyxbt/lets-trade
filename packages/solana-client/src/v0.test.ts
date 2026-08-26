@@ -8,7 +8,11 @@ import {
 } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
-import { deriveAtomicFillMakerKnownLookupAddresses } from './alt.js';
+import {
+  assertOfferCreationAtomicFillLookupSnapshot,
+  deriveAtomicFillMakerKnownLookupAddresses,
+  deriveOfferCreationAtomicFillLookupAddresses,
+} from './alt.js';
 import { AllowlistKind } from './constants.js';
 import { buildAtomicFillInstructionSequence, type FillOfferAccounts } from './instructions.js';
 import {
@@ -16,6 +20,7 @@ import {
   buildDeterministicV0Transaction,
   getVersionedTransactionWireSize,
   SOLANA_PACKET_DATA_SIZE,
+  validateSignedV0AtomicFillTransaction,
   validateUnsignedV0AtomicFillTransaction,
   type ReviewedAddressLookupTable,
 } from './v0.js';
@@ -196,6 +201,75 @@ describe('deterministic v0 + one-ALT fill transaction', () => {
       instructions: fixture.instructions,
       canonicalOffer: fixture.canonicalOffer,
     });
+    const publicationCandidates = await deriveOfferCreationAtomicFillLookupAddresses({
+      programId: PROGRAM,
+      expectedClusterGenesisHash: CLUSTER,
+      canonicalOffer: fixture.canonicalOffer,
+      targetNftAllowlist: fixture.accounts.getNft.allowlist,
+      giveNfts: fixture.accounts.giveNfts.map((accounts) => ({
+        source: accounts.source,
+        mint: accounts.mint,
+        allowlist: accounts.allowlist,
+      })),
+      ...(fixture.accounts.usdc === undefined
+        ? {}
+        : {
+            usdc: {
+              source: fixture.accounts.usdc.source,
+              mint: fixture.accounts.usdc.mint,
+            },
+          }),
+    });
+    expect(publicationCandidates.map((address) => address.toBase58())).toEqual(
+      createTimeCandidates.map((address) => address.toBase58()),
+    );
+    await expect(
+      assertOfferCreationAtomicFillLookupSnapshot(
+        { address: LOOKUP_TABLE, addresses: publicationCandidates },
+        {
+          programId: PROGRAM,
+          expectedClusterGenesisHash: CLUSTER,
+          canonicalOffer: fixture.canonicalOffer,
+          targetNftAllowlist: fixture.accounts.getNft.allowlist,
+          giveNfts: fixture.accounts.giveNfts.map((accounts) => ({
+            source: accounts.source,
+            mint: accounts.mint,
+            allowlist: accounts.allowlist,
+          })),
+          usdc: {
+            source: fixture.accounts.usdc!.source,
+            mint: fixture.accounts.usdc!.mint,
+          },
+        },
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertOfferCreationAtomicFillLookupSnapshot(
+        {
+          address: LOOKUP_TABLE,
+          addresses: [
+            publicationCandidates[1]!,
+            publicationCandidates[0]!,
+            ...publicationCandidates.slice(2),
+          ],
+        },
+        {
+          programId: PROGRAM,
+          expectedClusterGenesisHash: CLUSTER,
+          canonicalOffer: fixture.canonicalOffer,
+          targetNftAllowlist: fixture.accounts.getNft.allowlist,
+          giveNfts: fixture.accounts.giveNfts.map((accounts) => ({
+            source: accounts.source,
+            mint: accounts.mint,
+            allowlist: accounts.allowlist,
+          })),
+          usdc: {
+            source: fixture.accounts.usdc!.source,
+            mint: fixture.accounts.usdc!.mint,
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_MISMATCH' });
     const createTimeSet = new Set(createTimeCandidates.map((address) => address.toBase58()));
     const acceptTimeOnly = [
       fixture.accounts.getNft.source,
@@ -449,5 +523,40 @@ describe('deterministic v0 + one-ALT fill transaction', () => {
         lookupTable: reviewedLookup([key(90)]),
       }),
     ).toThrowError(expect.objectContaining({ code: 'TRANSACTION_TOO_LARGE' }));
+  });
+
+  it('validates the exact signed accept transaction after wallet return', async () => {
+    const fixture = await benchmarkFixture();
+    const lookupTable = reviewedLookup(
+      deriveAtomicFillMakerKnownLookupAddresses({
+        payer: TAKER,
+        instructions: fixture.instructions,
+        canonicalOffer: fixture.canonicalOffer,
+      }),
+    );
+    const built = await buildDeterministicV0AtomicFillTransaction({
+      payer: TAKER,
+      recentBlockhash: BLOCKHASH,
+      instructions: fixture.instructions,
+      lookupTable,
+      programId: PROGRAM,
+      canonicalOffer: fixture.canonicalOffer,
+      makerSignature: SIGNATURE,
+    });
+    built.transaction.signatures[0] = new Uint8Array(64).fill(7);
+    await expect(
+      validateSignedV0AtomicFillTransaction(
+        built.transaction.serialize(),
+        {
+          payer: TAKER,
+          recentBlockhash: BLOCKHASH,
+          instructions: fixture.instructions,
+          programId: PROGRAM,
+          canonicalOffer: fixture.canonicalOffer,
+          makerSignature: SIGNATURE,
+        },
+        lookupTable,
+      ),
+    ).resolves.toMatchObject({ version: 0 });
   });
 });

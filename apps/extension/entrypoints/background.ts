@@ -1,13 +1,70 @@
 import { z } from 'zod';
+import { base64ToBytes, decodeCanonicalOffer } from '@desk/domain';
+import {
+  getTransactionOrchestrationAction,
+  parseAddressLookupTableLifecycleState,
+  reconcileAddressLookupTableLifecycle,
+  toPublicKey,
+} from '@desk/solana-client';
 
 import { isSolanaPublicKey, settlementCapability } from '../src/adapters';
 import type { PageAssetContext } from '../src/adapters/types';
 import {
+  authenticatedDocumentFromTrustedDocumentId,
+  type AuthenticatedDocumentBinding,
+} from '../src/bridge/authenticated-document';
+import {
+  invokeTrustedWalletTransport,
+  TRUSTED_WALLET_TRANSPORT_AVAILABLE,
+} from '../src/bridge/wallet-transport-policy';
+import {
+  reviewedMessageAllowsPausedProtocol,
+  validateReviewedApiIntentSigningCommand,
+  validateReviewedOfferSigningCommand,
+  type ReviewedApiIntentSigningCommand,
+  type ReviewedOfferSigningCommand,
+  type ValidatedReviewedMessage,
+} from '../src/bridge/reviewed-message-signing';
+import {
+  P0_SAFE_MAX_GIVE_NFTS,
+  validateSignedReviewedTransactionCommand,
   validateReviewedTransactionCommand,
   type ReviewedTransactionCommand,
 } from '../src/bridge/reviewed-signing';
+import {
+  assertWalletPreservedTransaction,
+  assertWalletSignatureAuthentic,
+} from '../src/bridge/transaction-integrity';
+import {
+  isTrustedSidePanelSender,
+  sidePanelInstanceKey,
+  WalletContextBindingSchema,
+  type WalletContextBinding,
+} from '../src/bridge/wallet-session';
 import { checkClassicNftOwnership } from '../src/lib/solana-rpc';
+import { getProtocolConfig } from '../src/lib/api';
+import { assertFinalizedReviewedActionState } from '../src/lib/reviewed-action-state';
+import { loadFinalizedMakerOfferReadiness } from '../src/features/compose/finalized-preflight';
+import {
+  getFinalizedAddressLookupTableObservation,
+  getFinalizedChainDomainObservation,
+  getFinalizedSignatureObservation,
+} from '../src/lib/transaction-rpc';
 import { RuntimeMessageSchema, type PageAssetCandidateMessage } from '../src/messaging/runtime';
+import {
+  MAX_REVIEWED_MESSAGE_WORKFLOW_TTL_MS,
+  ReviewedMessageSigningCoordinator,
+  ReviewedMessageWorkflowStore,
+  reviewedMessageSigningId,
+} from '../src/transactions/reviewed-message-workflow';
+import { TransactionWorkflowExecutor } from '../src/transactions/workflow-execution';
+import { authenticatePersistedReviewedTransaction } from '../src/transactions/workflow-authentication';
+import { TransactionWorkflowStore } from '../src/transactions/workflow-store';
+import {
+  matchesActiveReviewedRecoveryRoute,
+  matchesReviewedWorkflowHistoricalDocument,
+  matchesReviewedWorkflowRouteAndSigner,
+} from '../src/transactions/workflow-prerequisite';
 
 const ALLOWED_ORIGINS = new Set([
   'https://collectorcrypt.com',
@@ -17,6 +74,8 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+// Deliberately literal and fail-closed until localnet/e2e/audit gates are complete.
+const ECONOMIC_ACTIONS_ENABLED = false as const;
 
 type RpcVerification =
   | {
@@ -36,6 +95,7 @@ type StoredContext = PageAssetContext & {
 
 type TabState = {
   channelId: string;
+  documentId: string | null;
   expectedOrigin: string;
   routeKey: string;
   context: StoredContext | null;
@@ -238,6 +298,7 @@ async function setPanel(tabId: number, enabled: boolean): Promise<void> {
 
 async function initializeTab(
   tabId: number,
+  documentId: string | null,
   origin: string,
   href: string,
 ): Promise<{ ok: true; channelId: string; expectedOrigin: string }> {
@@ -246,6 +307,7 @@ async function initializeTab(
   }
   const state: TabState = {
     channelId: randomChannelId(),
+    documentId,
     expectedOrigin: origin,
     routeKey: routeKey(href),
     context: null,
@@ -301,6 +363,117 @@ function commandError(code: string, message: string, retryable = false): unknown
   return { ok: false, error: { code, message, userCancelled: false, retryable } };
 }
 
+class WalletBoundaryError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(code: string, message: string, retryable = false) {
+    super(message);
+    this.name = 'WalletBoundaryError';
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+function walletBoundaryFailure(error: unknown): unknown {
+  if (error instanceof WalletBoundaryError) {
+    return commandError(error.code, error.message, error.retryable);
+  }
+  if (error instanceof Error && typeof Reflect.get(error, 'code') === 'string') {
+    return commandError(String(Reflect.get(error, 'code')), error.message);
+  }
+  return commandError(
+    'WALLET_BOUNDARY_FAILED',
+    error instanceof Error ? error.message : 'The trusted wallet boundary failed closed.',
+  );
+}
+
+function configuredWalletChain(): WalletContextBinding['chain'] {
+  const cluster = import.meta.env.WXT_PUBLIC_SOLANA_CLUSTER;
+  if (cluster !== 'localnet' && cluster !== 'devnet') {
+    throw new WalletBoundaryError(
+      'CLUSTER_CONFIG_MISMATCH',
+      'This extension build has no supported Solana cluster configuration.',
+    );
+  }
+  return cluster === 'localnet' ? 'solana:localnet' : 'solana:devnet';
+}
+
+async function assertActiveWalletBinding(
+  rawBinding: WalletContextBinding,
+  expectedDocument?: AuthenticatedDocumentBinding,
+): Promise<TabState> {
+  const binding = WalletContextBindingSchema.parse(rawBinding);
+  // Use one browser await, then read the current in-memory document state.
+  // This avoids validating a stale TabState while a reload/active-tab switch
+  // is processed between separate query/get awaits.
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (tab?.id !== binding.tabId) {
+    throw new WalletBoundaryError(
+      'TAB_CHANGED',
+      'The active tab changed. Start the wallet action again from the reviewed page.',
+    );
+  }
+  const state = tabStates.get(binding.tabId);
+  if (!state?.context) {
+    throw new WalletBoundaryError(
+      'NO_ACTIVE_ASSET',
+      'The active asset context is no longer available.',
+    );
+  }
+  if (
+    expectedDocument !== undefined &&
+    (state.documentId !== expectedDocument.documentId ||
+      state.documentId !== expectedDocument.documentEpoch)
+  ) {
+    throw new WalletBoundaryError(
+      'DOCUMENT_CHANGED',
+      'The active page document changed. Start the wallet action again.',
+    );
+  }
+  if (!tab.url) {
+    throw new WalletBoundaryError('TAB_URL_UNAVAILABLE', 'The active tab URL is unavailable.');
+  }
+  let currentOrigin: string;
+  let currentRouteKey: string;
+  try {
+    currentOrigin = new URL(tab.url).origin;
+    currentRouteKey = routeKey(tab.url);
+  } catch {
+    throw new WalletBoundaryError('TAB_URL_INVALID', 'The active tab URL is not valid.');
+  }
+  if (
+    state.expectedOrigin !== binding.origin ||
+    currentOrigin !== binding.origin ||
+    state.routeKey !== binding.routeKey ||
+    state.context.routeKey !== binding.routeKey ||
+    currentRouteKey !== binding.routeKey ||
+    state.context.mint !== binding.targetMint
+  ) {
+    throw new WalletBoundaryError(
+      'ROUTE_CHANGED',
+      'The active origin, route, or mint changed. Start the wallet action again.',
+    );
+  }
+  if (binding.chain !== configuredWalletChain()) {
+    throw new WalletBoundaryError(
+      'CLUSTER_CONFIG_MISMATCH',
+      "The reviewed wallet action does not target this extension build's Solana cluster.",
+    );
+  }
+  return state;
+}
+
+function captureAuthenticatedDocument(state: TabState): AuthenticatedDocumentBinding {
+  if (state.documentId === null || state.documentId.length === 0) {
+    throw new WalletBoundaryError(
+      'DOCUMENT_ID_UNAVAILABLE',
+      'Economic reviewed actions require an authenticated extension document identity.',
+    );
+  }
+  return authenticatedDocumentFromTrustedDocumentId(state.documentId);
+}
+
 async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResponse> {
   const tabId = await activeTabId();
   const context = tabId === null ? null : tabStates.get(tabId)?.context;
@@ -328,7 +501,206 @@ async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResp
   }
 }
 
-async function handleReviewedTransaction(message: ReviewedTransactionCommand): Promise<unknown> {
+type ReviewedPageCommand = Readonly<{
+  tabId: number;
+  origin: string;
+  routeKey: string;
+  targetMint: string;
+  chain: WalletContextBinding['chain'];
+  address: string;
+}>;
+
+async function assertReviewedPageBinding(
+  command: ReviewedPageCommand,
+  expectedDocument?: AuthenticatedDocumentBinding,
+): Promise<{
+  binding: WalletContextBinding;
+  state: TabState;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+}> {
+  const binding = WalletContextBindingSchema.parse({
+    tabId: command.tabId,
+    origin: command.origin,
+    routeKey: command.routeKey,
+    targetMint: command.targetMint,
+    chain: command.chain,
+  });
+  const state = await assertActiveWalletBinding(binding, expectedDocument);
+  return { binding, state, authenticatedDocument: captureAuthenticatedDocument(state) };
+}
+
+async function assertReviewedRouteBinding(
+  command: ReviewedPageCommand,
+): Promise<{ binding: WalletContextBinding; state: TabState }> {
+  // Read-only recovery may intentionally cross a same-route reload or a
+  // browser restore that assigned a new tab ID. Match the currently active
+  // allowlisted origin/route/mint/chain, but never use this weaker binding for
+  // a wallet prompt, simulation, new send, or resend.
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (typeof tab?.id !== 'number' || !tab.url) {
+    throw new WalletBoundaryError(
+      'NO_ACTIVE_ASSET',
+      'The active asset route is unavailable for reviewed recovery.',
+    );
+  }
+  const state = tabStates.get(tab.id);
+  if (!state?.context) {
+    throw new WalletBoundaryError(
+      'NO_ACTIVE_ASSET',
+      'The active asset context is no longer available.',
+    );
+  }
+  let currentOrigin: string;
+  let currentRouteKey: string;
+  try {
+    currentOrigin = new URL(tab.url).origin;
+    currentRouteKey = routeKey(tab.url);
+  } catch {
+    throw new WalletBoundaryError('TAB_URL_INVALID', 'The active tab URL is not valid.');
+  }
+  const configuredChain = configuredWalletChain();
+  if (
+    state.expectedOrigin !== currentOrigin ||
+    state.routeKey !== currentRouteKey ||
+    state.context.routeKey !== currentRouteKey ||
+    !matchesActiveReviewedRecoveryRoute(command, {
+      tabId: tab.id,
+      origin: currentOrigin,
+      routeKey: currentRouteKey,
+      targetMint: state.context.mint,
+      chain: configuredChain,
+    })
+  ) {
+    throw new WalletBoundaryError(
+      'ROUTE_CHANGED',
+      'The active origin, route, or mint differs from the reviewed recovery record.',
+    );
+  }
+  const binding = WalletContextBindingSchema.parse({
+    tabId: tab.id,
+    origin: command.origin,
+    routeKey: command.routeKey,
+    targetMint: command.targetMint,
+    chain: configuredChain,
+  });
+  return { binding, state };
+}
+
+async function assertAuthenticatedReviewedPage(
+  command: ReviewedPageCommand,
+  expectedDocument?: AuthenticatedDocumentBinding,
+): Promise<{
+  binding: WalletContextBinding;
+  state: TabState;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+}> {
+  await assertReviewedPageBinding(command, expectedDocument);
+  if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
+    throw new WalletBoundaryError(
+      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
+      'Wallet authority requires an extension-controlled trusted signer origin.',
+    );
+  }
+  // Enabling a transport is insufficient by itself. Its authenticated account
+  // session must be implemented and bound to this exact reviewed page first.
+  throw new WalletBoundaryError(
+    'AUTHENTICATED_WALLET_REQUIRED',
+    'No authenticated trusted-origin wallet session exists for this reviewed page.',
+  );
+}
+
+type TrustedSignedTransactionResult = Readonly<{
+  address: string;
+  signedTransactionBase64: string;
+}>;
+
+type TrustedSignedMessageResult = Readonly<{
+  address: string;
+  signedMessageBase64: string;
+  signatureBase64: string;
+}>;
+
+async function assertReviewedDomainLive(input: {
+  programId: string;
+  expectedClusterGenesisHash: string;
+  canonicalOfferBase64?: string;
+  allowPaused: boolean;
+}): Promise<number> {
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  const configuredProgramId = import.meta.env.WXT_PUBLIC_PROGRAM_ID;
+  if (!rpcUrl || !configuredProgramId || configuredProgramId !== input.programId) {
+    throw new WalletBoundaryError(
+      'PROGRAM_CONFIG_MISMATCH',
+      "The reviewed action does not target this extension build's settlement program.",
+    );
+  }
+  const [rpc, api] = await Promise.all([
+    getFinalizedChainDomainObservation({ rpcUrl, programId: configuredProgramId }),
+    getProtocolConfig(),
+  ]);
+  const offer =
+    input.canonicalOfferBase64 === undefined
+      ? null
+      : decodeCanonicalOffer(base64ToBytes(input.canonicalOfferBase64));
+  const giveNftCount = offer?.give.filter((leg) => leg.type === 'nft').length ?? 0;
+  const offerTokenPrograms =
+    offer === null
+      ? []
+      : [...offer.get, ...offer.give]
+          .filter((leg) => leg.type === 'nft')
+          .map((leg) => leg.tokenProgram);
+  const offerUsdcMints =
+    offer === null
+      ? []
+      : [...offer.get, ...offer.give]
+          .filter((leg) => leg.type === 'spl_token')
+          .map((leg) => leg.mint);
+  const tokenProgramsMatch =
+    api.allowedTokenPrograms.length === rpc.protocolConfigAllowedTokenPrograms.length &&
+    api.allowedTokenPrograms.every(
+      (program, index) => program === rpc.protocolConfigAllowedTokenPrograms[index],
+    );
+  if (
+    `solana:${api.cluster}` !== configuredWalletChain() ||
+    api.finality !== 'finalized' ||
+    api.feeBps !== 0 ||
+    api.programId !== configuredProgramId ||
+    rpc.programId !== configuredProgramId ||
+    api.clusterGenesisHash !== input.expectedClusterGenesisHash ||
+    rpc.genesisHash !== input.expectedClusterGenesisHash ||
+    rpc.protocolConfigGenesisHash !== input.expectedClusterGenesisHash ||
+    (rpc.protocolConfigPaused && !input.allowPaused) ||
+    rpc.protocolConfigFeeBps !== 0 ||
+    api.usdcMint !== rpc.protocolConfigUsdcMint ||
+    !tokenProgramsMatch ||
+    offerTokenPrograms.some((program) => !api.allowedTokenPrograms.includes(program)) ||
+    offerUsdcMints.some((mint) => mint !== api.usdcMint) ||
+    !Number.isInteger(api.maxGiveNfts) ||
+    api.maxGiveNfts < 1 ||
+    api.maxGiveNfts > P0_SAFE_MAX_GIVE_NFTS ||
+    api.maxGiveNfts !== rpc.protocolConfigMaxGiveNfts ||
+    giveNftCount > api.maxGiveNfts
+  ) {
+    throw new WalletBoundaryError(
+      'CLUSTER_CONFIG_MISMATCH',
+      'Finalized RPC, API config, on-chain ProtocolConfig, and review domain disagree.',
+    );
+  }
+  return rpc.observedSlot;
+}
+
+async function handleReviewedTransaction(
+  message: ReviewedTransactionCommand,
+  expectedDocument: AuthenticatedDocumentBinding,
+  onWalletInvocationStarted: () => void,
+  assertInvocationReady: () => Promise<void>,
+): Promise<unknown> {
+  const {
+    binding,
+    state: initialState,
+    authenticatedDocument,
+  } = await assertAuthenticatedReviewedPage(message, expectedDocument);
+
   const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.min(message.timeoutMs, 8_000));
@@ -341,74 +713,736 @@ async function handleReviewedTransaction(message: ReviewedTransactionCommand): P
   } finally {
     clearTimeout(timer);
   }
-  const tabId = await activeTabId();
-  if (tabId !== message.tabId) {
-    return commandError(
-      'TAB_CHANGED',
-      'The active tab changed after review. Rebuild and review the transaction.',
-    );
-  }
-  const state = tabId === null ? null : tabStates.get(tabId);
-  if (!state?.context) {
-    return commandError('NO_ACTIVE_ASSET', 'The active asset context is no longer available.');
-  }
-  if (
-    state.routeKey !== message.routeKey ||
-    state.context.routeKey !== message.routeKey ||
-    state.context.mint !== message.targetMint
-  ) {
-    return commandError(
-      'ROUTE_CHANGED',
-      'The active page changed after review. Rebuild and review the transaction.',
-    );
-  }
-  if (!state.context.economicActionsEnabled) {
+  await assertReviewedDomainLive({
+    programId: message.review.programId,
+    expectedClusterGenesisHash: message.review.expectedClusterGenesisHash,
+    canonicalOfferBase64: message.review.canonicalOfferBase64,
+    allowPaused: message.review.action === 'cancel',
+  });
+  await assertActiveWalletBinding(binding, authenticatedDocument);
+  if (!initialState.context?.economicActionsEnabled) {
     return commandError(
       'ECONOMIC_ACTIONS_DISABLED',
-      `Signing is disabled for this asset: ${state.context.disabledReason}.`,
+      `Signing is disabled for this asset: ${initialState.context?.disabledReason ?? 'UNKNOWN'}.`,
     );
   }
-  const ownership = await handleOwnershipCheck(message.address);
-  if (!ownership.owned) {
+  if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
     return commandError(
-      'GET_ASSET_OWNER_MISMATCH',
-      'The connected wallet is not the freshly verified owner of the active target NFT.',
+      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
+      'Economic wallet prompts require an extension-controlled trusted signer origin.',
     );
   }
-  const configuredCluster = import.meta.env.WXT_PUBLIC_SOLANA_CLUSTER;
-  if (!configuredCluster || message.chain !== `solana:${configuredCluster}`) {
-    return commandError(
-      'CLUSTER_CONFIG_MISMATCH',
-      "The reviewed transaction does not target this extension build's Solana cluster.",
-    );
-  }
+  // Only the taker accepting an atomic fill must freshly own the target NFT.
+  // Maker ALT/create/cancel actions are authorized by the confirmed session
+  // payer plus their exact canonical offer/domain review.
   if (message.review.action === 'atomic_fill') {
-    const configuredProgramId = import.meta.env.WXT_PUBLIC_PROGRAM_ID;
-    if (!configuredProgramId || message.review.atomicFill?.programId !== configuredProgramId) {
+    const ownership = await handleOwnershipCheck(message.address);
+    if (!ownership.owned) {
       return commandError(
-        'PROGRAM_CONFIG_MISMATCH',
-        "The reviewed fill does not target this extension build's settlement program.",
+        'GET_ASSET_OWNER_MISMATCH',
+        'The connected wallet is not the freshly verified owner of the active target NFT.',
       );
     }
   }
-  return commandError(
-    'REVIEWED_SIGNER_UNAVAILABLE',
-    'Reviewed signing remains disabled until a one-shot MAIN-world wallet invocation is implemented.',
+  // Nested semantic/domain/ownership reads above can outlive action state or
+  // storage. The executor reruns complete finalized action state, exact record
+  // CAS, and document/session here, immediately adjacent to the provider call.
+  await assertInvocationReady();
+  onWalletInvocationStarted();
+  const walletResult =
+    await invokeTrustedWalletTransport<TrustedSignedTransactionResult>('signTransaction');
+  if (walletResult.address !== message.address) {
+    throw new WalletBoundaryError(
+      'INVALID_WALLET_RESULT',
+      'The trusted wallet returned a different reviewed account.',
+    );
+  }
+  const unsignedTransaction = base64ToBytes(message.transactionBase64);
+  const signedTransaction = base64ToBytes(walletResult.signedTransactionBase64);
+  assertWalletPreservedTransaction({
+    unsignedTransaction,
+    signedTransaction,
+    kind: message.transactionKind,
+    expectedSigner: message.address,
+  });
+  await assertWalletSignatureAuthentic({
+    signedTransaction,
+    kind: message.transactionKind,
+    expectedSigner: message.address,
+  });
+
+  // Re-run semantic, frozen-ALT, page, cluster, program, ownership, and
+  // authenticated-session checks after the wallet prompt. MAIN-world output is
+  // never accepted across a tab, route, document, or chain state transition.
+  const postController = new AbortController();
+  const postTimer = setTimeout(() => postController.abort(), Math.min(message.timeoutMs, 8_000));
+  try {
+    await validateSignedReviewedTransactionCommand(
+      message,
+      signedTransaction,
+      BigInt(Math.floor(Date.now() / 1_000)),
+      rpcUrl ? { rpcUrl, signal: postController.signal } : undefined,
+    );
+  } finally {
+    clearTimeout(postTimer);
+  }
+  await assertReviewedDomainLive({
+    programId: message.review.programId,
+    expectedClusterGenesisHash: message.review.expectedClusterGenesisHash,
+    canonicalOfferBase64: message.review.canonicalOfferBase64,
+    allowPaused: message.review.action === 'cancel',
+  });
+  await assertActiveWalletBinding(binding, authenticatedDocument);
+  await assertAuthenticatedReviewedPage(message, authenticatedDocument);
+  if (message.review.action === 'atomic_fill') {
+    const postOwnership = await handleOwnershipCheck(message.address);
+    if (!postOwnership.owned) {
+      throw new WalletBoundaryError(
+        'GET_ASSET_OWNER_MISMATCH',
+        'Asset ownership changed during the wallet prompt.',
+      );
+    }
+  }
+  return {
+    ok: true,
+    result: {
+      address: message.address,
+      signedTransactionBase64: walletResult.signedTransactionBase64,
+      transactionKind: message.transactionKind,
+      authorization: 'reviewed-trusted-origin',
+    },
+  };
+}
+
+function reviewedMessageWorkflowExpiryMs(
+  message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
+  nowMs: number,
+): number {
+  const resourceExpiryMs =
+    message.type === 'SIGN_REVIEWED_OFFER'
+      ? BigInt(decodeCanonicalOffer(base64ToBytes(message.canonicalOfferBase64)).expiryUnix) *
+        1_000n
+      : BigInt(message.intent.expiresAtUnix) * 1_000n;
+  return Number(
+    resourceExpiryMs < BigInt(nowMs + MAX_REVIEWED_MESSAGE_WORKFLOW_TTL_MS)
+      ? resourceExpiryMs
+      : BigInt(nowMs + MAX_REVIEWED_MESSAGE_WORKFLOW_TTL_MS),
   );
+}
+
+async function handleReviewedMessageSigning(
+  message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
+): Promise<unknown> {
+  const { binding, state, authenticatedDocument } = await assertAuthenticatedReviewedPage(message);
+  const validated: ValidatedReviewedMessage & { offerHash?: string; intent?: unknown } =
+    message.type === 'SIGN_REVIEWED_OFFER'
+      ? await validateReviewedOfferSigningCommand(message)
+      : await validateReviewedApiIntentSigningCommand(message);
+  const initialDomainSlot = await assertReviewedDomainLive({
+    programId: validated.programId,
+    expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
+    allowPaused: reviewedMessageAllowsPausedProtocol(message),
+    ...(message.type === 'SIGN_REVIEWED_OFFER'
+      ? { canonicalOfferBase64: message.canonicalOfferBase64 }
+      : message.intent.action === 'asset_preference'
+        ? {}
+        : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
+  });
+  if (message.type === 'SIGN_REVIEWED_OFFER') {
+    await assertOfferSigningWorkflows(message, authenticatedDocument, initialDomainSlot);
+  } else {
+    await assertApiIntentWorkflow(message, authenticatedDocument);
+  }
+  await assertActiveWalletBinding(binding, authenticatedDocument);
+  if (!state.context?.economicActionsEnabled) {
+    return commandError(
+      'ECONOMIC_ACTIONS_DISABLED',
+      `Signing is disabled for this asset: ${state.context?.disabledReason ?? 'UNKNOWN'}.`,
+    );
+  }
+  if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
+    return commandError(
+      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
+      'Economic wallet prompts require an extension-controlled trusted signer origin.',
+    );
+  }
+  const nowMs = Date.now();
+  const expiresAtMs = reviewedMessageWorkflowExpiryMs(message, nowMs);
+  const signingId = reviewedMessageSigningId(message, validated);
+  const completion = await getReviewedMessageSigningCoordinator().sign({
+    signingId,
+    command: message,
+    authenticatedDocument,
+    validated,
+    expiresAtMs,
+    requestSignature: () => invokeTrustedWalletTransport<TrustedSignedMessageResult>('signMessage'),
+    assertExecutionContext: async (expectedDocument, phase) => {
+      if (phase === 'wallet_prompt') {
+        const immediateDomainSlot = await assertReviewedDomainLive({
+          programId: validated.programId,
+          expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
+          allowPaused: reviewedMessageAllowsPausedProtocol(message),
+          ...(message.type === 'SIGN_REVIEWED_OFFER'
+            ? { canonicalOfferBase64: message.canonicalOfferBase64 }
+            : message.intent.action === 'asset_preference'
+              ? {}
+              : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
+        });
+        if (message.type === 'SIGN_REVIEWED_OFFER') {
+          await assertOfferSigningWorkflows(message, expectedDocument, immediateDomainSlot);
+        } else {
+          await assertApiIntentWorkflow(message, expectedDocument);
+        }
+      }
+      // Keep the exact document/session check adjacent to the signer invoke.
+      await assertAuthenticatedReviewedPage(message, expectedDocument);
+    },
+    assertPostPrompt: async () => {
+      const postValidated =
+        message.type === 'SIGN_REVIEWED_OFFER'
+          ? await validateReviewedOfferSigningCommand(message)
+          : await validateReviewedApiIntentSigningCommand(message);
+      const postDomainSlot = await assertReviewedDomainLive({
+        programId: validated.programId,
+        expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
+        allowPaused: reviewedMessageAllowsPausedProtocol(message),
+        ...(message.type === 'SIGN_REVIEWED_OFFER'
+          ? { canonicalOfferBase64: message.canonicalOfferBase64 }
+          : message.intent.action === 'asset_preference'
+            ? {}
+            : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
+      });
+      if (message.type === 'SIGN_REVIEWED_OFFER') {
+        await assertOfferSigningWorkflows(message, authenticatedDocument, postDomainSlot);
+      } else {
+        await assertApiIntentWorkflow(message, authenticatedDocument);
+      }
+      await assertAuthenticatedReviewedPage(message, authenticatedDocument);
+      return postValidated;
+    },
+  });
+  const signatureBase58 = completion.signatureBase58;
+  return message.type === 'SIGN_REVIEWED_OFFER'
+    ? {
+        ok: true,
+        result: {
+          address: validated.expectedAddress,
+          offerHash: validated.offerHash,
+          makerSignatureBase58: signatureBase58,
+          authorization: 'reviewed-trusted-origin',
+        },
+      }
+    : {
+        ok: true,
+        result: {
+          address: validated.expectedAddress,
+          intent: validated.intent,
+          signatureBase58,
+          authorization: 'reviewed-trusted-origin',
+        },
+      };
+}
+
+let reviewedMessageSigningCoordinator: ReviewedMessageSigningCoordinator | undefined;
+const reviewedMessageWorkflowStore = new ReviewedMessageWorkflowStore();
+
+function getReviewedMessageSigningCoordinator(): ReviewedMessageSigningCoordinator {
+  reviewedMessageSigningCoordinator ??= new ReviewedMessageSigningCoordinator(
+    reviewedMessageWorkflowStore,
+  );
+  return reviewedMessageSigningCoordinator;
+}
+
+async function acknowledgeInterruptedReviewedMessagePrompt(
+  message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
+): Promise<unknown> {
+  // Recovery may intentionally cross a same-route reload. It only abandons an
+  // ambiguous old-document claim and can never invoke the signer.
+  await assertReviewedRouteBinding(message);
+  const validated =
+    message.type === 'SIGN_REVIEWED_OFFER'
+      ? await validateReviewedOfferSigningCommand(message)
+      : await validateReviewedApiIntentSigningCommand(message);
+  const signingId = reviewedMessageSigningId(message, validated);
+  await getReviewedMessageSigningCoordinator().acknowledgeInterrupted({
+    signingId,
+    command: message,
+    validated,
+    expiresAtMs: reviewedMessageWorkflowExpiryMs(message, Date.now()),
+  });
+  return { ok: true, result: { signingId, acknowledged: true } };
+}
+
+let workflowExecutor: TransactionWorkflowExecutor | undefined;
+const transactionWorkflowStore = new TransactionWorkflowStore();
+
+function getWorkflowExecutor(): TransactionWorkflowExecutor {
+  if (workflowExecutor) return workflowExecutor;
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  const configuredProgramId = import.meta.env.WXT_PUBLIC_PROGRAM_ID;
+  if (!rpcUrl || !configuredProgramId) {
+    throw new WalletBoundaryError(
+      'PROGRAM_CONFIG_MISMATCH',
+      'Transaction workflows require configured Solana RPC and settlement program values.',
+    );
+  }
+  workflowExecutor = new TransactionWorkflowExecutor({
+    store: transactionWorkflowStore,
+    rpcUrl,
+    configuredProgramId,
+    configuredChain: configuredWalletChain(),
+    // Keep the execution substrate unreachable until all P0 gates are explicitly enabled.
+    economicActionsEnabled: () => ECONOMIC_ACTIONS_ENABLED,
+    assertExecutionContext: async (command, phase, authenticatedDocument) => {
+      if (phase === 'send' && command.review.action === 'atomic_fill') {
+        const ownership = await handleOwnershipCheck(command.address);
+        if (!ownership.owned) {
+          throw new WalletBoundaryError(
+            'GET_ASSET_OWNER_MISMATCH',
+            'Target ownership changed before the exact atomic-fill send.',
+          );
+        }
+      }
+      // Keep the exact page/document/session assertion last so the callback's
+      // return is adjacent to the wallet or network side effect even when the
+      // atomic-fill ownership check required an awaited RPC read.
+      if (phase === 'recovery_observe') {
+        await assertReviewedRouteBinding(command);
+      } else if (phase === 'prepare' || phase === 'simulation' || phase === 'observe') {
+        await assertReviewedPageBinding(command, authenticatedDocument);
+      } else {
+        await assertAuthenticatedReviewedPage(command, authenticatedDocument);
+      }
+    },
+    assertFinalizedActionState: async (command, _phase, minContextSlot) => {
+      const config = await getProtocolConfig();
+      const observation = await assertFinalizedReviewedActionState({
+        command,
+        config,
+        rpcUrl,
+        minContextSlot,
+      });
+      return { observedSlot: observation.observedSlot };
+    },
+    getApiProtocolDomain: async () => {
+      const config = await getProtocolConfig();
+      return {
+        cluster: config.cluster,
+        clusterGenesisHash: config.clusterGenesisHash,
+        programId: config.programId,
+        usdcMint: config.usdcMint,
+        allowedTokenPrograms: config.allowedTokenPrograms,
+        finality: config.finality,
+        feeBps: config.feeBps,
+        maxGiveNfts: config.maxGiveNfts,
+      };
+    },
+    requestWalletSignature: async (
+      command,
+      authenticatedDocument,
+      onWalletInvocationStarted,
+      assertInvocationReady,
+    ) => {
+      const response = (await handleReviewedTransaction(
+        command,
+        authenticatedDocument,
+        onWalletInvocationStarted,
+        assertInvocationReady,
+      )) as {
+        ok?: unknown;
+        result?: { signedTransactionBase64?: unknown };
+        error?: { code?: unknown; message?: unknown };
+      };
+      if (response.ok !== true || typeof response.result?.signedTransactionBase64 !== 'string') {
+        throw new WalletBoundaryError(
+          typeof response.error?.code === 'string' ? response.error.code : 'WALLET_BOUNDARY_FAILED',
+          typeof response.error?.message === 'string'
+            ? response.error.message
+            : 'Reviewed transaction signing failed closed.',
+        );
+      }
+      return { signedTransactionBase64: response.result.signedTransactionBase64 };
+    },
+  });
+  return workflowExecutor;
+}
+
+function assertWorkflowPageAndDomain(
+  record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
+  command: ReviewedPageCommand,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+  options: Readonly<{ requireHistoricalDocument: boolean }> = {
+    requireHistoricalDocument: true,
+  },
+): void {
+  if (
+    !matchesReviewedWorkflowRouteAndSigner(record, command) ||
+    (options.requireHistoricalDocument &&
+      !matchesReviewedWorkflowHistoricalDocument(record, command, authenticatedDocument))
+  ) {
+    throw new WalletBoundaryError(
+      'ROUTE_CHANGED',
+      'Persisted workflow differs from the reviewed wallet/page binding.',
+    );
+  }
+}
+
+async function assertFinalizedWorkflowSignature(
+  record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
+): Promise<number> {
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  const signature = record.orchestration.signature;
+  if (!rpcUrl || record.orchestration.phase !== 'finalized' || signature === null) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_NOT_FINALIZED',
+      'The required reviewed transaction is not finalized.',
+    );
+  }
+  await authenticatePersistedReviewedTransaction(record, { semanticRpcUrl: rpcUrl });
+  const observation = await getFinalizedSignatureObservation({
+    rpcUrl,
+    signature,
+    recentBlockhash: record.orchestration.recentBlockhash,
+    lastValidBlockHeight: record.orchestration.lastValidBlockHeight,
+  });
+  if (observation.status !== 'finalized') {
+    throw new WalletBoundaryError(
+      'WORKFLOW_NOT_FINALIZED',
+      'The required transaction is no longer observed finalized.',
+    );
+  }
+  return observation.observedSlot;
+}
+
+async function assertOfferSigningWorkflows(
+  command: ReviewedOfferSigningCommand,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+  minContextSlot = 0,
+): Promise<void> {
+  const [createRecord, altRecord] = await Promise.all([
+    getWorkflowExecutor().get(command.createPrepWorkflowId),
+    getWorkflowExecutor().get(command.altWorkflowId),
+  ]);
+  if (createRecord === null || altRecord === null) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_NOT_FINALIZED',
+      'Offer signing requires its exact ALT and create-preparation workflows.',
+    );
+  }
+  assertWorkflowPageAndDomain(createRecord, command, authenticatedDocument);
+  assertWorkflowPageAndDomain(altRecord, command, authenticatedDocument);
+  if (
+    createRecord.reviewedTransaction.review.action !== 'create_prep' ||
+    altRecord.reviewedTransaction.review.action !== 'alt_lifecycle' ||
+    createRecord.reviewedTransaction.review.canonicalOfferBase64 !== command.canonicalOfferBase64 ||
+    altRecord.reviewedTransaction.review.canonicalOfferBase64 !== command.canonicalOfferBase64 ||
+    createRecord.reviewedTransaction.review.programId !== command.programId ||
+    altRecord.reviewedTransaction.review.programId !== command.programId ||
+    createRecord.reviewedTransaction.review.expectedClusterGenesisHash !==
+      command.expectedClusterGenesisHash ||
+    altRecord.reviewedTransaction.review.expectedClusterGenesisHash !==
+      command.expectedClusterGenesisHash ||
+    altRecord.altLifecycleState === null ||
+    altRecord.altLifecycleState.status !== 'ready' ||
+    altRecord.altLifecycleState.inFlight !== null
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Offer signing prerequisites differ from the reviewed canonical offer.',
+    );
+  }
+  const createReview = createRecord.reviewedTransaction.review;
+  const altReview = altRecord.reviewedTransaction.review;
+  if (createReview.action !== 'create_prep' || altReview.action !== 'alt_lifecycle') {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Offer signing requires exact maker preparation workflow kinds.',
+    );
+  }
+  const createSources = createRecord.reviewedTransaction.review.giveNfts.map(
+    ({ source, mint }) => ({
+      source,
+      mint,
+    }),
+  );
+  const altSources = altRecord.reviewedTransaction.review.giveNfts.map(({ source, mint }) => ({
+    source,
+    mint,
+  }));
+  const createUsdc = createRecord.reviewedTransaction.review.usdc;
+  const altUsdc = altRecord.reviewedTransaction.review.usdc;
+  if (
+    JSON.stringify(createSources) !== JSON.stringify(altSources) ||
+    createUsdc?.source !== altUsdc?.source ||
+    createUsdc?.mint !== altUsdc?.mint ||
+    command.lookupTable.address !== altRecord.altLifecycleState.plan.tableAddress ||
+    JSON.stringify(command.lookupTable.addresses) !==
+      JSON.stringify(altRecord.altLifecycleState.plan.addresses)
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Offer sources or frozen lookup snapshot differ from its reviewed workflows.',
+    );
+  }
+  const finalizedWorkflowSlots = await Promise.all([
+    assertFinalizedWorkflowSignature(createRecord),
+    assertFinalizedWorkflowSignature(altRecord),
+  ]);
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  if (!rpcUrl) {
+    throw new WalletBoundaryError('RPC_NOT_CONFIGURED', 'Solana RPC is not configured.');
+  }
+  const altObservation = await getFinalizedAddressLookupTableObservation({
+    rpcUrl,
+    tableAddress: command.lookupTable.address,
+  });
+  const reconciliation = reconcileAddressLookupTableLifecycle(
+    altRecord.altLifecycleState,
+    altObservation,
+  );
+  if (
+    reconciliation.action.kind !== 'ready' ||
+    toPublicKey(reconciliation.action.snapshot.address).toBase58() !==
+      command.lookupTable.address ||
+    JSON.stringify(
+      reconciliation.action.snapshot.addresses.map((address) => toPublicKey(address).toBase58()),
+    ) !== JSON.stringify(command.lookupTable.addresses)
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_NOT_FINALIZED',
+      'The offer lookup table is not currently frozen, active, and exact.',
+    );
+  }
+
+  // Approval finality is not sufficient: the maker can revoke delegation,
+  // transfer a source, spend token balance, invalidate nonce, or reach expiry
+  // before the offer-signature prompt. Re-read exact post-approval readiness
+  // without depending on a future taker's target-NFT ownership.
+  const readiness = await loadFinalizedMakerOfferReadiness({
+    rpcUrl,
+    config: await getProtocolConfig(),
+    offer: decodeCanonicalOffer(base64ToBytes(command.canonicalOfferBase64)),
+    makerSources: {
+      giveNfts: createSources.map(({ mint, source }) => ({ mint, tokenAccount: source })),
+      ...(createUsdc === undefined ? {} : { usdcTokenAccount: createUsdc.source }),
+    },
+    minContextSlot: Math.max(
+      minContextSlot,
+      altObservation.observedSlot,
+      ...finalizedWorkflowSlots,
+    ),
+  });
+  const normalizedAllowlist = (selection: { kind: number; key: unknown }) => ({
+    kind: selection.kind,
+    key: toPublicKey(selection.key as Parameters<typeof toPublicKey>[0]).toBase58(),
+  });
+  if (
+    JSON.stringify(normalizedAllowlist(readiness.targetAllowlist)) !==
+      JSON.stringify(normalizedAllowlist(altReview.targetNftAllowlist)) ||
+    readiness.giveNfts.length !== altReview.giveNfts.length ||
+    readiness.giveNfts.some(
+      (observed, index) =>
+        observed.mint !== altReview.giveNfts[index]?.mint ||
+        observed.source !== altReview.giveNfts[index]?.source ||
+        JSON.stringify(normalizedAllowlist(observed.allowlist)) !==
+          JSON.stringify(normalizedAllowlist(altReview.giveNfts[index]!.allowlist)),
+    ) ||
+    (createUsdc === undefined) !== (readiness.usdc === undefined) ||
+    (createUsdc !== undefined &&
+      readiness.usdc !== undefined &&
+      (createUsdc.mint !== readiness.usdc.mint ||
+        createUsdc.source !== readiness.usdc.source ||
+        createUsdc.amountBaseUnits !== readiness.usdc.amountBaseUnits ||
+        createUsdc.decimals !== readiness.usdc.decimals))
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Finalized maker approvals or allowlists differ from the reviewed offer.',
+    );
+  }
+}
+
+async function assertApiIntentWorkflow(
+  command: ReviewedApiIntentSigningCommand,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+): Promise<void> {
+  if (command.intent.action === 'asset_preference') {
+    const ownership = await handleOwnershipCheck(command.address);
+    if (!ownership.owned) {
+      throw new WalletBoundaryError(
+        'TARGET_OWNER_MISMATCH',
+        'Asset preference signing requires fresh finalized ownership of the reviewed asset.',
+      );
+    }
+    return;
+  }
+  const record = await getWorkflowExecutor().get(command.workflowId!);
+  if (record === null) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_NOT_FINALIZED',
+      'Signed lifecycle intent requires its exact transaction workflow.',
+    );
+  }
+  // The new lifecycle-message prompt is strictly bound to its current
+  // document/session. Its finalized or already-attempted transaction proof is
+  // historical evidence and may have been recovered after a reload/browser
+  // restore, so do not require the prerequisite's old tab/document identity.
+  // Route, mint, chain, signer, canonical bytes, signature, and state remain
+  // exact below.
+  assertWorkflowPageAndDomain(record, command, authenticatedDocument, {
+    requireHistoricalDocument: false,
+  });
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  if (!rpcUrl) {
+    throw new WalletBoundaryError('RPC_NOT_CONFIGURED', 'Solana RPC is not configured.');
+  }
+  await authenticatePersistedReviewedTransaction(record, { semanticRpcUrl: rpcUrl });
+  const review = record.reviewedTransaction.review;
+  if (
+    review.canonicalOfferBase64 !== command.intent.canonicalOfferBase64 ||
+    review.programId !== command.intent.programId ||
+    review.expectedClusterGenesisHash !== command.intent.clusterGenesisHash ||
+    record.orchestration.signature !== command.intent.txSignature
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Signed lifecycle intent differs from its authenticated workflow.',
+    );
+  }
+  if (command.intent.action === 'cancel_observation') {
+    if (review.action !== 'cancel') {
+      throw new WalletBoundaryError(
+        'WORKFLOW_INTENT_MISMATCH',
+        'Cancel observation requires a reviewed cancel workflow.',
+      );
+    }
+    await assertFinalizedWorkflowSignature(record);
+    return;
+  }
+  if (review.action !== 'atomic_fill' || record.orchestration.sendAttempts < 1) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Offer attempt requires a sent reviewed atomic-fill workflow.',
+    );
+  }
+  if (command.intent.outcome === 'submitted') {
+    if (
+      !['confirming', 'finalized', 'failed', 'needs_rebuild'].includes(record.orchestration.phase)
+    ) {
+      throw new WalletBoundaryError(
+        'WORKFLOW_INTENT_MISMATCH',
+        'Submitted attempt is not backed by an observed send transition.',
+      );
+    }
+    return;
+  }
+  if (
+    (record.orchestration.phase !== 'failed' && record.orchestration.phase !== 'needs_rebuild') ||
+    record.orchestration.failure === null ||
+    command.intent.errorCode !== record.orchestration.failure.code
+  ) {
+    throw new WalletBoundaryError(
+      'WORKFLOW_INTENT_MISMATCH',
+      'Failed attempt error does not match the terminal workflow state.',
+    );
+  }
+}
+
+function isObservationOnlyRecord(
+  record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
+): boolean {
+  return (
+    record.sendClaim !== null ||
+    record.orchestration.sendAttempts > 0 ||
+    record.orchestration.phase === 'confirming' ||
+    ['finalized', 'failed', 'needs_rebuild'].includes(record.orchestration.phase)
+  );
+}
+
+async function publicWorkflowRecord(
+  record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
+): Promise<unknown> {
+  let documentMatches = false;
+  try {
+    await assertReviewedPageBinding(record.reviewedTransaction, record.authenticatedDocument);
+    documentMatches = true;
+  } catch {
+    // Route-bound recovery may intentionally inspect an old-document record.
+  }
+  const observationOnly = isObservationOnlyRecord(record);
+  return {
+    workflowId: record.workflowId,
+    reviewedTransaction: record.reviewedTransaction,
+    orchestration: record.orchestration,
+    walletPromptClaim: record.walletPromptClaim,
+    sendClaim: record.sendClaim,
+    expiresAtMs: record.expiresAtMs,
+    documentMatches,
+    observationOnly,
+    canAbandon: !observationOnly,
+  };
+}
+
+async function workflowResult(
+  record: Awaited<ReturnType<TransactionWorkflowExecutor['get']>>,
+): Promise<unknown> {
+  if (record === null) return { ok: true, result: { workflow: null, action: null } };
+  return {
+    ok: true,
+    result: {
+      workflow: await publicWorkflowRecord(record),
+      action: getTransactionOrchestrationAction(record.orchestration),
+    },
+  };
 }
 
 export default defineBackground({
   type: 'module',
   main() {
+    void Promise.all([
+      transactionWorkflowStore.purgeInvalidExpiredOrRetainedTerminal(),
+      reviewedMessageWorkflowStore.purgeInvalidOrExpired(),
+    ]).catch(() => {
+      // Purge is privacy/storage hygiene only; a storage failure must not make
+      // background startup less fail-closed for reviewed commands.
+    });
     chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
       const parsed = RuntimeMessageSchema.safeParse(raw);
       if (!parsed.success) return undefined;
       const message = parsed.data;
+      const isWalletControlMessage = [
+        'SIGN_REVIEWED_OFFER',
+        'SIGN_REVIEWED_API_INTENT',
+        'ACKNOWLEDGE_INTERRUPTED_REVIEWED_MESSAGE_PROMPT',
+        'LIST_INTERRUPTED_REVIEWED_MESSAGE_PROMPTS',
+        'PREPARE_REVIEWED_TRANSACTION_WORKFLOW',
+        'SIMULATE_REVIEWED_TRANSACTION_WORKFLOW',
+        'SIGN_REVIEWED_TRANSACTION_WORKFLOW',
+        'SEND_REVIEWED_TRANSACTION_WORKFLOW',
+        'OBSERVE_REVIEWED_TRANSACTION_WORKFLOW',
+        'GET_REVIEWED_TRANSACTION_WORKFLOW',
+        'ACKNOWLEDGE_INTERRUPTED_WALLET_PROMPT',
+        'ABANDON_REVIEWED_TRANSACTION_WORKFLOW',
+        'LIST_RECOVERABLE_REVIEWED_TRANSACTION_WORKFLOWS',
+      ].includes(message.type);
+      const trustedSidePanel = isTrustedSidePanelSender(sender, chrome.runtime.id);
+      const uiInstanceKey = sidePanelInstanceKey(sender, chrome.runtime.id);
 
       const work = async (): Promise<unknown> => {
+        if (isWalletControlMessage && (!trustedSidePanel || uiInstanceKey === null)) {
+          return commandError(
+            'UNTRUSTED_COMMAND_SOURCE',
+            'Wallet commands are accepted only from the Desk Swap side panel.',
+          );
+        }
         if (message.type === 'CONTENT_INIT') {
           if (typeof sender.tab?.id !== 'number') throw new Error('Missing sender tab');
-          return initializeTab(sender.tab.id, message.origin, message.href);
+          return initializeTab(
+            sender.tab.id,
+            sender.documentId ?? null,
+            message.origin,
+            message.href,
+          );
         }
         if (message.type === 'PAGE_ASSET_CANDIDATE') {
           if (typeof sender.tab?.id !== 'number') throw new Error('Missing sender tab');
@@ -417,7 +1451,9 @@ export default defineBackground({
         if (message.type === 'PAGE_ASSET_UNRESOLVED') {
           if (typeof sender.tab?.id === 'number') {
             const state = tabStates.get(sender.tab.id);
-            if (state?.channelId === message.channelId) state.context = null;
+            if (state?.channelId === message.channelId) {
+              state.context = null;
+            }
           }
           return { ok: true };
         }
@@ -433,21 +1469,136 @@ export default defineBackground({
         if (message.type === 'CHECK_ACTIVE_WALLET_OWNERSHIP') {
           return handleOwnershipCheck(message.address);
         }
-        if (message.type === 'SIGN_REVIEWED_TRANSACTION') {
-          return handleReviewedTransaction(message);
+        if (message.type === 'LIST_INTERRUPTED_REVIEWED_MESSAGE_PROMPTS') {
+          const prompts = await reviewedMessageWorkflowStore.listInterrupted();
+          const activePrompts: Array<{
+            signingId: string;
+            reviewedMessage: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand;
+            requestedAtMs: number;
+          }> = [];
+          for (const prompt of prompts) {
+            try {
+              await assertReviewedRouteBinding(prompt.reviewedMessage);
+              activePrompts.push({
+                signingId: prompt.signingId,
+                reviewedMessage: prompt.reviewedMessage,
+                requestedAtMs: prompt.requestedAtMs,
+              });
+            } catch {
+              // Recovery is shown only on the exact currently active
+              // tab/origin/route/mint/cluster binding that created the claim.
+            }
+          }
+          return { ok: true, result: { prompts: activePrompts } };
+        }
+        if (message.type === 'LIST_RECOVERABLE_REVIEWED_TRANSACTION_WORKFLOWS') {
+          const records = await transactionWorkflowStore.list();
+          const workflows: unknown[] = [];
+          for (const record of records) {
+            try {
+              await assertReviewedRouteBinding(record.reviewedTransaction);
+              workflows.push(await publicWorkflowRecord(record));
+            } catch {
+              // Expose recovery only on the exact current public route/domain.
+            }
+          }
+          return { ok: true, result: { workflows } };
+        }
+        if (message.type === 'SIGN_REVIEWED_OFFER' || message.type === 'SIGN_REVIEWED_API_INTENT') {
+          return handleReviewedMessageSigning(message);
+        }
+        if (message.type === 'ACKNOWLEDGE_INTERRUPTED_REVIEWED_MESSAGE_PROMPT') {
+          return acknowledgeInterruptedReviewedMessagePrompt(message.reviewedMessage);
+        }
+        if (message.type === 'PREPARE_REVIEWED_TRANSACTION_WORKFLOW') {
+          const { authenticatedDocument } = await assertReviewedPageBinding(
+            message.reviewedTransaction,
+          );
+          const record = await getWorkflowExecutor().prepare({
+            workflowId: message.workflowId,
+            reviewedTransaction: message.reviewedTransaction,
+            authenticatedDocument,
+            lastValidBlockHeight: message.lastValidBlockHeight,
+            expiresAtMs: message.expiresAtMs,
+            ...(message.altLifecycleState === undefined
+              ? {}
+              : {
+                  altLifecycleState: parseAddressLookupTableLifecycleState(
+                    message.altLifecycleState,
+                  ),
+                }),
+          });
+          return workflowResult(record);
+        }
+        if (message.type === 'GET_REVIEWED_TRANSACTION_WORKFLOW') {
+          const record = await getWorkflowExecutor().get(message.workflowId);
+          if (record !== null) await assertReviewedRouteBinding(record.reviewedTransaction);
+          return workflowResult(record);
+        }
+        if (message.type === 'ACKNOWLEDGE_INTERRUPTED_WALLET_PROMPT') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) await assertReviewedRouteBinding(current.reviewedTransaction);
+          return workflowResult(
+            await getWorkflowExecutor().acknowledgeInterruptedWalletPrompt(message.workflowId),
+          );
+        }
+        if (message.type === 'ABANDON_REVIEWED_TRANSACTION_WORKFLOW') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) await assertReviewedRouteBinding(current.reviewedTransaction);
+          return workflowResult(
+            await getWorkflowExecutor().abandonUnattemptedWorkflow(message.workflowId),
+          );
+        }
+        if (message.type === 'SIMULATE_REVIEWED_TRANSACTION_WORKFLOW') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) {
+            await assertReviewedPageBinding(
+              current.reviewedTransaction,
+              current.authenticatedDocument,
+            );
+          }
+          return workflowResult(await getWorkflowExecutor().simulate(message.workflowId));
+        }
+        if (message.type === 'SIGN_REVIEWED_TRANSACTION_WORKFLOW') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) {
+            await assertAuthenticatedReviewedPage(
+              current.reviewedTransaction,
+              current.authenticatedDocument,
+            );
+          }
+          return workflowResult(await getWorkflowExecutor().sign(message.workflowId));
+        }
+        if (message.type === 'SEND_REVIEWED_TRANSACTION_WORKFLOW') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) {
+            await assertReviewedRouteBinding(current.reviewedTransaction);
+          }
+          return workflowResult(await getWorkflowExecutor().send(message.workflowId));
+        }
+        if (message.type === 'OBSERVE_REVIEWED_TRANSACTION_WORKFLOW') {
+          const current = await getWorkflowExecutor().get(message.workflowId);
+          if (current !== null) {
+            await assertReviewedRouteBinding(current.reviewedTransaction);
+          }
+          return workflowResult(await getWorkflowExecutor().observe(message.workflowId));
         }
         return { ok: false };
       };
 
-      void work().then(sendResponse, (error: unknown) =>
+      void work().then(sendResponse, (error: unknown) => {
+        if (isWalletControlMessage) {
+          sendResponse(walletBoundaryFailure(error));
+          return;
+        }
         sendResponse({
           error: {
             code: 'BACKGROUND_REQUEST_FAILED',
             message: error instanceof Error ? error.message : 'Background request failed',
             retryable: false,
           },
-        }),
-      );
+        });
+      });
       return true;
     });
 

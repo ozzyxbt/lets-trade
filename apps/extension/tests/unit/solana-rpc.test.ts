@@ -1,3 +1,4 @@
+import { bytesToBase64 } from '@desk/domain';
 import { PublicKey } from '@solana/web3.js';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -6,7 +7,12 @@ import { checkClassicNftOwnership } from '../../src/lib/solana-rpc';
 const address = (byte: number) => new PublicKey(new Uint8Array(32).fill(byte)).toBase58();
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 
-function rpcResponse(walletAddress: string, mint: string, amount = '1'): Response {
+function rpcResponse(walletAddress: string, mint: string, amount = 1n): Response {
+  const accountData = new Uint8Array(165);
+  accountData.set(new PublicKey(mint).toBytes(), 0);
+  accountData.set(new PublicKey(walletAddress).toBytes(), 32);
+  new DataView(accountData.buffer).setBigUint64(64, amount, true);
+  accountData[108] = 1;
   return new Response(
     JSON.stringify({
       jsonrpc: '2.0',
@@ -17,18 +23,7 @@ function rpcResponse(walletAddress: string, mint: string, amount = '1'): Respons
             account: {
               executable: false,
               owner: TOKEN_PROGRAM,
-              data: {
-                program: 'spl-token',
-                parsed: {
-                  type: 'account',
-                  info: {
-                    mint,
-                    owner: walletAddress,
-                    state: 'initialized',
-                    tokenAmount: { amount, decimals: 0 },
-                  },
-                },
-              },
+              data: [bytesToBase64(accountData), 'base64'],
             },
           },
         ],
@@ -56,7 +51,11 @@ describe('wallet target ownership check', () => {
       params: unknown[];
     };
     expect(requestBody.method).toBe('getTokenAccountsByOwner');
-    expect(requestBody.params.slice(0, 2)).toEqual([walletAddress, { mint }]);
+    expect(requestBody.params).toEqual([
+      walletAddress,
+      { mint },
+      { encoding: 'base64', commitment: 'finalized' },
+    ]);
   });
 
   it('does not treat a zero-balance account as current ownership', async () => {
@@ -67,7 +66,7 @@ describe('wallet target ownership check', () => {
         rpcUrl: 'http://127.0.0.1:8899',
         walletAddress,
         mint,
-        fetch: vi.fn<typeof fetch>().mockResolvedValue(rpcResponse(walletAddress, mint, '0')),
+        fetch: vi.fn<typeof fetch>().mockResolvedValue(rpcResponse(walletAddress, mint, 0n)),
       }),
     ).resolves.toMatchObject({ owned: false, reasonCode: 'NOT_CURRENT_OWNER' });
   });

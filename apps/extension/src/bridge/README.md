@@ -1,0 +1,91 @@
+# Wallet boundary: production-disabled on marketplace pages
+
+Desk Swap intentionally has no persistent page wallet bridge. The former
+one-shot Wallet Standard implementation was deleted from production source;
+the hostile-proxy behavior remains only as a test model.
+
+## Blocking confused-deputy threat
+
+The marketplace owns `MAIN` world and can register a fake wallet named
+`Phantom`. Post-verifying returned bytes does not solve this: the fake feature
+can receive Desk's reviewed payload, call the real Phantom provider with a
+different attacker payload, retain the user-approved signature, and return
+garbage to Desk. Desk rejects the returned garbage, but the hostile page may
+already possess and submit the malicious signature.
+
+This applies to `connect`, `signMessage`, and `signTransaction`: a fake method
+can trigger any different real-wallet prompt. Provider name, discovery,
+`window.solana`, Wallet Standard registration, account candidates, and connect
+results are never authentication or authorization boundaries.
+
+`wallet-transport-policy.ts` therefore keeps every marketplace `MAIN`-world
+wallet method unreachable. `economicActionsEnabled` also remains literal
+`false`. Unit tests prove all three operations stop before the underlying
+provider callback and separately model the hostile proxy/exfiltration attack.
+
+## Required replacement before enablement
+
+Economic prompts may be enabled only after an audited transport provides all of
+the following:
+
+- execution from an extension-controlled page or another exact trusted Desk
+  signer origin that the marketplace cannot script, wrap, or navigate;
+- an authenticated official Phantom protocol/endpoint, rather than provider
+  name or page registration;
+- exact request/response correlation and a user-visible full public-key/domain
+  confirmation in trusted UI;
+- exact reviewed message/transaction bytes delivered directly to that trusted
+  endpoint, with no marketplace intermediary;
+- extension-world revalidation of message bytes, compiled transaction message,
+  expected Ed25519 signature, program, genesis hash, on-chain ProtocolConfig,
+  page/session binding, blockhash, finalized ownership, and frozen ALT both
+  before and after the prompt;
+- adversarial tests showing a hostile marketplace cannot cause any underlying
+  wallet call, substitute payloads, observe signatures, or submit signed bytes.
+
+An official deep link is acceptable only if its protocol authenticates the
+wallet endpoint and binds the exact payload/response; merely opening a URL from
+the hostile page is not enough.
+
+## Fail-closed execution substrate
+
+The extension can persist and validate reviewed workflows without prompting a
+wallet. Records are versioned, TTL-bounded, full-command-digested, revisioned,
+and parsed as hostile input. Per-workflow serialization prevents competing
+simulation, prompt, or send transitions. Signed bytes are persisted before
+send; after any actual or ambiguous send invocation, P0 only polls the exact
+signature and never resends. Interrupted prompts require an explicit user acknowledgement
+that only clears the claim and never automatically prompts again. Signed
+transaction recovery/terminal records and reviewed-message signature records
+forbid prompts and new/repeated sends at the reviewed resource expiry; only an
+already-attempted exact signature may be observed without another side effect
+until the 24-hour privacy cap. Records are then rejected and purged from
+extension-local storage on the next successful background startup.
+
+Prompt, simulation, and any path capable of a new send are bound to Chrome's
+trusted `documentId`; the route-watcher channel is not used as document
+identity, so an MV3 worker restart does not invalidate the unchanged document.
+A real reload changes `documentId` and forbids another prompt/send. Recovery of
+an already-attempted signature is deliberately side-effect-free and may cross a
+same-route reload or browser-restored tab ID after rechecking the exact active
+origin, route, mint, and chain. Signature absence after blockhash expiry is
+terminal only after finalized blockhash invalidity and a later, context-ordered
+status absence observation; processed/confirmed errors remain provisional.
+
+The intended create ordering is: exact ALT lifecycle observed frozen and active
+at finalized commitment, create approvals finalized, exact offer envelope
+signed, then API publish. Offer signing is bound to those persisted workflows.
+Cancel/attempt API intents are bound to their workflow signature and state.
+Missing ALT create state after its recent slot ages out requires a fresh plan,
+table address, and review; existing tables reconcile the immutable plan.
+
+The current native-local P0 candidate cap is two give NFTs. This is disposable
+native-local evidence only, not devnet, production, or deployment-safety
+evidence. API config and finalized on-chain ProtocolConfig must match at an
+integer value from one through two; an admin-lowered value of one remains valid
+and a larger advertised value fails closed.
+
+The live extension boundary also requires the configured executable program to
+be owned by the upgradeable BPF loader. ProgramData/upgrade-authority provenance
+is still explicit deployment evidence required before activation; the current
+flags remain disabled.

@@ -2,6 +2,10 @@ import { z } from 'zod';
 
 import { isSolanaPublicKey } from '../adapters/base58';
 import { ReviewedTransactionCommandSchema } from '../bridge/reviewed-signing';
+import {
+  ReviewedApiIntentSigningCommandSchema,
+  ReviewedOfferSigningCommandSchema,
+} from '../bridge/reviewed-message-signing';
 
 const MarketplaceSchema = z.enum(['collector_crypt', 'phygitals']);
 const StandardHintSchema = z.enum([
@@ -82,12 +86,84 @@ export const WalletOwnershipCheckSchema = z
   })
   .strict();
 
-export const RuntimeMessageSchema = z.discriminatedUnion('type', [
+const WorkflowIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:-]+$/);
+
+export const PrepareReviewedTransactionWorkflowCommandSchema = z
+  .object({
+    type: z.literal('PREPARE_REVIEWED_TRANSACTION_WORKFLOW'),
+    workflowId: WorkflowIdSchema,
+    reviewedTransaction: ReviewedTransactionCommandSchema,
+    lastValidBlockHeight: z.string().regex(/^(?:0|[1-9][0-9]*)$/),
+    expiresAtMs: z.number().int().positive(),
+    altLifecycleState: z.unknown().optional(),
+  })
+  .strict();
+
+function workflowCommand<const Type extends string>(type: Type) {
+  return z.object({ type: z.literal(type), workflowId: WorkflowIdSchema }).strict();
+}
+
+export const SimulateReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'SIMULATE_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const SignReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'SIGN_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const SendReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'SEND_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const ObserveReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'OBSERVE_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const GetReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'GET_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const AcknowledgeInterruptedWalletPromptCommandSchema = workflowCommand(
+  'ACKNOWLEDGE_INTERRUPTED_WALLET_PROMPT',
+);
+export const AbandonReviewedTransactionWorkflowCommandSchema = workflowCommand(
+  'ABANDON_REVIEWED_TRANSACTION_WORKFLOW',
+);
+export const ListRecoverableReviewedTransactionWorkflowsCommandSchema = z
+  .object({ type: z.literal('LIST_RECOVERABLE_REVIEWED_TRANSACTION_WORKFLOWS') })
+  .strict();
+
+export const AcknowledgeInterruptedReviewedMessagePromptCommandSchema = z
+  .object({
+    type: z.literal('ACKNOWLEDGE_INTERRUPTED_REVIEWED_MESSAGE_PROMPT'),
+    reviewedMessage: z.union([
+      ReviewedOfferSigningCommandSchema,
+      ReviewedApiIntentSigningCommandSchema,
+    ]),
+  })
+  .strict();
+
+export const ListInterruptedReviewedMessagePromptsCommandSchema = z
+  .object({ type: z.literal('LIST_INTERRUPTED_REVIEWED_MESSAGE_PROMPTS') })
+  .strict();
+
+export const RuntimeMessageSchema = z.union([
   ContentInitMessageSchema,
   PageAssetCandidateMessageSchema,
   PageAssetUnresolvedMessageSchema,
   WalletOwnershipCheckSchema,
-  ReviewedTransactionCommandSchema,
+  ReviewedOfferSigningCommandSchema,
+  ReviewedApiIntentSigningCommandSchema,
+  PrepareReviewedTransactionWorkflowCommandSchema,
+  SimulateReviewedTransactionWorkflowCommandSchema,
+  SignReviewedTransactionWorkflowCommandSchema,
+  SendReviewedTransactionWorkflowCommandSchema,
+  ObserveReviewedTransactionWorkflowCommandSchema,
+  GetReviewedTransactionWorkflowCommandSchema,
+  AcknowledgeInterruptedWalletPromptCommandSchema,
+  AbandonReviewedTransactionWorkflowCommandSchema,
+  ListRecoverableReviewedTransactionWorkflowsCommandSchema,
+  AcknowledgeInterruptedReviewedMessagePromptCommandSchema,
+  ListInterruptedReviewedMessagePromptsCommandSchema,
   z.object({ type: z.literal('GET_ACTIVE_TAB_CONTEXT') }).strict(),
 ]);
 

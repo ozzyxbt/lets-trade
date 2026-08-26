@@ -1,0 +1,1032 @@
+import { base64ToBytes, bytesToBase64, decodeCanonicalOffer } from '@desk/domain';
+import {
+  clearAddressLookupTableLifecycleSubmission,
+  createTransactionOrchestrationState,
+  digestTransactionBytes,
+  getTransactionOrchestrationAction,
+  mapSolanaError,
+  parseTransactionOrchestrationState,
+  reconcileAddressLookupTableLifecycle,
+  recordAddressLookupTableLifecycleSubmission,
+  reduceTransactionOrchestration,
+  SolanaClientError,
+  type AddressLookupTableLifecycleState,
+} from '@desk/solana-client';
+
+import {
+  P0_SAFE_MAX_GIVE_NFTS,
+  validateSignedReviewedTransactionCommand,
+  validateReviewedTransactionCommand,
+  type ReviewedTransactionCommand,
+} from '../bridge/reviewed-signing';
+import type { AuthenticatedDocumentBinding } from '../bridge/authenticated-document';
+import {
+  assertWalletPreservedTransaction,
+  assertWalletSignatureAuthentic,
+} from '../bridge/transaction-integrity';
+import {
+  getFinalizedAddressLookupTableObservation,
+  getFinalizedBlockHeight,
+  getFinalizedChainDomainObservation,
+  getFinalizedSignatureObservation,
+  sendExactSignedTransaction,
+  simulateExactUnsignedTransaction,
+  type FinalizedChainDomainObservation,
+  type FinalizedSignatureObservation,
+} from '../lib/transaction-rpc';
+import {
+  createTransactionWorkflowRecord,
+  extractReviewedTransactionSignature,
+  transactionOperationForAction,
+  updateTransactionWorkflowRecord,
+  type TransactionWorkflowStore,
+  type TransactionWorkflowRecord,
+} from './workflow-store';
+import { authenticatePersistedReviewedTransaction } from './workflow-authentication';
+
+export type ApiProtocolDomain = Readonly<{
+  cluster: 'localnet' | 'devnet';
+  clusterGenesisHash: string;
+  programId: string;
+  usdcMint: string;
+  allowedTokenPrograms: readonly string[];
+  finality: 'finalized';
+  feeBps: 0;
+  maxGiveNfts: number;
+}>;
+
+export type TransactionWorkflowExecutionDependencies = Readonly<{
+  store: TransactionWorkflowStore;
+  rpcUrl: string;
+  configuredProgramId: string;
+  configuredChain: 'solana:localnet' | 'solana:devnet';
+  economicActionsEnabled: () => boolean;
+  assertExecutionContext: (
+    command: ReviewedTransactionCommand,
+    phase:
+      | 'prepare'
+      | 'simulation'
+      | 'wallet_prompt'
+      | 'post_wallet'
+      | 'send'
+      | 'observe'
+      | 'recovery_observe',
+    authenticatedDocument: AuthenticatedDocumentBinding,
+  ) => Promise<void>;
+  assertFinalizedActionState: (
+    command: ReviewedTransactionCommand,
+    phase: 'simulation' | 'wallet_prompt' | 'post_wallet' | 'send',
+    minContextSlot: number,
+  ) => Promise<{ observedSlot: number }>;
+  getApiProtocolDomain: () => Promise<ApiProtocolDomain>;
+  requestWalletSignature: (
+    command: ReviewedTransactionCommand,
+    authenticatedDocument: AuthenticatedDocumentBinding,
+    onWalletInvocationStarted: () => void,
+    assertInvocationReady: () => Promise<void>,
+  ) => Promise<{ signedTransactionBase64: string }>;
+  now?: () => number;
+  getBlockHeight?: typeof getFinalizedBlockHeight;
+  getChainDomain?: typeof getFinalizedChainDomainObservation;
+  getSignatureObservation?: typeof getFinalizedSignatureObservation;
+  getAltObservation?: typeof getFinalizedAddressLookupTableObservation;
+  simulate?: typeof simulateExactUnsignedTransaction;
+  send?: typeof sendExactSignedTransaction;
+}>;
+
+type PrepareTransactionWorkflowInput = Readonly<{
+  workflowId: string;
+  reviewedTransaction: ReviewedTransactionCommand;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+  lastValidBlockHeight: string;
+  expiresAtMs: number;
+  altLifecycleState?: AddressLookupTableLifecycleState;
+}>;
+
+/** Promise-tail lock: one workflow ID can have only one transition in flight. */
+export class WorkflowSerialExecutor {
+  readonly #tails = new Map<string, Promise<void>>();
+
+  async run<T>(workflowId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#tails.get(workflowId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.catch(() => undefined).then(() => gate);
+    this.#tails.set(workflowId, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.#tails.get(workflowId) === tail) this.#tails.delete(workflowId);
+    }
+  }
+}
+
+function requireWorkflow(record: TransactionWorkflowRecord | null): TransactionWorkflowRecord {
+  if (record === null) {
+    throw new SolanaClientError('INTENT_MISMATCH', 'Transaction workflow was not found.');
+  }
+  return record;
+}
+
+function assertEconomicActionsEnabled(enabled: () => boolean): void {
+  if (!enabled()) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Economic actions remain disabled until every P0 integration gate is complete.',
+    );
+  }
+}
+
+export class TransactionWorkflowExecutor {
+  readonly #dependencies: TransactionWorkflowExecutionDependencies;
+  readonly #serial = new WorkflowSerialExecutor();
+
+  constructor(dependencies: TransactionWorkflowExecutionDependencies) {
+    this.#dependencies = dependencies;
+  }
+
+  #now(): number {
+    return (this.#dependencies.now ?? Date.now)();
+  }
+
+  async #assertLiveDomain(
+    command: ReviewedTransactionCommand,
+  ): Promise<FinalizedChainDomainObservation> {
+    if (
+      command.chain !== this.#dependencies.configuredChain ||
+      command.review.programId !== this.#dependencies.configuredProgramId
+    ) {
+      throw new SolanaClientError(
+        'DOMAIN_MISMATCH',
+        'Reviewed transaction differs from the extension build domain.',
+      );
+    }
+    const [chain, api] = await Promise.all([
+      (this.#dependencies.getChainDomain ?? getFinalizedChainDomainObservation)({
+        rpcUrl: this.#dependencies.rpcUrl,
+        programId: this.#dependencies.configuredProgramId,
+      }),
+      this.#dependencies.getApiProtocolDomain(),
+    ]);
+    const offer = decodeCanonicalOffer(base64ToBytes(command.review.canonicalOfferBase64));
+    const giveNftCount = offer.give.filter((leg) => leg.type === 'nft').length;
+    const offerTokenPrograms = [...offer.get, ...offer.give]
+      .filter((leg) => leg.type === 'nft')
+      .map((leg) => leg.tokenProgram);
+    const offerUsdcMints = [...offer.get, ...offer.give]
+      .filter((leg) => leg.type === 'spl_token')
+      .map((leg) => leg.mint);
+    const expectedCluster = this.#dependencies.configuredChain.replace('solana:', '');
+    const tokenProgramsMatch =
+      api.allowedTokenPrograms.length === chain.protocolConfigAllowedTokenPrograms.length &&
+      api.allowedTokenPrograms.every(
+        (program, index) => program === chain.protocolConfigAllowedTokenPrograms[index],
+      );
+    const pausedForUnsafeAction = chain.protocolConfigPaused && command.review.action !== 'cancel';
+    if (
+      api.cluster !== expectedCluster ||
+      api.finality !== 'finalized' ||
+      api.feeBps !== 0 ||
+      api.programId !== this.#dependencies.configuredProgramId ||
+      chain.programId !== this.#dependencies.configuredProgramId ||
+      command.review.programId !== api.programId ||
+      command.review.expectedClusterGenesisHash !== api.clusterGenesisHash ||
+      command.review.expectedClusterGenesisHash !== chain.genesisHash ||
+      chain.protocolConfigGenesisHash !== chain.genesisHash ||
+      pausedForUnsafeAction ||
+      chain.protocolConfigFeeBps !== 0 ||
+      api.usdcMint !== chain.protocolConfigUsdcMint ||
+      !tokenProgramsMatch ||
+      offerTokenPrograms.some((program) => !api.allowedTokenPrograms.includes(program)) ||
+      offerUsdcMints.some((mint) => mint !== api.usdcMint) ||
+      !Number.isInteger(api.maxGiveNfts) ||
+      api.maxGiveNfts < 1 ||
+      api.maxGiveNfts > P0_SAFE_MAX_GIVE_NFTS ||
+      api.maxGiveNfts !== chain.protocolConfigMaxGiveNfts ||
+      giveNftCount > api.maxGiveNfts
+    ) {
+      throw new SolanaClientError(
+        'DOMAIN_MISMATCH',
+        'Finalized RPC, API config, on-chain ProtocolConfig, and reviewed domain disagree.',
+      );
+    }
+    return chain;
+  }
+
+  async #observeBlockHeight(record: TransactionWorkflowRecord): Promise<TransactionWorkflowRecord> {
+    const current = await this.#dependencies.store.assertUnchanged(record);
+    const blockHeight = await (this.#dependencies.getBlockHeight ?? getFinalizedBlockHeight)({
+      rpcUrl: this.#dependencies.rpcUrl,
+    });
+    const orchestration = reduceTransactionOrchestration(current.orchestration, {
+      type: 'block_height_observed',
+      blockHeight,
+    });
+    const next = await updateTransactionWorkflowRecord(current, { orchestration }, this.#now());
+    await this.#dependencies.store.replace(current, next);
+    return next;
+  }
+
+  async #reconcileAltBeforePrepare(input: {
+    command: ReviewedTransactionCommand;
+    state: AddressLookupTableLifecycleState;
+  }): Promise<AddressLookupTableLifecycleState> {
+    if (input.command.review.action !== 'alt_lifecycle') return input.state;
+    const observation = await (
+      this.#dependencies.getAltObservation ?? getFinalizedAddressLookupTableObservation
+    )({
+      rpcUrl: this.#dependencies.rpcUrl,
+      tableAddress: input.command.review.plan.tableAddress,
+    });
+    if (
+      observation.kind === 'missing' &&
+      input.command.review.stepIndex === 0 &&
+      BigInt(observation.observedSlot) > BigInt(input.command.review.plan.recentSlot) + 150n
+    ) {
+      throw new SolanaClientError(
+        'BLOCKHASH_EXPIRED',
+        'ALT create recentSlot is stale; build a fresh plan/table address and review it again.',
+      );
+    }
+    const reconciliation = reconcileAddressLookupTableLifecycle(input.state, observation);
+    if (
+      reconciliation.action.kind !== 'submit_step' ||
+      reconciliation.action.stepIndex !== input.command.review.stepIndex
+    ) {
+      throw new SolanaClientError(
+        'ADDRESS_LOOKUP_MISMATCH',
+        'Reviewed ALT transaction is not the next finalized lifecycle step.',
+      );
+    }
+    return reconciliation.state;
+  }
+
+  async #assertFinalizedActionState(
+    record: TransactionWorkflowRecord,
+    phase: 'simulation' | 'wallet_prompt' | 'post_wallet' | 'send',
+    minContextSlot: number,
+  ): Promise<number> {
+    const action = await this.#dependencies.assertFinalizedActionState(
+      record.reviewedTransaction,
+      phase,
+      minContextSlot,
+    );
+    let observedSlot = Math.max(minContextSlot, action.observedSlot);
+    if (record.reviewedTransaction.review.action !== 'alt_lifecycle') return observedSlot;
+    if (record.altLifecycleState === null) {
+      throw new SolanaClientError(
+        'ADDRESS_LOOKUP_MISMATCH',
+        'Reviewed ALT step has no authenticated lifecycle state.',
+      );
+    }
+    let lifecycle = record.altLifecycleState;
+    if (lifecycle.inFlight !== null) {
+      if (
+        phase !== 'send' ||
+        record.sendClaim === null ||
+        lifecycle.inFlight.stepIndex !== record.reviewedTransaction.review.stepIndex ||
+        lifecycle.inFlight.signature !== record.sendClaim.signature
+      ) {
+        throw new SolanaClientError(
+          'ADDRESS_LOOKUP_MISMATCH',
+          'Reviewed ALT lifecycle already has a different submission in flight.',
+        );
+      }
+      // The send claim is persisted before the network call. For the immediate
+      // pre-send check, reconcile a pure validation view with that unsent claim
+      // removed; the persisted crash-recovery state remains unchanged.
+      lifecycle = clearAddressLookupTableLifecycleSubmission(
+        lifecycle,
+        lifecycle.inFlight.signature,
+      );
+    }
+    const observation = await (
+      this.#dependencies.getAltObservation ?? getFinalizedAddressLookupTableObservation
+    )({
+      rpcUrl: this.#dependencies.rpcUrl,
+      tableAddress: record.reviewedTransaction.review.plan.tableAddress,
+      minContextSlot: observedSlot,
+    });
+    if (
+      observation.kind === 'missing' &&
+      record.reviewedTransaction.review.stepIndex === 0 &&
+      BigInt(observation.observedSlot) >
+        BigInt(record.reviewedTransaction.review.plan.recentSlot) + 150n
+    ) {
+      throw new SolanaClientError(
+        'BLOCKHASH_EXPIRED',
+        'ALT create recentSlot is stale; build and review a fresh table plan.',
+      );
+    }
+    const reconciliation = reconcileAddressLookupTableLifecycle(lifecycle, observation);
+    if (
+      reconciliation.action.kind !== 'submit_step' ||
+      reconciliation.action.stepIndex !== record.reviewedTransaction.review.stepIndex
+    ) {
+      throw new SolanaClientError(
+        'ADDRESS_LOOKUP_MISMATCH',
+        'Reviewed ALT step is no longer the exact next finalized lifecycle action.',
+      );
+    }
+    observedSlot = Math.max(observedSlot, observation.observedSlot);
+    return observedSlot;
+  }
+
+  async prepare(input: PrepareTransactionWorkflowInput): Promise<TransactionWorkflowRecord> {
+    return this.#serial.run(input.workflowId, async () => {
+      if ((await this.#dependencies.store.get(input.workflowId)) !== null) {
+        throw new SolanaClientError('INTENT_MISMATCH', 'Transaction workflow already exists.');
+      }
+      await this.#dependencies.assertExecutionContext(
+        input.reviewedTransaction,
+        'prepare',
+        input.authenticatedDocument,
+      );
+      await this.#assertLiveDomain(input.reviewedTransaction);
+      await validateReviewedTransactionCommand(input.reviewedTransaction, undefined, {
+        rpcUrl: this.#dependencies.rpcUrl,
+      });
+      let altLifecycleState = input.altLifecycleState;
+      if (input.reviewedTransaction.review.action === 'alt_lifecycle') {
+        if (altLifecycleState === undefined) {
+          throw new SolanaClientError(
+            'ADDRESS_LOOKUP_MISMATCH',
+            'ALT workflow requires its parsed deterministic lifecycle state.',
+          );
+        }
+        altLifecycleState = await this.#reconcileAltBeforePrepare({
+          command: input.reviewedTransaction,
+          state: altLifecycleState,
+        });
+      } else if (altLifecycleState !== undefined) {
+        throw new SolanaClientError(
+          'ADDRESS_LOOKUP_MISMATCH',
+          'Only ALT workflows may include lifecycle state.',
+        );
+      }
+
+      const unsignedTransactionDigest = await digestTransactionBytes(
+        base64ToBytes(input.reviewedTransaction.transactionBase64),
+      );
+      let orchestration = createTransactionOrchestrationState({
+        operationId: input.workflowId,
+        operation: transactionOperationForAction(input.reviewedTransaction.review.action),
+        unsignedTransactionDigest,
+        recentBlockhash: input.reviewedTransaction.review.recentBlockhash,
+        lastValidBlockHeight: input.lastValidBlockHeight,
+        maxSimulationAttempts: 1,
+        // P0 sends once. Any actual/ambiguous invocation remains
+        // observation-only until coherent finalized success/failure/absence.
+        maxSameBytesSendAttempts: 1,
+      });
+      const currentBlockHeight = await (
+        this.#dependencies.getBlockHeight ?? getFinalizedBlockHeight
+      )({ rpcUrl: this.#dependencies.rpcUrl });
+      orchestration = reduceTransactionOrchestration(orchestration, {
+        type: 'block_height_observed',
+        blockHeight: currentBlockHeight,
+      });
+      const record = await createTransactionWorkflowRecord({
+        workflowId: input.workflowId,
+        reviewedTransaction: input.reviewedTransaction,
+        authenticatedDocument: input.authenticatedDocument,
+        orchestration,
+        expiresAtMs: input.expiresAtMs,
+        ...(altLifecycleState === undefined ? {} : { altLifecycleState }),
+        nowMs: this.#now(),
+      });
+      await this.#dependencies.store.create(record);
+      return record;
+    });
+  }
+
+  async get(workflowId: string): Promise<TransactionWorkflowRecord | null> {
+    return this.#serial.run(workflowId, () => this.#dependencies.store.get(workflowId));
+  }
+
+  /**
+   * Explicit recovery after MV3 termination during a wallet prompt. This only
+   * clears the persisted claim; it never launches another prompt. The user must
+   * review and click sign again in a separate command.
+   */
+  async acknowledgeInterruptedWalletPrompt(
+    workflowId: string,
+  ): Promise<TransactionWorkflowRecord | null> {
+    return this.#serial.run(workflowId, async () => {
+      const record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      if (
+        record.orchestration.phase !== 'awaiting_signature' ||
+        record.walletPromptClaim === null
+      ) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Workflow has no interrupted wallet prompt to acknowledge.',
+        );
+      }
+      // The workflow remains bound to the old document and cannot be safely
+      // prompted again after reload. Explicit ACK abandons it completely; the
+      // user must build, simulate, and review fresh bytes in a new workflow.
+      await this.#dependencies.store.remove(record.workflowId);
+      return null;
+    });
+  }
+
+  async abandonUnattemptedWorkflow(workflowId: string): Promise<null> {
+    return this.#serial.run(workflowId, async () => {
+      const record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      if (
+        record.sendClaim !== null ||
+        record.orchestration.sendAttempts > 0 ||
+        record.orchestration.phase === 'confirming' ||
+        record.orchestration.phase === 'finalized'
+      ) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'An attempted signature must remain available for observation recovery.',
+        );
+      }
+      await this.#dependencies.store.remove(record.workflowId);
+      return null;
+    });
+  }
+
+  async simulate(workflowId: string): Promise<TransactionWorkflowRecord> {
+    return this.#serial.run(workflowId, async () => {
+      let record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      const initialAction = getTransactionOrchestrationAction(record.orchestration);
+      if (initialAction.kind !== 'simulate_exact_unsigned_transaction') {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Workflow is not awaiting exact simulation.',
+        );
+      }
+      const chain = await this.#assertLiveDomain(record.reviewedTransaction);
+      record = await this.#observeBlockHeight(record);
+      if (record.orchestration.phase === 'needs_rebuild') return record;
+      const action = getTransactionOrchestrationAction(record.orchestration);
+      if (action.kind !== 'simulate_exact_unsigned_transaction') {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Simulation transition changed unexpectedly.',
+        );
+      }
+      await validateReviewedTransactionCommand(record.reviewedTransaction, undefined, {
+        rpcUrl: this.#dependencies.rpcUrl,
+      });
+      const current = await this.#dependencies.store.assertUnchanged(record);
+      try {
+        await this.#dependencies.assertExecutionContext(
+          current.reviewedTransaction,
+          'simulation',
+          current.authenticatedDocument,
+        );
+        const actionStateSlot = await this.#assertFinalizedActionState(
+          current,
+          'simulation',
+          chain.observedSlot,
+        );
+        await this.#dependencies.store.assertUnchanged(current);
+        const result = await (this.#dependencies.simulate ?? simulateExactUnsignedTransaction)({
+          rpcUrl: this.#dependencies.rpcUrl,
+          transaction: base64ToBytes(current.reviewedTransaction.transactionBase64),
+          minContextSlot: actionStateSlot,
+        });
+        const orchestration = reduceTransactionOrchestration(current.orchestration, {
+          type: 'simulation_succeeded',
+          unsignedTransactionDigest: action.unsignedTransactionDigest,
+          unitsConsumed: result.unitsConsumed,
+        });
+        const next = await updateTransactionWorkflowRecord(current, { orchestration }, this.#now());
+        await this.#dependencies.store.replace(current, next);
+        return next;
+      } catch (error) {
+        const mapped = mapSolanaError(error);
+        const orchestration = reduceTransactionOrchestration(current.orchestration, {
+          type: 'simulation_failed',
+          unsignedTransactionDigest: action.unsignedTransactionDigest,
+          code: mapped.code,
+          retryable: false,
+        });
+        const next = await updateTransactionWorkflowRecord(current, { orchestration }, this.#now());
+        await this.#dependencies.store.replace(current, next);
+        return next;
+      }
+    });
+  }
+
+  async #clearKnownFailedWalletPrompt(
+    claimed: TransactionWorkflowRecord,
+  ): Promise<TransactionWorkflowRecord> {
+    const current = await this.#dependencies.store.assertUnchanged(claimed);
+    const next = await updateTransactionWorkflowRecord(
+      current,
+      { walletPromptClaim: null },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, next);
+    return next;
+  }
+
+  async sign(workflowId: string): Promise<TransactionWorkflowRecord> {
+    return this.#serial.run(workflowId, async () => {
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      let record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      let action = getTransactionOrchestrationAction(record.orchestration);
+      if (action.kind !== 'request_wallet_signature' || record.walletPromptClaim !== null) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Workflow is not available for a new explicit wallet prompt.',
+        );
+      }
+      const prePromptChain = await this.#assertLiveDomain(record.reviewedTransaction);
+      record = await this.#observeBlockHeight(record);
+      action = getTransactionOrchestrationAction(record.orchestration);
+      if (action.kind !== 'request_wallet_signature') {
+        throw new SolanaClientError(
+          'BLOCKHASH_EXPIRED',
+          'Transaction expired before the wallet prompt.',
+        );
+      }
+      await validateReviewedTransactionCommand(record.reviewedTransaction, undefined, {
+        rpcUrl: this.#dependencies.rpcUrl,
+      });
+
+      const claim = {
+        generation: record.orchestration.generation,
+        requestId: crypto.randomUUID(),
+        requestedAtMs: this.#now(),
+      };
+      const claimed = await updateTransactionWorkflowRecord(
+        record,
+        { walletPromptClaim: claim },
+        this.#now(),
+      );
+      await this.#dependencies.store.replace(record, claimed);
+
+      let response: { signedTransactionBase64: string };
+      let walletInvocationStarted = false;
+      try {
+        await this.#dependencies.store.assertUnchanged(claimed);
+        await this.#dependencies.assertExecutionContext(
+          claimed.reviewedTransaction,
+          'wallet_prompt',
+          claimed.authenticatedDocument,
+        );
+        await this.#assertFinalizedActionState(
+          claimed,
+          'wallet_prompt',
+          prePromptChain.observedSlot,
+        );
+        await this.#dependencies.store.assertUnchanged(claimed);
+        // Action-state RPC can outlive the reviewed page document. Recheck the
+        // exact background-authenticated document immediately before invoking
+        // the trusted signer.
+        await this.#dependencies.assertExecutionContext(
+          claimed.reviewedTransaction,
+          'wallet_prompt',
+          claimed.authenticatedDocument,
+        );
+        response = await this.#dependencies.requestWalletSignature(
+          claimed.reviewedTransaction,
+          claimed.authenticatedDocument,
+          () => {
+            walletInvocationStarted = true;
+          },
+          async () => {
+            const current = await this.#dependencies.store.assertUnchanged(claimed);
+            const immediateChain = await this.#assertLiveDomain(current.reviewedTransaction);
+            await this.#assertFinalizedActionState(
+              current,
+              'wallet_prompt',
+              immediateChain.observedSlot,
+            );
+            await this.#dependencies.store.assertUnchanged(claimed);
+            await this.#dependencies.assertExecutionContext(
+              current.reviewedTransaction,
+              'wallet_prompt',
+              current.authenticatedDocument,
+            );
+          },
+        );
+      } catch (error) {
+        if (!walletInvocationStarted) await this.#clearKnownFailedWalletPrompt(claimed);
+        throw error;
+      }
+
+      // Once the trusted transport was invoked, every failure below is
+      // ambiguous with respect to a real wallet prompt. Nothing clears the
+      // persisted claim; only a separate explicit ACK may do that.
+      const signedBytes = base64ToBytes(response.signedTransactionBase64);
+      const unsignedBytes = base64ToBytes(claimed.reviewedTransaction.transactionBase64);
+      assertWalletPreservedTransaction({
+        unsignedTransaction: unsignedBytes,
+        signedTransaction: signedBytes,
+        kind: claimed.reviewedTransaction.transactionKind,
+        expectedSigner: claimed.reviewedTransaction.address,
+      });
+      await assertWalletSignatureAuthentic({
+        signedTransaction: signedBytes,
+        kind: claimed.reviewedTransaction.transactionKind,
+        expectedSigner: claimed.reviewedTransaction.address,
+      });
+      await validateSignedReviewedTransactionCommand(
+        claimed.reviewedTransaction,
+        signedBytes,
+        undefined,
+        { rpcUrl: this.#dependencies.rpcUrl },
+      );
+      // A wallet prompt can last long enough for the RPC/API/config domain to
+      // change. Re-observe it before accepting any returned bytes.
+      const postPromptChain = await this.#assertLiveDomain(claimed.reviewedTransaction);
+      await this.#dependencies.assertExecutionContext(
+        claimed.reviewedTransaction,
+        'post_wallet',
+        claimed.authenticatedDocument,
+      );
+      await this.#assertFinalizedActionState(claimed, 'post_wallet', postPromptChain.observedSlot);
+      const signedTransactionDigest = await digestTransactionBytes(signedBytes);
+      const current = await this.#dependencies.store.assertUnchanged(claimed);
+      const signature = extractReviewedTransactionSignature(
+        signedBytes,
+        current.reviewedTransaction,
+      );
+      const orchestration = reduceTransactionOrchestration(current.orchestration, {
+        type: 'wallet_signed',
+        unsignedTransactionDigest: action.unsignedTransactionDigest,
+        recentBlockhash: action.recentBlockhash,
+        signedTransactionDigest,
+        signature,
+      });
+      const next = await updateTransactionWorkflowRecord(
+        current,
+        {
+          orchestration,
+          signedTransactionBase64: bytesToBase64(signedBytes),
+          walletPromptClaim: null,
+        },
+        this.#now(),
+      );
+      // Finalized post-prompt state validation and record construction are
+      // awaited. Recheck the exact document/session once more before accepting
+      // the signed bytes and clearing the ambiguous prompt claim.
+      await this.#dependencies.assertExecutionContext(
+        claimed.reviewedTransaction,
+        'post_wallet',
+        claimed.authenticatedDocument,
+      );
+      // Persist authenticated signed bytes and awaiting_send before any send.
+      await this.#dependencies.store.replace(current, next);
+      return next;
+    });
+  }
+
+  async #authenticatePersistedSignedBytes(record: TransactionWorkflowRecord): Promise<Uint8Array> {
+    return authenticatePersistedReviewedTransaction(record);
+  }
+
+  async #validatePersistedSignedBytesForSend(
+    record: TransactionWorkflowRecord,
+  ): Promise<Uint8Array> {
+    const signedBytes = await this.#authenticatePersistedSignedBytes(record);
+    await validateSignedReviewedTransactionCommand(
+      record.reviewedTransaction,
+      signedBytes,
+      undefined,
+      { rpcUrl: this.#dependencies.rpcUrl },
+    );
+    return signedBytes;
+  }
+
+  async #pollCurrent(record: TransactionWorkflowRecord): Promise<TransactionWorkflowRecord> {
+    let current = record;
+    if (current.orchestration.phase === 'awaiting_send' && current.sendClaim !== null) {
+      const orchestration = reduceTransactionOrchestration(current.orchestration, {
+        type: 'send_result',
+        signedTransactionDigest: current.sendClaim.signedTransactionDigest,
+        signature: current.sendClaim.signature,
+        outcome: 'ambiguous',
+      });
+      const confirming = await updateTransactionWorkflowRecord(
+        current,
+        { orchestration, sendClaim: null },
+        this.#now(),
+      );
+      await this.#dependencies.store.replace(current, confirming);
+      current = confirming;
+    }
+    const action = getTransactionOrchestrationAction(current.orchestration);
+    if (action.kind !== 'poll_finalized_signature') {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Workflow has no ambiguous or accepted signature to observe.',
+      );
+    }
+    // Observation authenticates only the exact attempted bytes/signature. It
+    // must remain possible after offer expiry or live ALT/config mutation and
+    // can never authorize a new send.
+    await this.#authenticatePersistedSignedBytes(current);
+    const unchanged = await this.#dependencies.store.assertUnchanged(current);
+    const observation = await (
+      this.#dependencies.getSignatureObservation ?? getFinalizedSignatureObservation
+    )({
+      rpcUrl: this.#dependencies.rpcUrl,
+      signature: action.signature,
+      recentBlockhash: unchanged.orchestration.recentBlockhash,
+      lastValidBlockHeight: unchanged.orchestration.lastValidBlockHeight,
+    });
+    const orchestration = reduceTransactionOrchestration(unchanged.orchestration, {
+      type: 'confirmation_observed',
+      signature: action.signature,
+      blockHeight: observation.observedBlockHeight,
+      status: observation.status,
+      ...(observation.code === undefined ? {} : { code: observation.code }),
+    });
+    const next = await updateTransactionWorkflowRecord(
+      unchanged,
+      { orchestration, sendClaim: null },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(unchanged, next);
+    return this.#reconcileAltAfterObservation(next, observation);
+  }
+
+  async #reconcileAltAfterObservation(
+    record: TransactionWorkflowRecord,
+    transactionObservation: FinalizedSignatureObservation,
+  ): Promise<TransactionWorkflowRecord> {
+    if (
+      record.reviewedTransaction.review.action !== 'alt_lifecycle' ||
+      record.altLifecycleState === null
+    ) {
+      return record;
+    }
+    const tableAddress = record.reviewedTransaction.review.plan.tableAddress;
+    let lifecycle = record.altLifecycleState;
+    if (
+      record.orchestration.phase === 'needs_rebuild' &&
+      transactionObservation.status === 'not_found'
+    ) {
+      // An absent, expired create must use a fresh finalized recentSlot and a
+      // newly reviewed plan/table address. Existing-table steps can safely
+      // reconcile the same plan after the old signature is proven absent.
+      if (record.reviewedTransaction.review.stepIndex === 0) return record;
+      if (lifecycle.inFlight !== null) {
+        lifecycle = clearAddressLookupTableLifecycleSubmission(
+          lifecycle,
+          lifecycle.inFlight.signature,
+        );
+      }
+    } else if (record.orchestration.phase !== 'finalized') {
+      return record;
+    }
+    const current = await this.#dependencies.store.assertUnchanged(record);
+    const observation = await (
+      this.#dependencies.getAltObservation ?? getFinalizedAddressLookupTableObservation
+    )({
+      rpcUrl: this.#dependencies.rpcUrl,
+      tableAddress,
+    });
+    const reconciliation = reconcileAddressLookupTableLifecycle(lifecycle, observation);
+    const next = await updateTransactionWorkflowRecord(
+      current,
+      { altLifecycleState: reconciliation.state },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, next);
+    return next;
+  }
+
+  async #resumeAttemptedSignatureObservation(
+    record: TransactionWorkflowRecord,
+  ): Promise<TransactionWorkflowRecord> {
+    if (
+      record.orchestration.phase !== 'awaiting_send' ||
+      record.orchestration.sendAttempts < 1 ||
+      record.sendClaim !== null
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Workflow has no attempted exact signature to recover.',
+      );
+    }
+    const current = await this.#dependencies.store.assertUnchanged(record);
+    const orchestration = parseTransactionOrchestrationState({
+      ...current.orchestration,
+      phase: 'confirming',
+      confirmationStatus: 'not_found',
+      failure: null,
+    });
+    const confirming = await updateTransactionWorkflowRecord(
+      current,
+      { orchestration },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, confirming);
+    return this.#pollCurrent(confirming);
+  }
+
+  async send(workflowId: string): Promise<TransactionWorkflowRecord> {
+    return this.#serial.run(workflowId, async () => {
+      let record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      if (record.sendClaim !== null || record.orchestration.phase === 'confirming') {
+        // Crash/ambiguous recovery always polls first; it never re-prompts and
+        // never sends different bytes.
+        await this.#dependencies.assertExecutionContext(
+          record.reviewedTransaction,
+          'recovery_observe',
+          record.authenticatedDocument,
+        );
+        return this.#pollCurrent(record);
+      }
+      if (record.orchestration.phase === 'awaiting_send' && record.orchestration.sendAttempts > 0) {
+        // A prior provisional absence never authorizes height-only expiry or a
+        // resend. Poll the exact signature first so a transaction that landed
+        // between reads is finalized instead of incorrectly rebuilt.
+        await this.#dependencies.assertExecutionContext(
+          record.reviewedTransaction,
+          'recovery_observe',
+          record.authenticatedDocument,
+        );
+        return this.#resumeAttemptedSignatureObservation(record);
+      }
+      await this.#dependencies.assertExecutionContext(
+        record.reviewedTransaction,
+        'send',
+        record.authenticatedDocument,
+      );
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      let action = getTransactionOrchestrationAction(record.orchestration);
+      if (action.kind !== 'send_exact_signed_transaction') {
+        throw new SolanaClientError('INTENT_MISMATCH', 'Workflow is not awaiting an exact send.');
+      }
+      record = await this.#observeBlockHeight(record);
+      action = getTransactionOrchestrationAction(record.orchestration);
+      if (action.kind !== 'send_exact_signed_transaction') return record;
+      const signedBytes = await this.#validatePersistedSignedBytesForSend(record);
+      const chain = await this.#assertLiveDomain(record.reviewedTransaction);
+
+      let altLifecycleState = record.altLifecycleState;
+      if (
+        record.reviewedTransaction.review.action === 'alt_lifecycle' &&
+        altLifecycleState !== null &&
+        altLifecycleState.inFlight === null
+      ) {
+        altLifecycleState = recordAddressLookupTableLifecycleSubmission(altLifecycleState, {
+          stepIndex: record.reviewedTransaction.review.stepIndex,
+          signature: action.signature,
+          submittedAtSlot: chain.observedSlot,
+        });
+      }
+      const claimed = await updateTransactionWorkflowRecord(
+        record,
+        {
+          sendClaim: {
+            generation: record.orchestration.generation,
+            signedTransactionDigest: action.signedTransactionDigest,
+            signature: action.signature,
+            requestedAtMs: this.#now(),
+          },
+          ...(altLifecycleState === null ? {} : { altLifecycleState }),
+        },
+        this.#now(),
+      );
+      await this.#dependencies.store.replace(record, claimed);
+      await this.#dependencies.store.assertUnchanged(claimed);
+
+      let outcome: 'accepted' | 'ambiguous' = 'accepted';
+      let sendInvocationStarted = false;
+      try {
+        await this.#dependencies.assertExecutionContext(
+          claimed.reviewedTransaction,
+          'send',
+          claimed.authenticatedDocument,
+        );
+        await this.#dependencies.store.assertUnchanged(claimed);
+        // Re-observe the complete finalized ProtocolConfig and action state after
+        // the page/session check, then compare storage once more before the exact
+        // signed bytes enter sendRawTransaction.
+        const finalChain = await this.#assertLiveDomain(claimed.reviewedTransaction);
+        const finalActionSlot = await this.#assertFinalizedActionState(
+          claimed,
+          'send',
+          finalChain.observedSlot,
+        );
+        await this.#dependencies.store.assertUnchanged(claimed);
+        // Domain/action observations are asynchronous. Recheck the exact page,
+        // document epoch, and trusted session immediately before the network
+        // side effect.
+        await this.#dependencies.assertExecutionContext(
+          claimed.reviewedTransaction,
+          'send',
+          claimed.authenticatedDocument,
+        );
+        if (this.#now() >= claimed.expiresAtMs) {
+          throw new SolanaClientError(
+            'BLOCKHASH_EXPIRED',
+            'Reviewed transaction expired during final send authorization.',
+          );
+        }
+        sendInvocationStarted = true;
+        try {
+          const returnedSignature = await (this.#dependencies.send ?? sendExactSignedTransaction)({
+            rpcUrl: this.#dependencies.rpcUrl,
+            transaction: signedBytes,
+            minContextSlot: finalActionSlot,
+          });
+          if (returnedSignature !== action.signature) outcome = 'ambiguous';
+        } catch {
+          // Once sendRawTransaction is invoked, transport/RPC errors are
+          // ambiguous. Persist confirming and poll the authenticated signature.
+          outcome = 'ambiguous';
+        }
+      } catch (cause) {
+        if (!sendInvocationStarted) {
+          const current = await this.#dependencies.store.assertUnchanged(claimed);
+          if (this.#now() >= current.expiresAtMs) {
+            // An expired, never-invoked review cannot return to awaiting_send;
+            // remove it rather than persisting a fictitious ambiguous attempt.
+            await this.#dependencies.store.remove(current.workflowId);
+            throw cause;
+          }
+          let clearedAltLifecycleState = current.altLifecycleState;
+          if (
+            clearedAltLifecycleState?.inFlight !== null &&
+            clearedAltLifecycleState?.inFlight.signature === action.signature
+          ) {
+            clearedAltLifecycleState = clearAddressLookupTableLifecycleSubmission(
+              clearedAltLifecycleState,
+              action.signature,
+            );
+          }
+          const released = await updateTransactionWorkflowRecord(
+            current,
+            {
+              sendClaim: null,
+              ...(clearedAltLifecycleState === null
+                ? {}
+                : { altLifecycleState: clearedAltLifecycleState }),
+            },
+            this.#now(),
+          );
+          await this.#dependencies.store.replace(current, released);
+        }
+        throw cause;
+      }
+      const current = await this.#dependencies.store.assertUnchanged(claimed);
+      const orchestration = reduceTransactionOrchestration(current.orchestration, {
+        type: 'send_result',
+        signedTransactionDigest: action.signedTransactionDigest,
+        signature: action.signature,
+        outcome,
+      });
+      const next = await updateTransactionWorkflowRecord(
+        current,
+        { orchestration, sendClaim: null },
+        this.#now(),
+      );
+      await this.#dependencies.store.replace(current, next);
+      return next;
+    });
+  }
+
+  async observe(workflowId: string): Promise<TransactionWorkflowRecord> {
+    return this.#serial.run(workflowId, async () => {
+      const record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      const observationOnly =
+        record.sendClaim !== null ||
+        record.orchestration.phase === 'confirming' ||
+        record.orchestration.sendAttempts > 0 ||
+        ['finalized', 'failed', 'needs_rebuild'].includes(record.orchestration.phase);
+      await this.#dependencies.assertExecutionContext(
+        record.reviewedTransaction,
+        observationOnly ? 'recovery_observe' : 'observe',
+        record.authenticatedDocument,
+      );
+      if (
+        record.orchestration.phase === 'failed' ||
+        record.orchestration.phase === 'needs_rebuild'
+      ) {
+        return record;
+      }
+      if (
+        record.orchestration.phase === 'finalized' &&
+        record.reviewedTransaction.review.action === 'alt_lifecycle'
+      ) {
+        return this.#reconcileAltAfterObservation(record, {
+          observedBlockHeight: record.orchestration.currentBlockHeight ?? '0',
+          observedSlot: record.altLifecycleState?.lastObservedSlot ?? 0,
+          status: 'finalized',
+        });
+      }
+      if (record.orchestration.phase === 'finalized') return record;
+      if (record.orchestration.phase === 'awaiting_send' && record.orchestration.sendAttempts > 0) {
+        return this.#resumeAttemptedSignatureObservation(record);
+      }
+      return this.#pollCurrent(record);
+    });
+  }
+}

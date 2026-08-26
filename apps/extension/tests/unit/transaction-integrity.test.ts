@@ -2,6 +2,7 @@ import {
   Keypair,
   SystemProgram,
   Transaction,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
@@ -102,6 +103,37 @@ describe('wallet transaction integrity', () => {
         expectedSigner: Keypair.generate().publicKey.toBase58(),
       }),
     ).toThrow(/not a required/);
+  });
+
+  it('rejects signatures the wallet added for any non-reviewed signer', () => {
+    const expectedSigner = Keypair.generate();
+    const otherSigner = Keypair.generate();
+    const message = new TransactionMessage({
+      payerKey: expectedSigner.publicKey,
+      recentBlockhash: blockhash,
+      instructions: [
+        new TransactionInstruction({
+          programId: SystemProgram.programId,
+          keys: [
+            { pubkey: expectedSigner.publicKey, isSigner: true, isWritable: true },
+            { pubkey: otherSigner.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: Buffer.alloc(0),
+        }),
+      ],
+    }).compileToV0Message();
+    const unsigned = new VersionedTransaction(message);
+    const overSigned = new VersionedTransaction(message);
+    overSigned.sign([expectedSigner, otherSigner]);
+
+    expect(() =>
+      assertWalletPreservedTransaction({
+        unsignedTransaction: unsigned.serialize(),
+        signedTransaction: overSigned.serialize(),
+        kind: 'versioned',
+        expectedSigner: expectedSigner.publicKey.toBase58(),
+      }),
+    ).toThrow(/non-reviewed transaction signature/);
   });
 
   it('cryptographically verifies wallet output again in extension world', async () => {

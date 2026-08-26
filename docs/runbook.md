@@ -2,13 +2,18 @@
 
 Status: **Provisional; not deployment evidence**
 
-Last reviewed: 2026-08-24
+Last reviewed: 2026-08-27
 
 ## Source and use notice
 
 The build brief names `/opt/data/forge/EXTENSION_MVP_SPEC.md` as the authoritative product source. That file is missing. The brief, this runbook, and its command names are therefore provisional and must be reconciled with the authoritative specification and actual workspace scripts.
 
-This runbook contains no real program ID, genesis hash, USDC mint, RPC provider, authority address, host selector, benchmark result, transaction signature, package checksum, contact, or successful command output. Replace a placeholder only with an observed value and retain the evidence. Do not interpret the documented commands as having been run.
+This runbook contains no live program ID, genesis hash, USDC mint, RPC
+provider, authority address, host selector, transaction signature, contact, or
+deployment output. The only measured values cited here are explicitly linked to
+the sanitized disposable native-local candidate; they are not devnet,
+production, deployment, or release evidence. Replace any other placeholder only
+with an observed value and retain its evidence.
 
 Mainnet operations are out of scope. These procedures apply only to localnet and devnet until a separate mainnet readiness decision is approved.
 
@@ -59,11 +64,19 @@ For each non-local environment, record verified values in an environment-specifi
 | Commitment / finality policy        | Configuration                                        | **Unrecorded**                                                                                                                       |
 | Release commit / package checksum   | Local artifact                                       | **Unrecorded**                                                                                                                       |
 
-The brief's suggested `MAX_GIVE_NFTS=4` is not a benchmark. Read the deployed program config and link the actual compute/account/message-size measurements before relying on a limit.
+The brief's suggested `MAX_GIVE_NFTS=4` is not a benchmark. One exact disposable
+native-local run found N=1 at 1028 bytes/28 accounts/139,872 CU and N=2 at 1143
+bytes/33 accounts/188,640 CU, with three matching simulations and one finalized
+execution for each. N=3 was 1258 bytes and failed the 1232-byte transport limit
+before simulation or program/config evaluation. The repository therefore uses
+`max_give_nfts = 2` only as the current local P0 candidate. A deployed limit
+still requires measurements under that exact deployed build and configuration.
+See the
+[`localnet-p0` sanitized summary](../packages/localnet-p0/evidence/localnet-p0-summary.json).
 
 ## Prerequisites
 
-- Pinned Node.js, pnpm/Corepack, Rust, Solana CLI, and Anchor versions from the repository's version document and lockfiles.
+- Pinned Node.js, pnpm/Corepack, Rust, Solana CLI, and Anchor versions from the repository's version document and lockfiles. The macOS arm64 helper installs checksum-verified Agave 2.3.0 below ignored `.local/`; other platforms supply the same binaries through `DESK_SOLANA_BIN_DIR`.
 - PostgreSQL through Docker Compose or an approved local service.
 - Chrome or Brave for unpacked extension testing.
 - Dedicated local/devnet wallets. Never use a production wallet or mainnet authority.
@@ -105,13 +118,55 @@ Expected operator behavior:
 
 ## Localnet procedure
 
-Run the validator in its own terminal and treat reset as destructive to local validator state:
+The implemented deterministic P0 harness owns a disposable validator lifecycle,
+loads the compiled settlement artifact, creates fresh fixtures, stops the
+validator, restarts it, and stops it again after persistence checks. From the
+repository root:
+
+```bash
+pnpm anchor:build
+pnpm localnet:toolchain:install
+pnpm test:p0:localnet
+```
+
+Do not start a second validator on the harness port. Override the default port
+with `DESK_LOCALNET_RPC_PORT`, and use `DESK_LOCALNET_BENCHMARK_RUNS=3..10` to
+increase the default three simulation samples. On non-macOS-arm64 hosts, set
+`DESK_SOLANA_BIN_DIR` to an existing Agave/Solana 2.3.0 toolchain instead of
+running the installer.
+
+The run is acceptable only when the packet-safe range succeeds contiguously,
+the immediate first-failure boundary is observed, successful transactions and
+all negative submissions reach finalized status, every ALT is exact and frozen,
+and post-restart state matches. Inspect the ignored full report at
+`.local/localnet-p0/evidence/report.json`; publish only its sanitized form in
+`packages/localnet-p0/evidence/localnet-p0-summary.json`. Never retain generated
+keys, addresses, signatures, genesis hash, or raw transaction logs in tracked
+evidence.
+
+The tracked candidate currently records:
+
+- N=1: 1028 bytes, 28 accounts, 139,872 CU in three simulations and finalized execution;
+- N=2: 1143 bytes, 33 accounts, 188,640 CU in three simulations and finalized execution;
+- N=3/N=4: 1258/1373 bytes, rejected by transport before simulation/program/config;
+- nine exact, frozen, finalized per-offer ALTs without a shared union table;
+- finalized replay, unauthorized-taker, expiry, revoked-delegate, cancel,
+  atomic-rollback, and competing-fill negatives; and
+- checked config, receipt, and token state preserved after graceful validator restart.
+
+This remains a disposable native-local candidate, not a browser-wallet E2E,
+devnet deployment, production limit, or release gate.
+
+For separate manual full-stack development, run the validator in its own
+terminal and treat reset as destructive to that local validator state:
 
 ```bash
 solana-test-validator --reset
 ```
 
-Then use the repository scripts, after confirming their definitions:
+Then use the intended repository scripts only after confirming their
+definitions. These brief-derived commands are not substitutes for the harness
+above:
 
 ```bash
 anchor deploy --provider.cluster localnet
@@ -121,7 +176,9 @@ pnpm dev:indexer
 pnpm --filter @desk/extension dev
 ```
 
-The seed workflow is expected to create two maker NFTs, one target NFT, a clearly labeled test USDC mint/accounts, allowlist entries, and maker state, with disposable keys under `.local/`. Verify those actual postconditions from RPC; script exit code alone is insufficient.
+Any manual seed workflow must create clearly labeled test assets, Test USDC,
+allowlist entries, maker state, and disposable keys only below `.local/`. Verify
+the actual postconditions from RPC; script exit code alone is insufficient.
 
 ### Local readiness check
 

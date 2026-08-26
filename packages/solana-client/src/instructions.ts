@@ -344,6 +344,36 @@ function assertUniqueEconomicAccounts(keys: readonly AccountMeta[]): void {
   }
 }
 
+function assertExactAccountMeta(
+  actual: AccountMeta | undefined,
+  expected: AccountMeta,
+  label: string,
+): void {
+  if (
+    actual === undefined ||
+    !actual.pubkey.equals(expected.pubkey) ||
+    actual.isSigner !== expected.isSigner ||
+    actual.isWritable !== expected.isWritable
+  ) {
+    throw new SolanaClientError('WRONG_ACCOUNTS', `fill_offer ${label} account is not canonical.`);
+  }
+}
+
+function assertCanonicalDestination(
+  destination: PublicKeyInitData,
+  owner: PublicKeyInitData,
+  mint: PublicKeyInitData,
+  label: string,
+): void {
+  const expected = deriveAssociatedTokenAddress({ owner, mint });
+  if (!toPublicKey(destination, `${label} destination`).equals(expected)) {
+    throw new SolanaClientError(
+      'WRONG_ACCOUNTS',
+      `${label} destination is not the canonical associated token account.`,
+    );
+  }
+}
+
 function validateCanonicalDomain(
   canonicalOffer: Uint8Array,
   programId: PublicKey,
@@ -408,6 +438,12 @@ export async function createFillOfferInstruction(
     params.accounts.getNft,
     'get NFT',
   );
+  assertCanonicalDestination(
+    params.accounts.getNft.destination,
+    maker,
+    offer.get[0].mint,
+    'get NFT',
+  );
   const giveNfts = offer.give.filter((leg) => leg.type === 'nft');
   if (giveNfts.length !== params.accounts.giveNfts.length) {
     throw new SolanaClientError(
@@ -421,6 +457,12 @@ export async function createFillOfferInstruction(
       leg.mint,
       leg.tokenProgram,
       params.accounts.giveNfts[index]!,
+      `give NFT ${index}`,
+    );
+    assertCanonicalDestination(
+      params.accounts.giveNfts[index]!.destination,
+      taker,
+      leg.mint,
       `give NFT ${index}`,
     );
   }
@@ -437,6 +479,9 @@ export async function createFillOfferInstruction(
     )
   ) {
     throw new SolanaClientError('WRONG_ACCOUNTS', 'USDC mint does not match the offer.');
+  }
+  if (usdcLeg !== undefined && params.accounts.usdc !== undefined) {
+    assertCanonicalDestination(params.accounts.usdc.destination, taker, usdcLeg.mint, 'USDC');
   }
 
   const offerHash = await hashCanonicalOffer(offer);
@@ -575,7 +620,12 @@ export async function buildAtomicFillInstructionSequence(
   });
   const fillInstruction = await createFillOfferInstruction(params);
   const instructions = [...compute, ...atas, ed25519Instruction, fillInstruction];
-  await assertAtomicFillInstructionSequence(instructions, params);
+  await assertAtomicFillInstructionSequence(instructions, {
+    programId: params.programId,
+    payer: params.accounts.taker,
+    canonicalOffer: params.canonicalOffer,
+    makerSignature: params.makerSignature,
+  });
   return instructions;
 }
 
@@ -583,6 +633,7 @@ export async function assertAtomicFillInstructionSequence(
   instructions: readonly TransactionInstruction[],
   expected: Readonly<{
     programId: PublicKeyInitData;
+    payer: PublicKeyInitData;
     canonicalOffer: Uint8Array;
     makerSignature: Uint8Array;
   }>,
@@ -681,12 +732,114 @@ export async function assertAtomicFillInstructionSequence(
       'fill_offer account count does not match the canonical basket.',
     );
   }
+  const maker = toPublicKey(canonical.maker, 'offer maker');
   const taker = fill.keys[1]!;
-  const validDestinations = new Set<string>([fill.keys[12]!.pubkey.toBase58()]);
-  for (let index = 0; index < giveNftCount; index += 1) {
-    validDestinations.add(fill.keys[16 + index * 5 + 1]!.pubkey.toBase58());
+  if (!taker.pubkey.equals(toPublicKey(expected.payer, 'reviewed payer'))) {
+    throw new SolanaClientError('OWNER_MISMATCH', 'fill_offer taker differs from the payer.');
   }
-  if (hasUsdc) validDestinations.add(fill.keys[16 + giveNftCount * 5 + 1]!.pubkey.toBase58());
+  if (
+    canonical.taker !== null &&
+    !taker.pubkey.equals(toPublicKey(canonical.taker, 'offer taker'))
+  ) {
+    throw new SolanaClientError('OWNER_MISMATCH', 'fill_offer taker differs from the offer.');
+  }
+  const fixedAccounts = [
+    readonly(deriveProtocolConfigPda(programId).address, 'config'),
+    signer(taker.pubkey, 'taker', true),
+    readonly(maker, 'maker'),
+    readonly(deriveMakerStatePda(programId, maker).address, 'makerState'),
+    readonly(deriveSettlementAuthorityPda(programId).address, 'settlementAuthority'),
+    writable(deriveFillReceiptPda(programId, offerHash).address, 'fillReceipt'),
+    readonly(deriveCancelReceiptPda(programId, maker, offerHash).address, 'cancelReceipt'),
+    readonly(SYSVAR_INSTRUCTIONS_PUBKEY, 'instructions sysvar'),
+    readonly(SYSVAR_CLOCK_PUBKEY, 'clock sysvar'),
+    readonly(CLASSIC_TOKEN_PROGRAM_ID, 'token program'),
+    readonly(SystemProgram.programId, 'system program'),
+  ];
+  fixedAccounts.forEach((expectedMeta, index) =>
+    assertExactAccountMeta(fill.keys[index], expectedMeta, `fixed role ${index}`),
+  );
+
+  const targetMint = toPublicKey(canonical.get[0].mint, 'target mint');
+  assertExactAccountMeta(
+    fill.keys[11],
+    writable(fill.keys[11]!.pubkey, 'target source'),
+    'target source',
+  );
+  assertExactAccountMeta(
+    fill.keys[12],
+    writable(
+      deriveAssociatedTokenAddress({ owner: maker, mint: targetMint }),
+      'target destination',
+    ),
+    'target destination',
+  );
+  assertExactAccountMeta(fill.keys[13], readonly(targetMint, 'target mint'), 'target mint');
+  assertExactAccountMeta(
+    fill.keys[14],
+    readonly(deriveMetadataPda(targetMint).address, 'target metadata'),
+    'target metadata',
+  );
+  assertExactAccountMeta(
+    fill.keys[15],
+    readonly(fill.keys[15]!.pubkey, 'target allowlist'),
+    'target allowlist',
+  );
+
+  const validDestinations = new Set<string>([fill.keys[12]!.pubkey.toBase58()]);
+  const giveNftLegs = canonical.give.filter((leg) => leg.type === 'nft');
+  for (let index = 0; index < giveNftLegs.length; index += 1) {
+    const leg = giveNftLegs[index]!;
+    const mint = toPublicKey(leg.mint, `give NFT ${index} mint`);
+    const offset = 16 + index * 5;
+    assertExactAccountMeta(
+      fill.keys[offset],
+      writable(fill.keys[offset]!.pubkey, `give NFT ${index} source`),
+      `give NFT ${index} source`,
+    );
+    assertExactAccountMeta(
+      fill.keys[offset + 1],
+      writable(
+        deriveAssociatedTokenAddress({ owner: taker.pubkey, mint }),
+        `give NFT ${index} destination`,
+      ),
+      `give NFT ${index} destination`,
+    );
+    assertExactAccountMeta(
+      fill.keys[offset + 2],
+      readonly(mint, `give NFT ${index} mint`),
+      `give NFT ${index} mint`,
+    );
+    assertExactAccountMeta(
+      fill.keys[offset + 3],
+      readonly(deriveMetadataPda(mint).address, `give NFT ${index} metadata`),
+      `give NFT ${index} metadata`,
+    );
+    assertExactAccountMeta(
+      fill.keys[offset + 4],
+      readonly(fill.keys[offset + 4]!.pubkey, `give NFT ${index} allowlist`),
+      `give NFT ${index} allowlist`,
+    );
+    validDestinations.add(fill.keys[offset + 1]!.pubkey.toBase58());
+  }
+  if (hasUsdc) {
+    const usdcLeg = canonical.give.find((leg) => leg.type === 'spl_token')!;
+    const mint = toPublicKey(usdcLeg.mint, 'USDC mint');
+    const offset = 16 + giveNftCount * 5;
+    assertExactAccountMeta(
+      fill.keys[offset],
+      writable(fill.keys[offset]!.pubkey, 'USDC source'),
+      'USDC source',
+    );
+    assertExactAccountMeta(
+      fill.keys[offset + 1],
+      writable(deriveAssociatedTokenAddress({ owner: taker.pubkey, mint }), 'USDC destination'),
+      'USDC destination',
+    );
+    assertExactAccountMeta(fill.keys[offset + 2], readonly(mint, 'USDC mint'), 'USDC mint');
+    validDestinations.add(fill.keys[offset + 1]!.pubkey.toBase58());
+  }
+  assertUniqueEconomicAccounts(fill.keys);
 
   const seenAtas = new Set<string>();
   for (let index = 0; index < ed25519Index; index += 1) {

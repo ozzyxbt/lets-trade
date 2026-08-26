@@ -58,6 +58,8 @@ export const offers = pgTable(
     note: text('note'),
     marketplace: text('marketplace'),
     pageUrl: text('page_url'),
+    lookupTableAddress: text('lookup_table_address'),
+    lookupTableAddresses: jsonb('lookup_table_addresses').$type<readonly string[]>(),
     creationFingerprint: text('creation_fingerprint'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -77,6 +79,14 @@ export const offers = pgTable(
     check(
       'offers_creation_fingerprint_hex',
       sql`${table.creationFingerprint} is null or ${table.creationFingerprint} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'offers_lookup_table_pair',
+      sql`(${table.lookupTableAddress} is null) = (${table.lookupTableAddresses} is null)`,
+    ),
+    check(
+      'offers_lookup_table_addresses_bounded',
+      sql`${table.lookupTableAddresses} is null or (jsonb_typeof(${table.lookupTableAddresses}) = 'array' and jsonb_array_length(${table.lookupTableAddresses}) between 1 and 256)`,
     ),
     check(
       'offers_canonical_bytes_bounded',

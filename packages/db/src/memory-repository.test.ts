@@ -194,6 +194,9 @@ describe('MemoryDeskRepository', () => {
       fillReceiptVerified: false,
     });
     expect((await repository.getOffer(base.offerHash))?.status).not.toBe('settled');
+    await expect(
+      repository.getFinalizedSettlementTaker(base.offerHash, base.txSignature),
+    ).resolves.toBeNull();
 
     expect(
       await repository.applyIndexedEvent({
@@ -203,6 +206,12 @@ describe('MemoryDeskRepository', () => {
       }),
     ).toBe('upgraded');
     expect((await repository.getOffer(base.offerHash))?.status).toBe('settled');
+    await expect(
+      repository.getFinalizedSettlementTaker(base.offerHash, base.txSignature),
+    ).resolves.toBe('taker');
+    await expect(
+      repository.getFinalizedSettlementTaker(base.offerHash, 'different-tx'),
+    ).resolves.toBeNull();
   });
 
   it('reopens only the accepted offer bound to finalized dropped-fill evidence', async () => {

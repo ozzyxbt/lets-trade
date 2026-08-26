@@ -1,4 +1,4 @@
-import { SolanaAddressSchema } from '@desk/domain';
+import { base64ToBytes, encodeBase58, SolanaAddressSchema } from '@desk/domain';
 import { z } from 'zod';
 
 const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
@@ -16,29 +16,7 @@ const TokenAccountsResponseSchema = z
                 .object({
                   executable: z.literal(false),
                   owner: z.string(),
-                  data: z
-                    .object({
-                      program: z.literal('spl-token'),
-                      parsed: z
-                        .object({
-                          type: z.literal('account'),
-                          info: z
-                            .object({
-                              mint: SolanaAddressSchema,
-                              owner: SolanaAddressSchema,
-                              state: z.string(),
-                              tokenAmount: z
-                                .object({
-                                  amount: z.string().regex(/^\d+$/),
-                                  decimals: z.number().int().nonnegative(),
-                                })
-                                .passthrough(),
-                            })
-                            .passthrough(),
-                        })
-                        .passthrough(),
-                    })
-                    .passthrough(),
+                  data: z.tuple([z.string().min(1), z.literal('base64')]),
                 })
                 .passthrough(),
             })
@@ -56,8 +34,9 @@ export type WalletMintOwnership = Readonly<{
 }>;
 
 /**
- * A UI eligibility check only. The settlement program must repeat ownership,
- * amount, token-program, allowlist, and destination checks during execution.
+ * Finalized classic-NFT ownership observation used by the atomic-fill
+ * authorization gate. The settlement program still repeats ownership, amount,
+ * token-program, allowlist, and destination checks during execution.
  */
 export async function checkClassicNftOwnership(input: {
   rpcUrl: string;
@@ -80,7 +59,7 @@ export async function checkClassicNftOwnership(input: {
       jsonrpc: '2.0',
       id: crypto.randomUUID(),
       method: 'getTokenAccountsByOwner',
-      params: [walletAddress, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' }],
+      params: [walletAddress, { mint }, { encoding: 'base64', commitment: 'finalized' }],
     }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
@@ -88,17 +67,28 @@ export async function checkClassicNftOwnership(input: {
   const parsed = TokenAccountsResponseSchema.safeParse(await response.json());
   if (!parsed.success) throw new Error('Solana RPC returned an invalid ownership response');
 
-  const owned = parsed.data.result.value.some(({ account }) => {
-    const info = account.data.parsed.info;
-    return (
-      account.owner === TOKEN_PROGRAM_ID &&
-      info.owner === walletAddress &&
-      info.mint === mint &&
-      info.state === 'initialized' &&
-      info.tokenAmount.amount === '1' &&
-      info.tokenAmount.decimals === 0
-    );
-  });
+  let owned = false;
+  try {
+    owned = parsed.data.result.value.some(({ account }) => {
+      if (account.owner !== TOKEN_PROGRAM_ID) return false;
+      const bytes = base64ToBytes(account.data[0]);
+      // Classic SPL Token accounts have a fixed 165-byte layout. Reading the
+      // raw account prevents an RPC's jsonParsed representation from becoming
+      // an authorization boundary.
+      if (bytes.length !== 165 || bytes[108] !== 1) return false;
+      const amount = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(
+        64,
+        true,
+      );
+      return (
+        encodeBase58(bytes.subarray(0, 32)) === mint &&
+        encodeBase58(bytes.subarray(32, 64)) === walletAddress &&
+        amount === 1n
+      );
+    });
+  } catch {
+    throw new Error('Solana RPC returned an invalid ownership response');
+  }
   return {
     owned,
     checkedSlot: parsed.data.result.context.slot.toString(),

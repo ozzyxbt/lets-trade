@@ -99,6 +99,37 @@ describe('DeskApiClient', () => {
     );
   });
 
+  it('preserves the exact ordered lookup snapshot and rejects duplicate table entries', async () => {
+    const item = listResponse().items[0]!;
+    const detail = {
+      ...item,
+      canonicalBytesBase64: 'AQ==',
+      makerSignatureBase58: '1'.repeat(64),
+      sourceAccounts: { giveNfts: [] },
+      lookupTable: { address: ADDRESS[0], addresses: [ADDRESS[1], ADDRESS[2]] },
+    };
+    const client = new DeskApiClient({
+      baseUrl: 'https://api.example',
+      fetch: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(detail)),
+    });
+    await expect(client.getOffer('ab'.repeat(32))).resolves.toMatchObject({
+      lookupTable: detail.lookupTable,
+    });
+
+    const duplicateClient = new DeskApiClient({
+      baseUrl: 'https://api.example',
+      fetch: vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          ...detail,
+          lookupTable: { address: ADDRESS[0], addresses: [ADDRESS[1], ADDRESS[1]] },
+        }),
+      ),
+    });
+    await expect(duplicateClient.getOffer('ab'.repeat(32))).rejects.toBeInstanceOf(
+      DeskApiProtocolError,
+    );
+  });
+
   it('surfaces only a valid standard error envelope', async () => {
     const client = new DeskApiClient({
       baseUrl: 'https://api.example',

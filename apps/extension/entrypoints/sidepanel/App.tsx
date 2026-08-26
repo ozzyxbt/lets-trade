@@ -1,10 +1,19 @@
 import { useQuery } from '@tanstack/react-query';
+import { SolanaAddressSchema } from '@desk/domain';
 import { useEffect, useMemo, useState } from 'react';
 import { z } from 'zod';
 
 import { Badge } from '../../src/components/ui/Badge';
 import { Button } from '../../src/components/ui/Button';
 import { Card } from '../../src/components/ui/Card';
+import { OfferComposer } from '../../src/features/compose/OfferComposer';
+import { CancelReviewPanel } from '../../src/features/inbox/CancelReviewPanel';
+import { InboxPanel } from '../../src/features/inbox/InboxPanel';
+import { MyAssetsPanel } from '../../src/features/my-assets/MyAssetsPanel';
+import {
+  prepareAtomicFillReview,
+  type PreparedAtomicFillReview,
+} from '../../src/features/offers/fill-review';
 import {
   presentOffer,
   rankReviewableOffers,
@@ -16,8 +25,12 @@ import {
   getOffer,
   getProtocolConfig,
   listOpenOffers,
+  type InboxItem,
   type OfferListItem,
 } from '../../src/lib/api';
+import { ReviewedWorkflowControls } from '../../src/features/workflows/ReviewedWorkflowControls';
+import { ReviewedMessagePromptRecovery } from '../../src/features/workflows/ReviewedMessagePromptRecovery';
+import { ReviewedTransactionWorkflowRecovery } from '../../src/features/workflows/ReviewedTransactionWorkflowRecovery';
 
 const ContextResponseSchema = z.object({
   context: z
@@ -78,7 +91,7 @@ function TrustCopy() {
         Atomic settlement: all assets swap together or not at all.
       </p>
       <p>Oracle values are estimates only; they are not a guarantee of fair value.</p>
-      <p>Only allowlisted vaulted collections are supported.</p>
+      <p>Only allowlisted classic SPL NFTs are supported, by direct mint or verified collection.</p>
       <p>This extension does not custody, ship, grade, or redeem physical cards.</p>
       <p>Independent extension. Not affiliated with Collector Crypt or Phygitals.</p>
     </Card>
@@ -147,12 +160,61 @@ function EmptySection({ children }: { children: string }) {
   );
 }
 
+function PublicWalletLookup({
+  value,
+  onChange,
+  valid,
+}: {
+  value: string;
+  onChange(value: string): void;
+  valid: boolean;
+}) {
+  return (
+    <Card className="space-y-2">
+      <label className="block text-xs font-semibold text-slate-200">
+        Read-only public wallet
+        <input
+          value={value}
+          maxLength={64}
+          spellCheck={false}
+          placeholder="Paste a Solana address"
+          onChange={(event) => onChange(event.target.value.trim())}
+          className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-300/50"
+        />
+      </label>
+      <p className="text-[11px] leading-relaxed text-slate-500">
+        Public inbox and asset projections require no wallet connection. This address grants no
+        signing, cancellation, preference, or ownership authority.
+      </p>
+      {value && !valid ? (
+        <p className="text-xs text-red-200">Enter one valid Solana address.</p>
+      ) : null}
+    </Card>
+  );
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabName>('This NFT');
   const [contextVersion, setContextVersion] = useState(0);
+  // No production path can establish signing authority until a trusted,
+  // extension-controlled wallet origin is implemented.
   const [activeAddress] = useState<string | null>(null);
+  const [showComposer, setShowComposer] = useState(false);
+  const [cancelItem, setCancelItem] = useState<InboxItem | null>(null);
   const [selectedOfferHash, setSelectedOfferHash] = useState<string | null>(null);
+  const [acceptBusy, setAcceptBusy] = useState(false);
+  const [acceptError, setAcceptError] = useState<string | null>(null);
+  const [preparedFill, setPreparedFill] = useState<PreparedAtomicFillReview | null>(null);
+  const [publicWalletInput, setPublicWalletInput] = useState('');
   const [nowUnix, setNowUnix] = useState(() => BigInt(Math.floor(Date.now() / 1_000)));
+  const parsedPublicWallet = useMemo(
+    () => SolanaAddressSchema.safeParse(publicWalletInput),
+    [publicWalletInput],
+  );
+  const publicWalletAddress =
+    publicWalletInput.length > 0 && parsedPublicWallet.success
+      ? parsedPublicWallet.data
+      : activeAddress;
 
   const contextQuery = useQuery({
     // A tab or navigation signal selects a new cache entry immediately. This
@@ -171,6 +233,11 @@ export function App() {
     queryFn: ({ signal }) => listOpenOffers(context!.mint, signal),
     enabled: Boolean(context?.mint),
     refetchInterval: 15_000,
+  });
+  const protocolConfigQuery = useQuery({
+    queryKey: ['protocol-config'],
+    queryFn: ({ signal }) => getProtocolConfig(signal),
+    staleTime: 30_000,
   });
   const ownershipQuery = useQuery({
     queryKey: ['active-owner', context?.mint, activeAddress],
@@ -216,7 +283,16 @@ export function App() {
 
   useEffect(() => {
     setSelectedOfferHash(null);
+    setShowComposer(false);
+    setCancelItem(null);
+    setPreparedFill(null);
+    setAcceptError(null);
   }, [context?.mint, context?.routeKey, context?.tabId]);
+
+  useEffect(() => {
+    setPreparedFill(null);
+    setAcceptError(null);
+  }, [selectedOfferHash]);
 
   useEffect(() => {
     const refresh = () => setContextVersion((version) => version + 1);
@@ -233,17 +309,69 @@ export function App() {
       <div>
         <p className="text-sm font-semibold text-slate-100">Owner actions</p>
         <p className="mt-1 text-xs leading-relaxed text-slate-400">
-          Wallet connection is disabled in this read-only checkpoint. A reviewed one-shot signer
-          will replace page messaging before owner actions are enabled.
+          This build rejects wallet providers reached through the host page: that transport can
+          substitute a different Phantom payload. A trusted extension-controlled signer transport is
+          required before wallet discovery or signing can activate.
         </p>
       </div>
       <Button className="w-full" variant="secondary" disabled>
-        Wallet unavailable
+        Wallet connection safety-gated
       </Button>
+      <p className="text-[11px] leading-relaxed text-slate-500">
+        Reviewed workflow contracts remain inspectable, but wallet prompts and economic actions are
+        hard-disabled until the trusted transport gate is complete.
+      </p>
     </Card>
   );
 
   const review = reviewQuery.data;
+
+  const prepareAccept = async (): Promise<void> => {
+    const config = protocolConfigQuery.data;
+    const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+    const cluster = import.meta.env.WXT_PUBLIC_SOLANA_CLUSTER;
+    if (
+      !review ||
+      !config ||
+      !context ||
+      !activeAddress ||
+      !rpcUrl ||
+      (cluster !== 'localnet' && cluster !== 'devnet')
+    ) {
+      setAcceptError('Verified offer, wallet, protocol config, or Solana RPC is unavailable.');
+      return;
+    }
+    setAcceptBusy(true);
+    setAcceptError(null);
+    setPreparedFill(null);
+    try {
+      const prepared = await prepareAtomicFillReview({
+        verified: review,
+        config,
+        wallet: {
+          tabId: context.tabId,
+          origin: new URL(context.routeKey).origin,
+          routeKey: context.routeKey,
+          targetMint: context.mint,
+          address: activeAddress,
+          chain: cluster === 'localnet' ? 'solana:localnet' : 'solana:devnet',
+        },
+        rpcUrl,
+        // Native P0 runs measured <=193,140 CU for the packet-safe N=2 path;
+        // the maximum budget avoids an unmeasured client-side bottleneck while
+        // exact simulation remains mandatory before any wallet prompt.
+        computeUnitLimit: 1_400_000,
+        computeUnitPriceMicroLamports: 0n,
+      });
+      setPreparedFill(prepared);
+    } catch (cause) {
+      setAcceptError(
+        cause instanceof Error ? cause.message : 'Atomic fill preparation failed closed.',
+      );
+    } finally {
+      setAcceptBusy(false);
+    }
+  };
 
   return (
     <main className="min-h-screen bg-[#071018] px-4 pb-8 pt-5 text-slate-100">
@@ -274,6 +402,17 @@ export function App() {
         ))}
       </nav>
 
+      <div className="mb-4">
+        <ReviewedMessagePromptRecovery
+          contextKey={`${contextVersion}:${context?.tabId ?? 'none'}:${context?.routeKey ?? ''}`}
+        />
+      </div>
+      <div className="mb-4">
+        <ReviewedTransactionWorkflowRecovery
+          contextKey={`${contextVersion}:${context?.tabId ?? 'none'}:${context?.routeKey ?? ''}`}
+        />
+      </div>
+
       {activeTab === 'This NFT' ? (
         <section className="space-y-4">
           {contextQuery.isLoading ? <EmptySection>Resolving this asset…</EmptySection> : null}
@@ -303,12 +442,25 @@ export function App() {
                   Creating and submitting transactions is disabled:{' '}
                   {context.disabledReason.replaceAll('_', ' ').toLowerCase()}.
                 </div>
-                <Button className="mt-4 w-full" disabled={!context.economicActionsEnabled}>
-                  Make Offer
+                <Button
+                  className="mt-4 w-full"
+                  variant="secondary"
+                  disabled={!activeAddress || context.standardHint !== 'classic_nft'}
+                  onClick={() => setShowComposer((visible) => !visible)}
+                >
+                  {showComposer ? 'Close offer composer' : 'Make Offer'}
                 </Button>
               </Card>
 
               {walletChooser}
+
+              {showComposer && activeAddress ? (
+                <OfferComposer
+                  context={context}
+                  maker={activeAddress}
+                  onClose={() => setShowComposer(false)}
+                />
+              ) : null}
 
               {activeAddress ? (
                 <Card className="space-y-2 text-xs">
@@ -360,7 +512,12 @@ export function App() {
               {offersQuery.data?.items.length === 0 ? (
                 <EmptySection>No open offers for this exact mint.</EmptySection>
               ) : null}
-              {offersQuery.data?.items.map((offer) => (
+              {(offersQuery.data?.items.length ?? 0) > 0 && rankedOffers.length === 0 ? (
+                <EmptySection>
+                  No currently valid, unexpired exact-mint offer is reviewable.
+                </EmptySection>
+              ) : null}
+              {rankedOffers.map((offer) => (
                 <OfferRow
                   key={offer.offerHash}
                   offer={offer}
@@ -433,14 +590,53 @@ export function App() {
                           </p>
                         </div>
                       ) : null}
-                      <div className="rounded-xl border border-amber-300/12 bg-amber-300/6 p-3 leading-relaxed text-amber-100/85">
-                        The signed offer is authentic, but Accept remains disabled. Fresh allowlist,
-                        delegate, balance, destination, simulation, and chain-clock checks plus a
-                        deterministic fill transaction are not yet wired into this extension build.
+                      <div className="rounded-xl border border-cyan-300/12 bg-cyan-300/6 p-3 leading-relaxed text-cyan-100/85">
+                        Preparation re-reads owner, sources, delegates, balances, metadata,
+                        allowlists, nonce, receipts, chain clock, frozen ALT and destinations at
+                        finalized commitment. API fields alone never authorize settlement.
                       </div>
-                      <Button className="w-full" disabled>
-                        Accept unavailable in this build
+                      {acceptError ? (
+                        <div className="rounded-xl border border-red-300/15 bg-red-300/8 p-3 leading-relaxed text-red-100">
+                          {acceptError}
+                        </div>
+                      ) : null}
+                      <Button
+                        className="w-full"
+                        variant="secondary"
+                        disabled={
+                          acceptBusy ||
+                          ownershipQuery.data?.owned !== true ||
+                          protocolConfigQuery.isLoading
+                        }
+                        onClick={() => void prepareAccept()}
+                      >
+                        {acceptBusy
+                          ? 'Building exact finalized review…'
+                          : 'Prepare atomic simulation review'}
                       </Button>
+                      {preparedFill ? (
+                        <div className="space-y-3 rounded-xl border border-emerald-300/15 bg-emerald-300/6 p-3 text-emerald-50">
+                          <div className="flex items-center justify-between gap-3">
+                            <p className="font-semibold">Exact v0 transaction prepared</p>
+                            <Badge tone="good">{preparedFill.wireSize} bytes</Badge>
+                          </div>
+                          <p>
+                            Finalized source review slot {preparedFill.chainState.checkedSlot}; one
+                            frozen lookup table; one accepting signer; protocol fee 0. Network fee
+                            and any ATA rent remain unknown until mandatory simulation.
+                          </p>
+                          <p className="font-semibold">
+                            Atomic settlement: every displayed asset transfers together or the
+                            entire transaction fails.
+                          </p>
+                          <ReviewedWorkflowControls
+                            workflowId={`accept:${selectedOfferHash}:${preparedFill.reviewedTransaction.review.recentBlockhash}`}
+                            reviewedTransaction={preparedFill.reviewedTransaction}
+                            lastValidBlockHeight={preparedFill.lastValidBlockHeight}
+                            economicActionsEnabled={context.economicActionsEnabled}
+                          />
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                   <Button
@@ -459,15 +655,44 @@ export function App() {
 
       {activeTab === 'Inbox' ? (
         <section className="space-y-4">
-          <EmptySection>
-            {activeAddress
-              ? 'Wallet-scoped inbox and cancellation endpoints are not available in this build.'
-              : 'Connect a wallet to view owner-only lifecycle actions when backend support is available.'}
-          </EmptySection>
+          <PublicWalletLookup
+            value={publicWalletInput}
+            onChange={setPublicWalletInput}
+            valid={publicWalletInput.length === 0 || parsedPublicWallet.success}
+          />
+          {cancelItem && activeAddress ? (
+            <CancelReviewPanel
+              item={cancelItem}
+              address={activeAddress}
+              context={context ?? null}
+              onClose={() => setCancelItem(null)}
+            />
+          ) : (
+            <InboxPanel
+              address={publicWalletAddress}
+              economicActionsEnabled={context?.economicActionsEnabled ?? false}
+              {...(activeAddress === null || publicWalletAddress !== activeAddress
+                ? {}
+                : { onReviewCancel: setCancelItem })}
+            />
+          )}
         </section>
       ) : null}
 
-      {activeTab === 'My assets' ? <section className="space-y-4">{walletChooser}</section> : null}
+      {activeTab === 'My assets' ? (
+        <section className="space-y-4">
+          <PublicWalletLookup
+            value={publicWalletInput}
+            onChange={setPublicWalletInput}
+            valid={publicWalletInput.length === 0 || parsedPublicWallet.success}
+          />
+          <MyAssetsPanel
+            address={publicWalletAddress}
+            economicActionsEnabled={context?.economicActionsEnabled ?? false}
+            walletChooser={walletChooser}
+          />
+        </section>
+      ) : null}
 
       <div className="mt-6">
         <TrustCopy />

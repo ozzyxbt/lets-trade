@@ -10,6 +10,7 @@ import { SolanaClientError } from './errors.js';
 import { toPublicKey } from './pda.js';
 
 const APPROVE_CHECKED_INSTRUCTION = 13;
+const REVOKE_INSTRUCTION = 5;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 export type EconomicAmount = bigint | string;
@@ -82,6 +83,90 @@ export function createClassicApproveCheckedInstruction(
     ],
     data: encodeApproveCheckedData(amount, params.decimals) as TransactionInstruction['data'],
   });
+}
+
+function assertExactTokenInstruction(
+  actual: TransactionInstruction,
+  expected: TransactionInstruction,
+  label: string,
+): void {
+  if (!actual.programId.equals(expected.programId)) {
+    throw new SolanaClientError('WRONG_PROGRAM', `${label} uses an unexpected token program.`);
+  }
+  if (actual.keys.length !== expected.keys.length) {
+    throw new SolanaClientError('WRONG_ACCOUNTS', `${label} account count changed.`);
+  }
+  for (let index = 0; index < actual.keys.length; index += 1) {
+    const actualKey = actual.keys[index]!;
+    const expectedKey = expected.keys[index]!;
+    if (
+      !actualKey.pubkey.equals(expectedKey.pubkey) ||
+      actualKey.isSigner !== expectedKey.isSigner ||
+      actualKey.isWritable !== expectedKey.isWritable
+    ) {
+      throw new SolanaClientError(
+        'WRONG_ACCOUNTS',
+        `${label} account ${index} changed after review.`,
+      );
+    }
+  }
+  const actualData = new Uint8Array(actual.data);
+  const expectedData = new Uint8Array(expected.data);
+  if (
+    actualData.length !== expectedData.length ||
+    actualData.some((byte, index) => byte !== expectedData[index])
+  ) {
+    throw new SolanaClientError(
+      label === 'ApproveChecked' ? 'WRONG_AMOUNTS' : 'INTENT_MISMATCH',
+      `${label} data changed after review.`,
+    );
+  }
+}
+
+/** Full account/data validator, including the exact settlement-authority delegate. */
+export function assertClassicApproveCheckedInstruction(
+  instruction: TransactionInstruction,
+  expected: ClassicApproveCheckedParams,
+): void {
+  assertExactTokenInstruction(
+    instruction,
+    createClassicApproveCheckedInstruction(expected),
+    'ApproveChecked',
+  );
+}
+
+export type ClassicRevokeParams = Readonly<{
+  source: PublicKeyInitData;
+  owner: PublicKeyInitData;
+  tokenProgram?: PublicKeyInitData;
+}>;
+
+/** Builds the single-owner classic SPL Token `Revoke` used after cancellation. */
+export function createClassicRevokeInstruction(
+  params: ClassicRevokeParams,
+): TransactionInstruction {
+  const programId = toPublicKey(params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID, 'tokenProgram');
+  if (!programId.equals(CLASSIC_TOKEN_PROGRAM_ID)) {
+    throw new SolanaClientError(
+      'UNSUPPORTED_TOKEN_PROGRAM',
+      'V1 revoke supports only the classic SPL Token program.',
+    );
+  }
+  return new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: toPublicKey(params.source, 'source'), isSigner: false, isWritable: true },
+      { pubkey: toPublicKey(params.owner, 'owner'), isSigner: true, isWritable: false },
+    ],
+    data: Uint8Array.of(REVOKE_INSTRUCTION) as TransactionInstruction['data'],
+  });
+}
+
+export function assertClassicRevokeInstruction(
+  instruction: TransactionInstruction,
+  expected: ClassicRevokeParams,
+): void {
+  assertExactTokenInstruction(instruction, createClassicRevokeInstruction(expected), 'Revoke');
 }
 
 export function deriveAssociatedTokenAddress(
@@ -200,6 +285,29 @@ export function buildClassicDelegationInstructions(
           amount: leg.amountBaseUnits,
           decimals: leg.decimals,
         });
+  });
+}
+
+export function buildClassicRevokeInstructions(
+  params: Readonly<{
+    owner: PublicKeyInitData;
+    sources: readonly PublicKeyInitData[];
+  }>,
+): TransactionInstruction[] {
+  if (params.sources.length === 0) {
+    throw new SolanaClientError('INTENT_MISMATCH', 'At least one revoke source is required.');
+  }
+  const seen = new Set<string>();
+  return params.sources.map((source, index) => {
+    const address = toPublicKey(source, `revoke source ${index}`);
+    if (seen.has(address.toBase58())) {
+      throw new SolanaClientError(
+        'WRONG_ACCOUNTS',
+        'A source token account cannot be revoked twice.',
+      );
+    }
+    seen.add(address.toBase58());
+    return createClassicRevokeInstruction({ source: address, owner: params.owner });
   });
 }
 

@@ -225,6 +225,11 @@ export class PostgresDeskRepository implements DeskRepository {
           note: input.note,
           marketplace: input.marketplace,
           pageUrl: input.pageUrl,
+          lookupTableAddress: input.lookupTable?.address ?? null,
+          lookupTableAddresses:
+            input.lookupTable === undefined || input.lookupTable === null
+              ? null
+              : [...input.lookupTable.addresses],
           creationFingerprint: idempotency.requestHash,
           ...(created === undefined ? {} : { createdAt: created }),
           ...(updated === undefined ? {} : { updatedAt: updated }),
@@ -379,6 +384,25 @@ export class PostgresDeskRepository implements DeskRepository {
       .limit(1);
     const stored = await this.#loadOffers(rows);
     return stored[0] ?? null;
+  }
+
+  public async getFinalizedSettlementTaker(
+    offerHash: string,
+    txSignature: string,
+  ): Promise<string | null> {
+    const rows = await this.#sql<{ taker: string | null }[]>`
+      select payload_json ->> 'taker' as taker
+      from indexed_chain_events
+      where tx_signature = ${txSignature}
+        and kind = 'offer_settled_v1'
+        and commitment = 'finalized'
+        and program_id_verified = true
+        and payload_json ->> 'offerHash' = ${offerHash}
+        and payload_json ->> 'fillReceiptVerified' = 'true'
+      limit 1
+    `;
+    const taker = rows[0]?.taker;
+    return typeof taker === 'string' && taker.length > 0 ? taker : null;
   }
 
   public async listOffers(query: ListOffersQuery): Promise<OfferPage> {
@@ -852,6 +876,23 @@ export class PostgresDeskRepository implements DeskRepository {
         throw new Error(`Invalid stored status for offer ${row.offerHash}`);
       }
       const usdc = usdcByOffer.get(row.offerHash);
+      const lookupTable = (() => {
+        if (row.lookupTableAddress === null && row.lookupTableAddresses === null) return null;
+        if (
+          row.lookupTableAddress === null ||
+          !Array.isArray(row.lookupTableAddresses) ||
+          row.lookupTableAddresses.length < 1 ||
+          row.lookupTableAddresses.length > 256 ||
+          row.lookupTableAddresses.some((address) => typeof address !== 'string')
+        ) {
+          throw new Error(`Invalid stored lookup table metadata for offer ${row.offerHash}`);
+        }
+        const addresses = row.lookupTableAddresses as readonly string[];
+        if (new Set(addresses).size !== addresses.length) {
+          throw new Error(`Duplicate stored lookup table address for offer ${row.offerHash}`);
+        }
+        return { address: row.lookupTableAddress, addresses: [...addresses] };
+      })();
       return {
         offerHash: row.offerHash,
         version: row.version,
@@ -879,6 +920,7 @@ export class PostgresDeskRepository implements DeskRepository {
             ? row.marketplace
             : null,
         pageUrl: row.pageUrl,
+        lookupTable,
         giveNfts: (nftsByOffer.get(row.offerHash) ?? []).map((nft) => ({
           position: nft.position,
           mint: nft.mint,

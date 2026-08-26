@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from './constants.js';
 import {
+  assertClassicApproveCheckedInstruction,
+  assertClassicRevokeInstruction,
   buildClassicDelegationInstructions,
+  buildClassicRevokeInstructions,
   createClassicApproveCheckedInstruction,
   createClassicNftApprovalInstruction,
+  createClassicRevokeInstruction,
   decodeClassicApproveCheckedInstruction,
   parseEconomicAmount,
 } from './token.js';
@@ -86,5 +90,45 @@ describe('classic SPL delegation', () => {
         ],
       }),
     ).toThrowError(expect.objectContaining({ code: 'WRONG_ACCOUNTS' }));
+  });
+
+  it('builds and exactly validates classic SPL revoke instructions', () => {
+    const revoke = createClassicRevokeInstruction({ source: key(20), owner: MAKER });
+    expect([...revoke.data]).toEqual([5]);
+    expect(revoke.keys).toEqual([
+      { pubkey: key(20), isSigner: false, isWritable: true },
+      { pubkey: MAKER, isSigner: true, isWritable: false },
+    ]);
+    expect(() =>
+      assertClassicRevokeInstruction(revoke, { source: key(20), owner: MAKER }),
+    ).not.toThrow();
+    expect(() =>
+      assertClassicRevokeInstruction(revoke, { source: key(21), owner: MAKER }),
+    ).toThrowError(expect.objectContaining({ code: 'WRONG_ACCOUNTS' }));
+    expect(
+      buildClassicRevokeInstructions({ owner: MAKER, sources: [key(20), key(21)] }),
+    ).toHaveLength(2);
+    expect(() =>
+      buildClassicRevokeInstructions({ owner: MAKER, sources: [key(20), key(20)] }),
+    ).toThrowError(expect.objectContaining({ code: 'WRONG_ACCOUNTS' }));
+  });
+
+  it('exactly validates settlement-authority delegate and approval amount', () => {
+    const expected = {
+      source: key(20),
+      mint: key(21),
+      owner: MAKER,
+      delegate: key(22),
+      amount: 42n,
+      decimals: 6,
+    } as const;
+    const approval = createClassicApproveCheckedInstruction(expected);
+    expect(() => assertClassicApproveCheckedInstruction(approval, expected)).not.toThrow();
+    expect(() =>
+      assertClassicApproveCheckedInstruction(approval, { ...expected, delegate: key(23) }),
+    ).toThrowError(expect.objectContaining({ code: 'WRONG_ACCOUNTS' }));
+    expect(() =>
+      assertClassicApproveCheckedInstruction(approval, { ...expected, amount: 43n }),
+    ).toThrowError(expect.objectContaining({ code: 'WRONG_AMOUNTS' }));
   });
 });

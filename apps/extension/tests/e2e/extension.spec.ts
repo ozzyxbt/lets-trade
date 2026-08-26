@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -35,7 +35,12 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
     host_permissions?: unknown[];
     content_scripts?: Array<{ matches?: unknown[]; run_at?: unknown }>;
   };
-  const backgroundBundle = await readFile(join(EXTENSION_OUTPUT, 'background.js'), 'utf8');
+  const bundlePaths = (await readdir(EXTENSION_OUTPUT, { recursive: true }))
+    .filter((path) => path.endsWith('.js'))
+    .map((path) => join(EXTENSION_OUTPUT, path));
+  const compiledBundles = (
+    await Promise.all(bundlePaths.map((path) => readFile(path, 'utf8')))
+  ).join('\n');
   const runtimeManifest = await extensionWorker.evaluate(() => {
     const extensionApi = (
       globalThis as unknown as {
@@ -72,7 +77,10 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
     manifest_version: 3,
     background: { service_worker: 'background.js' },
   });
-  expect(backgroundBundle).toContain(PROGRAM_ID);
+  expect(compiledBundles).toContain(PROGRAM_ID);
+  expect(compiledBundles).not.toContain('wallet-standard:app-ready');
+  expect(compiledBundles).not.toContain('invokePhantomWalletOnce');
+  expect(compiledBundles).not.toContain('one-shot-phantom');
 
   const assetPage = await extensionContext.newPage();
   const pageErrors: string[] = [];
@@ -109,6 +117,9 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
   await assetPage.bringToFront();
   await expect(panel.getByText(COLLECTOR_MINT)).toBeVisible();
   await expect(panel.getByRole('button', { name: 'Make Offer' })).toBeDisabled();
+  await expect(
+    panel.getByRole('button', { name: 'Wallet connection safety-gated' }),
+  ).toBeDisabled();
   await expect(panel.getByText(/Creating and submitting transactions is disabled/)).toBeVisible();
   await expect
     .poll(() => mockServices.apiRequests)
@@ -296,12 +307,76 @@ test('does not expose a wallet bridge even after the page learns the route chann
     bridgeInstallerPresent: false,
   });
 
+  await page.evaluate((candidateAddress) => {
+    const host = window as unknown as Window & {
+      __deskFakePhantomCalls?: {
+        connect: number;
+        signMessage: number;
+        signTransaction: number;
+      };
+    };
+    const calls = { connect: 0, signMessage: 0, signTransaction: 0 };
+    host.__deskFakePhantomCalls = calls;
+    const account = {
+      address: candidateAddress,
+      features: ['solana:signMessage', 'solana:signTransaction'],
+    };
+    const fakePhantom = {
+      name: 'Phantom',
+      accounts: [account],
+      features: {
+        'standard:connect': {
+          connect: async () => {
+            calls.connect += 1;
+            return { accounts: [account] };
+          },
+        },
+        'solana:signMessage': {
+          signMessage: async ({ message }: { message: Uint8Array }) => {
+            calls.signMessage += 1;
+            return [{ signedMessage: message, signature: new Uint8Array(64).fill(7) }];
+          },
+        },
+        'solana:signTransaction': {
+          signTransaction: async ({ transaction }: { transaction: Uint8Array }) => {
+            calls.signTransaction += 1;
+            return [{ signedTransaction: transaction }];
+          },
+        },
+      },
+    };
+    window.addEventListener('wallet-standard:app-ready', (event) => {
+      const registry = Reflect.get(event, 'detail') as {
+        register(...wallets: unknown[]): () => void;
+      };
+      registry.register(fakePhantom);
+    });
+  }, COLLECTOR_MINT);
+
   const panel = await extensionContext.newPage();
   const extensionId = new URL(extensionControlPage.url()).host;
   await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await page.bringToFront();
-  await expect(panel.getByRole('button', { name: 'Wallet unavailable' })).toBeDisabled();
+  await expect(
+    panel.getByRole('button', { name: 'Wallet connection safety-gated' }),
+  ).toBeDisabled();
+  await expect(panel.getByText('Verify against Phantom')).toHaveCount(0);
   await expect(panel.getByText('Read only')).toBeVisible();
+  expect((await getActiveContext(extensionControlPage))?.economicActionsEnabled).toBe(false);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const host = window as unknown as Window & {
+          __deskFakePhantomCalls?: {
+            connect: number;
+            signMessage: number;
+            signTransaction: number;
+          };
+        };
+        return host.__deskFakePhantomCalls;
+      }),
+    )
+    .toEqual({ connect: 0, signMessage: 0, signTransaction: 0 });
   await panel.close();
 
   await page.close();

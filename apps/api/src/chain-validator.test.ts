@@ -7,7 +7,12 @@ import {
   encodeCanonicalOffer,
   type CanonicalOfferInput,
 } from '@desk/domain';
-import { PublicKey } from '@solana/web3.js';
+import {
+  AllowlistKind,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+  deriveOfferCreationAtomicFillLookupAddresses,
+} from '@desk/solana-client';
+import { AddressLookupTableProgram, PublicKey } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
 import { deriveSettlementAuthority, SolanaRpcOfferChainValidator } from './chain-validator.js';
@@ -32,6 +37,8 @@ const GIVE_SOURCE = ADDRESS[5];
 const USDC_SOURCE = ADDRESS[0];
 const GENESIS_HASH = ADDRESS[6];
 const USDC_MINT = ADDRESS[7];
+const LOOKUP_TABLE = new PublicKey(new Uint8Array(32).fill(9)).toBase58();
+const WRONG_LOOKUP_ADDRESS = new PublicKey(new Uint8Array(32).fill(11)).toBase58();
 
 function discriminator(name: string): Uint8Array {
   return createHash('sha256').update(`account:${name}`).digest().subarray(0, 8);
@@ -62,6 +69,31 @@ function borshString(value: string): Uint8Array {
 
 function accountBytes(...parts: readonly Uint8Array[]): string {
   return bytesToBase64(Buffer.concat(parts.map((part) => Buffer.from(part))));
+}
+
+function lookupTableBytes(
+  options: {
+    readonly mutable?: boolean | undefined;
+    readonly wrongContents?: boolean | undefined;
+    readonly lastExtendedSlot?: bigint;
+    readonly collectionAuthorization?: boolean;
+  } = {},
+): string {
+  const expected = options.collectionAuthorization ? COLLECTION_LOOKUP_ADDRESSES : LOOKUP_ADDRESSES;
+  const addresses = options.wrongContents
+    ? [...expected.slice(0, -1), WRONG_LOOKUP_ADDRESS]
+    : expected;
+  const bytes = Buffer.alloc(56 + addresses.length * 32);
+  bytes.writeUInt32LE(1, 0);
+  bytes.writeBigUInt64LE(0xffff_ffff_ffff_ffffn, 4);
+  bytes.writeBigUInt64LE(options.lastExtendedSlot ?? 99n, 12);
+  bytes.writeUInt8(0, 20);
+  bytes.writeUInt8(options.mutable ? 1 : 0, 21);
+  if (options.mutable) Buffer.from(decodeBase58Bytes(MAKER, 32)).copy(bytes, 22);
+  addresses.forEach((address, index) => {
+    Buffer.from(decodeBase58Bytes(address, 32)).copy(bytes, 56 + index * 32);
+  });
+  return bytesToBase64(bytes);
 }
 
 function programPdaBump(seeds: readonly Uint8Array[]): number {
@@ -178,6 +210,38 @@ function offer(options: { readonly usdc?: boolean } = {}) {
   return decodeCanonicalOffer(encodeCanonicalOffer(input));
 }
 
+const LOOKUP_ADDRESSES = (
+  await deriveOfferCreationAtomicFillLookupAddresses({
+    programId: PROGRAM_ID,
+    expectedClusterGenesisHash: GENESIS_HASH,
+    canonicalOffer: encodeCanonicalOffer(offer()),
+    targetNftAllowlist: { kind: AllowlistKind.Mint, key: GET_MINT },
+    giveNfts: [
+      {
+        source: GIVE_SOURCE,
+        mint: GIVE_MINT,
+        allowlist: { kind: AllowlistKind.Mint, key: GIVE_MINT },
+      },
+    ],
+  })
+).map((address) => address.toBase58());
+
+const COLLECTION_LOOKUP_ADDRESSES = (
+  await deriveOfferCreationAtomicFillLookupAddresses({
+    programId: PROGRAM_ID,
+    expectedClusterGenesisHash: GENESIS_HASH,
+    canonicalOffer: encodeCanonicalOffer(offer()),
+    targetNftAllowlist: { kind: AllowlistKind.VerifiedCollection, key: USDC_MINT },
+    giveNfts: [
+      {
+        source: GIVE_SOURCE,
+        mint: GIVE_MINT,
+        allowlist: { kind: AllowlistKind.VerifiedCollection, key: USDC_MINT },
+      },
+    ],
+  })
+).map((address) => address.toBase58());
+
 function rpcFetch(
   options: {
     readonly genesisHash?: string;
@@ -185,12 +249,20 @@ function rpcFetch(
     readonly dustReceipts?: boolean;
     readonly invalidFillPda?: boolean;
     readonly collectionAuthorization?: boolean;
+    readonly directAndCollectionAuthorization?: boolean;
     readonly metadataTokenStandard?: number | null;
     readonly missingMetadata?: boolean;
     readonly programExecutable?: boolean;
+    readonly wrongProgramOwner?: boolean;
     readonly missingProtocolConfig?: boolean;
     readonly usdcSupply?: string;
     readonly usdcDecimals?: number;
+    readonly lookupMissing?: boolean;
+    readonly lookupMutable?: boolean;
+    readonly lookupWrongContents?: boolean;
+    readonly lookupSameSlot?: boolean;
+    readonly finalizedSlot?: number;
+    readonly sourceRevokedAtSlot?: number;
   } = {},
 ): typeof globalThis.fetch {
   return async (_input, init) => {
@@ -208,15 +280,45 @@ function rpcFetch(
         result = options.genesisHash ?? GENESIS_HASH;
         break;
       case 'getMultipleAccounts': {
-        const configuration = request.params[1] as { readonly encoding: string };
+        const configuration = request.params[1] as {
+          readonly encoding: string;
+          readonly minContextSlot?: number;
+        };
+        const contextSlot = (baseline: number) =>
+          Math.max(baseline, configuration.minContextSlot ?? 0);
         if (configuration.encoding === 'base64') {
           const addresses = request.params[0] as readonly string[];
-          if (addresses[0] === PROGRAM_ID) {
+          if (addresses[0] === PROGRAM_ID && addresses.length === 2) {
             result = {
-              context: { slot: 98 },
+              context: { slot: contextSlot(98) },
               value: [
-                rawAccount('', ADDRESS[0], options.programExecutable ?? true),
+                rawAccount(
+                  '',
+                  options.wrongProgramOwner
+                    ? ADDRESS[0]
+                    : BPF_LOADER_UPGRADEABLE_PROGRAM_ID.toBase58(),
+                  options.programExecutable ?? true,
+                ),
                 options.missingProtocolConfig ? null : rawAccount(protocolConfigBytes()),
+              ],
+            };
+          } else if (addresses.length === 1 && addresses[0] === LOOKUP_TABLE) {
+            result = {
+              context: { slot: contextSlot(100) },
+              value: [
+                options.lookupMissing
+                  ? null
+                  : rawAccount(
+                      lookupTableBytes({
+                        mutable: options.lookupMutable,
+                        wrongContents: options.lookupWrongContents,
+                        lastExtendedSlot: options.lookupSameSlot ? 100n : 99n,
+                        collectionAuthorization:
+                          options.collectionAuthorization === true &&
+                          options.directAndCollectionAuthorization !== true,
+                      }),
+                      AddressLookupTableProgram.programId.toBase58(),
+                    ),
               ],
             };
           } else if (addresses.length === 2) {
@@ -224,10 +326,12 @@ function rpcFetch(
               ...(options.metadataTokenStandard === undefined
                 ? {}
                 : { tokenStandard: options.metadataTokenStandard }),
-              ...(options.collectionAuthorization ? { collection: USDC_MINT } : {}),
+              ...(options.collectionAuthorization || options.directAndCollectionAuthorization
+                ? { collection: USDC_MINT }
+                : {}),
             };
             result = {
-              context: { slot: 99 },
+              context: { slot: contextSlot(99) },
               value: [
                 options.missingMetadata
                   ? null
@@ -244,17 +348,29 @@ function rpcFetch(
                   ? claimableSystemPda()
                   : null;
             const cancelReceipt = options.dustReceipts ? claimableSystemPda() : null;
-            const allowlists = options.collectionAuthorization
-              ? [
-                  claimableSystemPda(),
-                  rawAccount(allowlistBytes(USDC_MINT, 0)),
-                  claimableSystemPda(),
-                  rawAccount(allowlistBytes(USDC_MINT, 0)),
-                ]
-              : [rawAccount(allowlistBytes(GET_MINT)), rawAccount(allowlistBytes(GIVE_MINT))];
+            const allowlists =
+              options.collectionAuthorization || options.directAndCollectionAuthorization
+                ? [
+                    options.directAndCollectionAuthorization
+                      ? rawAccount(allowlistBytes(GET_MINT))
+                      : claimableSystemPda(),
+                    rawAccount(allowlistBytes(USDC_MINT, 0)),
+                    options.directAndCollectionAuthorization
+                      ? rawAccount(allowlistBytes(GIVE_MINT))
+                      : claimableSystemPda(),
+                    rawAccount(allowlistBytes(USDC_MINT, 0)),
+                  ]
+                : [rawAccount(allowlistBytes(GET_MINT)), rawAccount(allowlistBytes(GIVE_MINT))];
             result = {
-              context: { slot: 100 },
+              context: { slot: contextSlot(100) },
               value: [
+                rawAccount(
+                  '',
+                  options.wrongProgramOwner
+                    ? ADDRESS[0]
+                    : BPF_LOADER_UPGRADEABLE_PROGRAM_ID.toBase58(),
+                  options.programExecutable ?? true,
+                ),
                 rawAccount(protocolConfigBytes()),
                 rawAccount(makerStateBytes()),
                 fillReceipt,
@@ -267,7 +383,7 @@ function rpcFetch(
           const addresses = request.params[0] as readonly string[];
           if (addresses.length === 1 && addresses[0] === USDC_MINT) {
             result = {
-              context: { slot: 98 },
+              context: { slot: contextSlot(98) },
               value: [
                 parsedAccount(TOKEN_PROGRAM, 'mint', {
                   supply: options.usdcSupply ?? '1000000',
@@ -277,8 +393,9 @@ function rpcFetch(
             };
             break;
           }
+          const parsedContextSlot = contextSlot(100);
           result = {
-            context: { slot: 100 },
+            context: { slot: parsedContextSlot },
             value: addresses.map((address) => {
               if (address === GET_MINT || address === GIVE_MINT) {
                 return parsedAccount(TOKEN_PROGRAM, 'mint', { supply: '1', decimals: 0 });
@@ -295,7 +412,11 @@ function rpcFetch(
                   owner: MAKER,
                   state: 'initialized',
                   tokenAmount: { amount: '1', decimals: 0 },
-                  delegate: deriveSettlementAuthority(PROGRAM_ID),
+                  delegate:
+                    options.sourceRevokedAtSlot !== undefined &&
+                    parsedContextSlot >= options.sourceRevokedAtSlot
+                      ? undefined
+                      : deriveSettlementAuthority(PROGRAM_ID),
                   delegatedAmount: { amount: '1', decimals: 0 },
                 });
               }
@@ -316,7 +437,7 @@ function rpcFetch(
         break;
       }
       case 'getSlot':
-        result = 100;
+        result = options.finalizedSlot ?? 100;
         break;
       case 'getBlockTime':
         result = 2_000_000_000;
@@ -353,6 +474,9 @@ describe('SolanaRpcOfferChainValidator', () => {
     await expect(validator(rpcFetch({ programExecutable: false })).checkHealth()).resolves.toBe(
       false,
     );
+    await expect(validator(rpcFetch({ wrongProgramOwner: true })).checkHealth()).resolves.toBe(
+      false,
+    );
     await expect(validator(rpcFetch({ missingProtocolConfig: true })).checkHealth()).resolves.toBe(
       false,
     );
@@ -374,6 +498,71 @@ describe('SolanaRpcOfferChainValidator', () => {
       minNonce: '0',
       usdcDecimals: null,
     });
+  });
+
+  it('rejects source state revoked at the finalized floor instead of overclaiming a newer slot', async () => {
+    await expect(
+      validator(rpcFetch({ finalizedSlot: 101, sourceRevokedAtSlot: 101 })).validateForCreation({
+        offer: offer(),
+        sourceAccounts: { giveNfts: [{ mint: GIVE_MINT, tokenAccount: GIVE_SOURCE }] },
+      }),
+    ).rejects.toMatchObject({ code: 'OFFER_STALE_DELEGATE', retryable: false });
+  });
+
+  it('rejects creation when the settlement program is no longer executable at the snapshot', async () => {
+    await expect(
+      validator(rpcFetch({ programExecutable: false })).validateForCreation({
+        offer: offer(),
+        sourceAccounts: { giveNfts: [{ mint: GIVE_MINT, tokenAccount: GIVE_SOURCE }] },
+      }),
+    ).rejects.toMatchObject({ code: 'PROGRAM_NOT_EXECUTABLE', retryable: false });
+    await expect(
+      validator(rpcFetch({ wrongProgramOwner: true })).validateForCreation({
+        offer: offer(),
+        sourceAccounts: { giveNfts: [{ mint: GIVE_MINT, tokenAccount: GIVE_SOURCE }] },
+      }),
+    ).rejects.toMatchObject({ code: 'PROGRAM_NOT_EXECUTABLE', retryable: false });
+  });
+
+  it('authenticates the exact frozen lookup-table snapshot at a later finalized slot', async () => {
+    const input = {
+      offer: offer(),
+      sourceAccounts: { giveNfts: [{ mint: GIVE_MINT, tokenAccount: GIVE_SOURCE }] },
+      lookupTable: { address: LOOKUP_TABLE, addresses: [...LOOKUP_ADDRESSES] },
+    };
+    await expect(validator(rpcFetch()).validateForCreation(input)).resolves.toMatchObject({
+      checkedSlot: '100',
+    });
+    await expect(
+      validator(rpcFetch({ collectionAuthorization: true })).validateForCreation({
+        ...input,
+        lookupTable: { address: LOOKUP_TABLE, addresses: COLLECTION_LOOKUP_ADDRESSES },
+      }),
+    ).resolves.toMatchObject({ checkedSlot: '100' });
+    await expect(
+      validator(rpcFetch({ directAndCollectionAuthorization: true })).validateForCreation(input),
+    ).resolves.toMatchObject({ checkedSlot: '100' });
+    await expect(
+      validator(rpcFetch({ lookupMutable: true })).validateForCreation(input),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_INVALID', retryable: false });
+    await expect(
+      validator(rpcFetch({ lookupWrongContents: true })).validateForCreation(input),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_INVALID', retryable: false });
+    await expect(
+      validator(rpcFetch()).validateForCreation({
+        ...input,
+        lookupTable: {
+          address: LOOKUP_TABLE,
+          addresses: [LOOKUP_ADDRESSES[1]!, LOOKUP_ADDRESSES[0]!, ...LOOKUP_ADDRESSES.slice(2)],
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_INVALID', retryable: false });
+    await expect(
+      validator(rpcFetch({ lookupSameSlot: true })).validateForCreation(input),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_NOT_READY', retryable: true });
+    await expect(
+      validator(rpcFetch({ lookupMissing: true })).validateForCreation(input),
+    ).rejects.toMatchObject({ code: 'ADDRESS_LOOKUP_NOT_READY', retryable: true });
   });
 
   it('rejects programmable NFTs and missing metadata even when the mint is directly allowlisted', async () => {

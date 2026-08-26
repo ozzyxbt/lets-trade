@@ -11,8 +11,9 @@ address, cluster genesis hash, program id, resource id, action fields, canonical
 a UUID v4 nonce, and a base58 Ed25519 signature:
 
 - `POST /v1/offers/:offerHash/cancel-observation` — maker only.
-- `POST /v1/offers/:offerHash/attempts` — indexed current target owner and, for a private offer,
-  the named taker only.
+- `POST /v1/offers/:offerHash/attempts` — before settlement, the indexed current target owner; after
+  settlement, only the taker proven by the exact finalized, program-verified fill event and
+  transaction signature. A private offer always requires its named taker.
 - `PUT /v1/assets/:mint/preferences` — indexed current asset owner only.
 
 Wallets sign UTF-8 bytes produced by `encodeSignedIntent` from `@desk/api-client`. The encoding is
@@ -35,3 +36,9 @@ can project terminal chain state.
 `GET /ready` fails closed unless the database is healthy and the configured RPC has the expected
 genesis hash, an executable settlement program, a finalized matching `ProtocolConfig`, and a
 configured classic-SPL USDC mint whose supply/decimals cannot masquerade as an NFT.
+
+Offer publication starts from the current finalized floor and accepts evidence only when metadata,
+protocol controls and receipts, economic source accounts, and the optional frozen lookup table are
+all returned at the same RPC context slot. If the finalized view advances during those reads, the
+validator retries a bounded number of times and then fails closed; it never labels older account
+state with a later `checkedSlot`.

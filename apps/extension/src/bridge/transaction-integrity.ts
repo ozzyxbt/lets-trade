@@ -1,4 +1,5 @@
-import { Transaction, VersionedTransaction } from '@solana/web3.js';
+import { base64ToBytes } from '@desk/domain';
+import { PublicKey, Transaction, VersionedTransaction } from '@solana/web3.js';
 
 export type SerializedTransactionKind = 'legacy' | 'versioned';
 
@@ -54,6 +55,15 @@ export function assertWalletPreservedTransaction(input: {
     if (!isNonZeroSignature(signed.signatures[signerIndex])) {
       throw new Error('Wallet did not add the expected transaction signature');
     }
+    if (
+      signed.signatures.some(
+        (signature, index) =>
+          index !== signerIndex &&
+          !equalBytes(signature, unsigned.signatures[index] ?? new Uint8Array()),
+      )
+    ) {
+      throw new Error('Wallet changed a non-reviewed transaction signature');
+    }
     return;
   }
 
@@ -69,13 +79,30 @@ export function assertWalletPreservedTransaction(input: {
   if (!isNonZeroSignature(expectedSignature.signature ?? undefined)) {
     throw new Error('Wallet did not add the expected transaction signature');
   }
+  const unsignedBySigner = new Map(
+    unsigned.signatures.map(
+      ({ publicKey, signature }) => [publicKey.toBase58(), signature] as const,
+    ),
+  );
+  if (
+    signed.signatures.some(({ publicKey, signature }) => {
+      if (publicKey.toBase58() === input.expectedSigner) return false;
+      const previous = unsignedBySigner.get(publicKey.toBase58());
+      if (previous === null || previous === undefined) {
+        return signature !== null && signature !== undefined;
+      }
+      return signature === null || signature === undefined || !equalBytes(signature, previous);
+    })
+  ) {
+    throw new Error('Wallet changed a non-reviewed transaction signature');
+  }
 }
 
 /**
- * Future one-shot wallet results still require cryptographic authentication;
- * non-zero bytes are insufficient. Persistent page postMessage signing is
- * forbidden, but the expected wallet signature is reverified in extension
- * world regardless of transport.
+ * Future trusted-origin wallet results still require cryptographic
+ * authentication; non-zero bytes are insufficient. Persistent page postMessage
+ * signing is forbidden, but the expected wallet signature is reverified in
+ * extension world regardless of transport.
  */
 export async function assertWalletSignatureAuthentic(input: {
   signedTransaction: Uint8Array;
@@ -115,5 +142,28 @@ export async function assertWalletSignatureAuthentic(input: {
     ))
   ) {
     throw new Error('Wallet returned an invalid transaction signature');
+  }
+}
+
+/**
+ * Authenticates control of an already reviewed public key. The address itself
+ * must come from extension UI review; MAIN-world wallet discovery is not an
+ * identity or authorization boundary.
+ */
+export async function assertWalletMessageSignatureAuthentic(input: {
+  expectedMessage: Uint8Array;
+  signedMessageBase64: string;
+  signatureBase64: string;
+  expectedSigner: string;
+}): Promise<void> {
+  const signedMessage = base64ToBytes(input.signedMessageBase64);
+  if (!equalBytes(input.expectedMessage, signedMessage)) {
+    throw new Error('Wallet changed the reviewed confirmation message');
+  }
+  const signature = base64ToBytes(input.signatureBase64);
+  if (signature.length !== 64) throw new Error('Wallet returned an invalid message signature');
+  const publicKey = new PublicKey(input.expectedSigner);
+  if (!(await verifyEd25519(publicKey.toBytes(), signature, input.expectedMessage))) {
+    throw new Error('Wallet returned an invalid message signature');
   }
 }

@@ -8,6 +8,7 @@ playwright-report/
 *.tsbuildinfo
 apps/extension/.output/
 apps/extension/.wxt/
+.wxt/
 
 # Rust, Anchor, and local validator artifacts
 target/

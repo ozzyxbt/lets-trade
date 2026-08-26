@@ -41,6 +41,8 @@
     "db:migrate": "pnpm --filter @desk/db db:migrate",
     "anchor:build": "anchor build",
     "anchor:test": "anchor test",
+    "localnet:toolchain:install": "node scripts/install-localnet-toolchain.mjs",
+    "test:p0:localnet": "turbo run build --filter=@desk/localnet-p0... && pnpm --filter @desk/localnet-p0 p0",
     "package:extension:local": "node scripts/package-extension.mjs --target=localnet",
     "package:extension:devnet": "node scripts/package-extension.mjs --target=devnet",
     "cargo:fmt": "cargo fmt --all -- --check",

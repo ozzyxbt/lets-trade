@@ -57,7 +57,17 @@ function canonicalRequestFingerprint(
     marketplace: request.presentation?.marketplace ?? null,
     pageUrl: request.presentation?.pageUrl ?? null,
   };
-  return sha256Hex(canonicalBytes, signature, JSON.stringify(source), JSON.stringify(presentation));
+  const lookupTable = {
+    address: request.lookupTable.address,
+    addresses: request.lookupTable.addresses,
+  };
+  return sha256Hex(
+    canonicalBytes,
+    signature,
+    JSON.stringify(source),
+    JSON.stringify(lookupTable),
+    JSON.stringify(presentation),
+  );
 }
 
 function assertSourceAccountShape(offer: CanonicalOffer, request: CreateOfferRequest): void {
@@ -176,6 +186,7 @@ export function storedOfferDetail(offer: StoredOffer) {
       })),
       ...(offer.usdc === null ? {} : { usdcTokenAccount: offer.usdc.sourceTokenAccount }),
     },
+    lookupTable: offer.lookupTable,
   };
 }
 
@@ -277,6 +288,7 @@ export class OfferService {
       chainValidation = await this.#validator.validateForCreation({
         offer,
         sourceAccounts: request.sourceAccounts,
+        lookupTable: request.lookupTable,
       });
     } catch (error) {
       if (error instanceof OfferChainValidationError) {
@@ -359,6 +371,7 @@ export class OfferService {
           note: request.presentation?.note ?? null,
           marketplace: request.presentation?.marketplace ?? null,
           pageUrl: request.presentation?.pageUrl ?? null,
+          lookupTable: request.lookupTable,
           giveNfts: giveNfts.map((leg, position) => ({
             position,
             mint: leg.mint,
