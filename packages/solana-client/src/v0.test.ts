@@ -8,6 +8,7 @@ import {
 } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
+import { deriveAtomicFillMakerKnownLookupAddresses } from './alt.js';
 import { AllowlistKind } from './constants.js';
 import { buildAtomicFillInstructionSequence, type FillOfferAccounts } from './instructions.js';
 import {
@@ -186,30 +187,15 @@ async function benchmarkFixture(giveNftCount = 1) {
   return { canonicalOffer, accounts, instructions };
 }
 
-function provisionableCreateTimeCandidates(
-  instructions: readonly TransactionInstruction[],
-  accounts: FillOfferAccounts,
-): PublicKey[] {
-  const acceptTimeOnly = new Set(
-    [
-      accounts.getNft.source,
-      ...accounts.giveNfts.map(({ destination }) => destination),
-      ...(accounts.usdc === undefined ? [] : [accounts.usdc.destination]),
-    ].map((address, index) => toPublicKey(address, `accept-time account ${index}`).toBase58()),
-  );
-  return lookupCandidates(instructions, TAKER).filter(
-    (address) => !acceptTimeOnly.has(address.toBase58()),
-  );
-}
-
 describe('deterministic v0 + one-ALT fill transaction', () => {
   it('benchmarks a provisionable open-offer ALT separately from an all-address lower bound', async () => {
     const fixture = await benchmarkFixture();
     const allCandidates = lookupCandidates(fixture.instructions, TAKER);
-    const createTimeCandidates = provisionableCreateTimeCandidates(
-      fixture.instructions,
-      fixture.accounts,
-    );
+    const createTimeCandidates = deriveAtomicFillMakerKnownLookupAddresses({
+      payer: TAKER,
+      instructions: fixture.instructions,
+      canonicalOffer: fixture.canonicalOffer,
+    });
     const createTimeSet = new Set(createTimeCandidates.map((address) => address.toBase58()));
     const acceptTimeOnly = [
       fixture.accounts.getNft.source,
@@ -277,10 +263,11 @@ describe('deterministic v0 + one-ALT fill transaction', () => {
     const sweep = [];
     for (let giveNfts = 1; giveNfts <= 8; giveNfts += 1) {
       const fixture = await benchmarkFixture(giveNfts);
-      const createTimeCandidates = provisionableCreateTimeCandidates(
-        fixture.instructions,
-        fixture.accounts,
-      );
+      const createTimeCandidates = deriveAtomicFillMakerKnownLookupAddresses({
+        payer: TAKER,
+        instructions: fixture.instructions,
+        canonicalOffer: fixture.canonicalOffer,
+      });
       const lookupTable = reviewedLookup(createTimeCandidates);
       const message = new TransactionMessage({
         payerKey: TAKER,

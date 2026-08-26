@@ -346,7 +346,34 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
         this.#rpc('getHealth', []),
         this.#rpc('getGenesisHash', []),
       ]);
-      return health === 'ok' && genesisHash === this.#clusterGenesisHash;
+      if (health !== 'ok' || genesisHash !== this.#clusterGenesisHash) return false;
+      const configPda = this.#derivePda([Buffer.from('config')]);
+      const accounts = RawMultipleAccountsSchema.parse(
+        await this.#rpc('getMultipleAccounts', [
+          [this.#programId, configPda.address],
+          { encoding: 'base64', commitment: 'finalized' },
+        ]),
+      );
+      const program = accounts.value[0];
+      const config = accounts.value[1];
+      if (program === null || program === undefined || !program.executable || config == null) {
+        return false;
+      }
+      this.#validateProtocolConfig(config, configPda.bump);
+      const usdcAccounts = ParsedMultipleAccountsSchema.parse(
+        await this.#rpc('getMultipleAccounts', [
+          [this.#usdcMint],
+          {
+            encoding: 'jsonParsed',
+            commitment: 'finalized',
+            minContextSlot: accounts.context.slot,
+          },
+        ]),
+      );
+      const usdcAccount = usdcAccounts.value[0];
+      if (usdcAccount == null) return false;
+      this.#configuredUsdcDecimals(usdcAccount);
+      return true;
     } catch {
       return false;
     }
@@ -652,19 +679,7 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
     let usdcDecimals: number | null = null;
     if (usdcLeg !== undefined) {
       const mintAccount = accountByAddress.get(usdcLeg.mint)!;
-      const parsedMint = MintInfoSchema.safeParse(mintAccount.data.parsed.info);
-      if (
-        mintAccount.executable ||
-        !this.#allowedTokenProgramSet.has(mintAccount.owner) ||
-        mintAccount.data.parsed.type !== 'mint' ||
-        !parsedMint.success
-      ) {
-        throw new OfferChainValidationError(
-          'USDC_MINT_INVALID',
-          'Configured USDC mint is invalid.',
-        );
-      }
-      usdcDecimals = parsedMint.data.decimals;
+      usdcDecimals = this.#configuredUsdcDecimals(mintAccount);
       const sourceAddress = input.sourceAccounts.usdcTokenAccount;
       if (sourceAddress === undefined) {
         throw new OfferChainValidationError(
@@ -683,6 +698,23 @@ export class SolanaRpcOfferChainValidator implements OfferChainValidator {
       );
     }
     return { slot: accounts.context.slot, usdcDecimals };
+  }
+
+  #configuredUsdcDecimals(account: z.infer<typeof ParsedAccountSchema>): number {
+    const parsedMint = MintInfoSchema.safeParse(account.data.parsed.info);
+    if (
+      account.executable ||
+      !this.#allowedTokenProgramSet.has(account.owner) ||
+      account.data.parsed.type !== 'mint' ||
+      !parsedMint.success ||
+      (parsedMint.data.decimals === 0 && BigInt(parsedMint.data.supply) <= 1n)
+    ) {
+      throw new OfferChainValidationError(
+        'USDC_MINT_INVALID',
+        'Configured USDC mint is invalid or has NFT-like supply and decimals.',
+      );
+    }
+    return parsedMint.data.decimals;
   }
 
   #validateProtocolConfig(account: z.infer<typeof RawAccountSchema>, expectedBump: number): void {

@@ -1,6 +1,6 @@
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 
-import { MemoryDeskRepository } from '@desk/db';
+import { MemoryDeskRepository, type StoredAsset } from '@desk/db';
 import {
   bytesToBase64,
   encodeBase58,
@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { OfferChainValidator } from './chain-validator.js';
 import type { ApiRuntimeConfig } from './config.js';
 import { buildApiServer } from './server.js';
+import { encodeSignedIntent, type SignedIntentPayload } from './signed-intents.js';
 import { createCanonicalOfferSignatureEnvelope } from './signature.js';
 
 const ADDRESS = [
@@ -96,6 +97,7 @@ function signedRequest(overrides: { readonly note?: string; readonly getMint?: s
   return {
     canonicalBytes,
     privateKey,
+    maker,
     body: {
       canonicalBytesBase64: bytesToBase64(canonicalBytes),
       makerSignatureBase58: encodeBase58(new Uint8Array(signature)),
@@ -115,16 +117,47 @@ function signedRequest(overrides: { readonly note?: string; readonly getMint?: s
 
 const servers: ReturnType<typeof buildApiServer>[] = [];
 
-function createServer(options: { readonly validator?: OfferChainValidator } = {}) {
+function createServer(
+  options: {
+    readonly validator?: OfferChainValidator;
+    readonly assets?: readonly StoredAsset[];
+    readonly config?: ApiRuntimeConfig;
+  } = {},
+) {
   const server = buildApiServer({
-    repository: new MemoryDeskRepository({ now: () => NOW }),
+    repository: new MemoryDeskRepository({
+      now: () => NOW,
+      assets: options.assets ?? [],
+    }),
     validator: options.validator ?? unitValidator,
-    config,
+    config: options.config ?? config,
     logger: false,
     now: () => NOW,
   });
   servers.push(server);
   return server;
+}
+
+function wallet() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  return {
+    address: encodeBase58(new Uint8Array(spki.subarray(spki.length - 32))),
+    privateKey,
+  };
+}
+
+function signedIntent<T extends SignedIntentPayload>(intent: T, privateKey: KeyObject) {
+  const signature = sign(null, encodeSignedIntent(intent), privateKey);
+  return { ...intent, signatureBase58: encodeBase58(new Uint8Array(signature)) };
+}
+
+function intentTime() {
+  const issuedAtUnix = Math.floor(NOW.getTime() / 1000).toString();
+  return {
+    issuedAtUnix,
+    expiresAtUnix: (BigInt(issuedAtUnix) + 300n).toString(),
+  };
 }
 
 afterEach(async () => {
@@ -146,7 +179,27 @@ describe('Fastify API v1', () => {
   });
 
   it('publishes a signed offer idempotently and reads it by exact mint/hash', async () => {
-    const server = createServer();
+    let validationCalls = 0;
+    const oneShotValidator: OfferChainValidator = {
+      async checkHealth() {
+        return true;
+      },
+      async validateForCreation(input) {
+        validationCalls += 1;
+        if (validationCalls > 1) throw new Error('exact replay was revalidated');
+        return unitValidator.validateForCreation(input);
+      },
+    };
+    const server = createServer({
+      validator: oneShotValidator,
+      config: {
+        ...config,
+        offerRateLimitPerIpHour: 100,
+        offerRateLimitPerMakerHour: 1,
+        offerRateLimitPerAssetHour: 1,
+        offerRateLimitPerMakerAssetHour: 1,
+      },
+    });
     const request = signedRequest();
     const first = await server.inject({ method: 'POST', url: '/v1/offers', payload: request.body });
     expect(first.statusCode).toBe(201);
@@ -163,6 +216,49 @@ describe('Fastify API v1', () => {
     });
     expect(replay.statusCode).toBe(200);
     expect(replay.json()).toEqual(first.json());
+    expect(validationCalls).toBe(1);
+
+    const naturalReplay = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        idempotencyKey: '6a8e9d8f-900c-4aaa-a519-d0ea00baaa1b',
+      },
+    });
+    expect(naturalReplay.statusCode).toBe(200);
+    expect(naturalReplay.json()).toEqual(first.json());
+    expect(validationCalls).toBe(1);
+
+    const reboundKeyConflict = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        presentation: { ...request.body.presentation, note: 'Reused bound key' },
+        idempotencyKey: '6a8e9d8f-900c-4aaa-a519-d0ea00baaa1b',
+      },
+    });
+    expect(reboundKeyConflict.statusCode).toBe(409);
+    expect(reboundKeyConflict.json()).toMatchObject({
+      error: { code: 'IDEMPOTENCY_KEY_REUSED' },
+    });
+    expect(validationCalls).toBe(1);
+
+    const changedPresentation = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: {
+        ...request.body,
+        presentation: { ...request.body.presentation, note: 'Changed replay metadata' },
+        idempotencyKey: '5dc9d63a-3536-40aa-b487-85388aa23e04',
+      },
+    });
+    expect(changedPresentation.statusCode).toBe(409);
+    expect(changedPresentation.json()).toMatchObject({
+      error: { code: 'OFFER_REPLAY_MISMATCH' },
+    });
+    expect(validationCalls).toBe(1);
 
     const list = await server.inject({
       method: 'GET',
@@ -190,6 +286,45 @@ describe('Fastify API v1', () => {
     });
   });
 
+  it('fails one of two concurrent mismatched creations after both clear replay preflight', async () => {
+    let validationCalls = 0;
+    let releaseValidation!: () => void;
+    const bothValidating = new Promise<void>((resolve) => {
+      releaseValidation = resolve;
+    });
+    const barrierValidator: OfferChainValidator = {
+      async checkHealth() {
+        return true;
+      },
+      async validateForCreation(input) {
+        validationCalls += 1;
+        if (validationCalls === 2) releaseValidation();
+        await bothValidating;
+        return unitValidator.validateForCreation(input);
+      },
+    };
+    const server = createServer({ validator: barrierValidator });
+    const request = signedRequest();
+
+    const [first, second] = await Promise.all([
+      server.inject({ method: 'POST', url: '/v1/offers', payload: request.body }),
+      server.inject({
+        method: 'POST',
+        url: '/v1/offers',
+        payload: {
+          ...request.body,
+          presentation: { ...request.body.presentation, note: 'Concurrent mismatch' },
+          idempotencyKey: '6a8e9d8f-900c-4aaa-a519-d0ea00baaa1b',
+        },
+      }),
+    ]);
+
+    expect(validationCalls).toBe(2);
+    expect([first.statusCode, second.statusCode].sort()).toEqual([201, 409]);
+    const conflict = first.statusCode === 409 ? first : second;
+    expect(conflict.json()).toMatchObject({ error: { code: 'OFFER_REPLAY_MISMATCH' } });
+  });
+
   it('rejects signature substitution before insertion', async () => {
     const server = createServer();
     const request = signedRequest();
@@ -207,6 +342,23 @@ describe('Fastify API v1', () => {
     expect((await server.inject({ method: 'GET', url: `/v1/offers/${hash}` })).statusCode).toBe(
       404,
     );
+  });
+
+  it('charges the ingress IP quota before canonical parsing or signature verification', async () => {
+    const server = createServer({ config: { ...config, offerRateLimitPerIpHour: 1 } });
+    const request = signedRequest();
+    const malformed = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: { ...request.body, canonicalBytesBase64: 'AQ==' },
+    });
+    expect(malformed.json()).toMatchObject({ error: { code: 'INVALID_CANONICAL_OFFER' } });
+    const limited = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: request.body,
+    });
+    expect(limited.statusCode).toBe(429);
   });
 
   it('rejects the legacy signature over raw canonical bytes', async () => {
@@ -284,6 +436,268 @@ describe('Fastify API v1', () => {
     expect(wrongSource.json()).toMatchObject({ error: { code: 'SOURCE_ACCOUNT_MISMATCH' } });
   });
 
+  it('serves inbox/assets/preferences and records only signed unverified observations', async () => {
+    const targetOwner = wallet();
+    const targetAsset: StoredAsset = {
+      mint: ADDRESS[3],
+      collectionMint: null,
+      collectionVerified: false,
+      standard: 'metaplex_nft',
+      tokenProgram: TOKEN_PROGRAM,
+      metadataJson: { name: 'Target' },
+      owner: targetOwner.address,
+      ownerSlot: '42',
+      capability: 'classic_nft',
+      allowlisted: true,
+      updatedAt: NOW.toISOString(),
+    };
+    const server = createServer({ assets: [targetAsset] });
+    const offerRequest = signedRequest();
+    const created = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: offerRequest.body,
+    });
+    const offerHash = created.json<{ offerHash: string }>().offerHash;
+
+    const inbox = await server.inject({
+      method: 'GET',
+      url: `/v1/inbox?address=${targetOwner.address}`,
+    });
+    expect(inbox.statusCode).toBe(200);
+    expect(inbox.json()).toMatchObject({
+      items: [{ offerHash, direction: 'inbound', status: 'open' }],
+    });
+    const assets = await server.inject({
+      method: 'GET',
+      url: `/v1/assets?owner=${targetOwner.address}&allowlisted=true`,
+    });
+    expect(assets.json()).toMatchObject({ items: [{ mint: ADDRESS[3], allowlisted: true }] });
+
+    const common = {
+      intentVersion: 1 as const,
+      chain: 'solana' as const,
+      clusterGenesisHash: config.clusterGenesisHash,
+      programId: config.programId,
+      ...intentTime(),
+    };
+    const cancelIntent = signedIntent(
+      {
+        ...common,
+        action: 'cancel_observation',
+        signer: offerRequest.maker,
+        offerHash,
+        txSignature: encodeBase58(new Uint8Array(64).fill(9)),
+        nonce: '0d658b92-c16f-4f84-bb76-5aa760690922',
+      },
+      offerRequest.privateKey,
+    );
+    const cancellation = await server.inject({
+      method: 'POST',
+      url: `/v1/offers/${offerHash}/cancel-observation`,
+      payload: cancelIntent,
+    });
+    expect(cancellation.statusCode).toBe(202);
+    expect(cancellation.json()).toMatchObject({ observation: 'unverified', status: 'open' });
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/cancel-observation`,
+          payload: cancelIntent,
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const attemptIntent = signedIntent(
+      {
+        ...common,
+        action: 'offer_attempt',
+        signer: targetOwner.address,
+        offerHash,
+        txSignature: encodeBase58(new Uint8Array(64).fill(8)),
+        outcome: 'submitted',
+        errorCode: null,
+        nonce: '29cd8eed-c640-446a-8b4f-58f7773fe3ea',
+      },
+      targetOwner.privateKey,
+    );
+    const attempt = await server.inject({
+      method: 'POST',
+      url: `/v1/offers/${offerHash}/attempts`,
+      payload: attemptIntent,
+    });
+    expect(attempt.statusCode).toBe(202);
+    expect(attempt.json()).toMatchObject({
+      observation: 'unverified',
+      state: 'client_submitted',
+      status: 'open',
+    });
+
+    const preferenceIntent = signedIntent(
+      {
+        ...common,
+        action: 'asset_preference',
+        signer: targetOwner.address,
+        mint: ADDRESS[3],
+        acceptingOffers: false,
+        nonce: 'bd5371e4-4da4-453c-b42d-28d57fb8848b',
+      },
+      targetOwner.privateKey,
+    );
+    const preference = await server.inject({
+      method: 'PUT',
+      url: `/v1/assets/${ADDRESS[3]}/preferences`,
+      payload: preferenceIntent,
+    });
+    expect(preference.statusCode).toBe(201);
+    expect(preference.json()).toMatchObject({
+      owner: targetOwner.address,
+      mint: ADDRESS[3],
+      acceptingOffers: false,
+    });
+    const preferences = await server.inject({
+      method: 'GET',
+      url: `/v1/assets/preferences?address=${targetOwner.address}`,
+    });
+    expect(preferences.json()).toEqual({ items: [preference.json()] });
+
+    const detail = await server.inject({ method: 'GET', url: `/v1/offers/${offerHash}` });
+    expect(detail.json()).toMatchObject({ status: 'open', validity: { state: 'valid' } });
+  });
+
+  it('rejects expired, substituted, unauthorized, and replay-conflicting signed intents', async () => {
+    const targetOwner = wallet();
+    const server = createServer({
+      assets: [
+        {
+          mint: ADDRESS[3],
+          collectionMint: null,
+          collectionVerified: false,
+          standard: 'metaplex_nft',
+          tokenProgram: TOKEN_PROGRAM,
+          metadataJson: null,
+          owner: targetOwner.address,
+          ownerSlot: '42',
+          capability: 'classic_nft',
+          allowlisted: true,
+          updatedAt: NOW.toISOString(),
+        },
+      ],
+    });
+    const request = signedRequest();
+    const created = await server.inject({
+      method: 'POST',
+      url: '/v1/offers',
+      payload: request.body,
+    });
+    const offerHash = created.json<{ offerHash: string }>().offerHash;
+    const common = {
+      intentVersion: 1 as const,
+      chain: 'solana' as const,
+      clusterGenesisHash: config.clusterGenesisHash,
+      programId: config.programId,
+    };
+    const base = {
+      ...common,
+      action: 'cancel_observation' as const,
+      signer: request.maker,
+      offerHash,
+      txSignature: encodeBase58(new Uint8Array(64).fill(7)),
+      nonce: 'ac984340-b0c1-41dd-b910-52f155d651e1',
+      ...intentTime(),
+    };
+    const valid = signedIntent(base, request.privateKey);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${'b'.repeat(64)}/cancel-observation`,
+          payload: valid,
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'INTENT_RESOURCE_MISMATCH' } });
+
+    const tampered = { ...valid, txSignature: encodeBase58(new Uint8Array(64).fill(6)) };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/cancel-observation`,
+          payload: tampered,
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'INVALID_INTENT_SIGNATURE' } });
+
+    const oldIssued = (BigInt(Math.floor(NOW.getTime() / 1000)) - 600n).toString();
+    const expired = signedIntent(
+      {
+        ...base,
+        issuedAtUnix: oldIssued,
+        expiresAtUnix: (BigInt(oldIssued) + 300n).toString(),
+        nonce: 'cdac3e45-ea27-4b5b-9dc5-f895ad744aee',
+      },
+      request.privateKey,
+    );
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/cancel-observation`,
+          payload: expired,
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'INTENT_EXPIRED' } });
+
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/cancel-observation`,
+          payload: valid,
+        })
+      ).statusCode,
+    ).toBe(202);
+    const conflicting = signedIntent(
+      { ...base, txSignature: encodeBase58(new Uint8Array(64).fill(5)) },
+      request.privateKey,
+    );
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/cancel-observation`,
+          payload: conflicting,
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'INTENT_NONCE_REUSED' } });
+
+    const outsider = wallet();
+    const outsiderAttempt = signedIntent(
+      {
+        ...common,
+        action: 'offer_attempt',
+        signer: outsider.address,
+        offerHash,
+        txSignature: encodeBase58(new Uint8Array(64).fill(4)),
+        outcome: 'submitted',
+        errorCode: null,
+        nonce: '11cd378d-6a61-4349-a0ac-8931b36f6042',
+        ...intentTime(),
+      },
+      outsider.privateKey,
+    );
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/v1/offers/${offerHash}/attempts`,
+          payload: outsiderAttempt,
+        })
+      ).json(),
+    ).toMatchObject({ error: { code: 'NOT_CURRENT_TARGET_OWNER' } });
+  });
+
   it('uses a standard fail-closed error envelope and exact CORS origins', async () => {
     const unavailable: OfferChainValidator = {
       async checkHealth() {
@@ -312,5 +726,6 @@ describe('Fastify API v1', () => {
       headers: { origin: 'chrome-extension://unit-test' },
     });
     expect(allowed.headers['access-control-allow-origin']).toBe('chrome-extension://unit-test');
+    expect(allowed.headers['access-control-allow-methods']).toContain('PUT');
   });
 });

@@ -3,7 +3,8 @@
 These tests launch the real WXT `chrome-mv3` output in a fresh persistent browser context. They
 cover manifest/service-worker loading, document-start injection, Collector Crypt and Phygitals
 adapters, unresolved/conflicting evidence, active-tab and SPA isolation, read-only side-panel API
-loading, and rejected wallet-bridge messages.
+loading, the navigation-only route watcher, and proof that no persistent page wallet command or
+provider-invocation listener is installed.
 
 They do not exercise economic settlement, wallet approval, transaction submission, or chain
 confirmation. Those actions remain disabled in this build.
@@ -25,12 +26,17 @@ pnpm test:e2e:extension:brave
 
 The E2E build is pinned to the localnet scaffold program ID
 `7b65PDRrqdsUuuAfcyBytzRUEVWae8kegi5Fyp1qJx6j`. The suite reads the built manifest and exercises
-the resulting service worker, content script, MAIN-world bridge, and side-panel bundle.
+the resulting service worker, content script, MAIN-world route watcher, and side-panel bundle. The
+route watcher emits navigation signals only; it has no wallet-signing protocol.
 
 `pnpm test:e2e:extension:chrome` is diagnostic only. On the currently tested branded Google Chrome
 151 build, the browser ignores command-line unpacked-extension loading and never registers the MV3
 service worker. Playwright's matching Chrome for Testing channel accepts those automation flags, so
 it is the reproducible default. Brave 151 also accepts them on the tested host.
+
+The verified 2026-08-26 (Asia/Seoul) checkpoint passed 4/4 tests in Chrome for Testing and 4/4 in
+the current Brave build. These are read-only integration results, not wallet or local-validator
+transaction evidence.
 
 ## CI
 

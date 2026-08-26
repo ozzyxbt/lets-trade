@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { MemoryDeskRepository } from './memory-repository.js';
 import type { NewStoredOffer } from './models.js';
-import { IdempotencyConflictError } from './repository.js';
+import { IdempotencyConflictError, OfferReplayConflictError } from './repository.js';
+import { AssetOwnerConflictError, SignedIntentConflictError } from './repository.js';
 
 const NOW = '2026-08-24T00:00:00.000Z';
 
@@ -74,6 +75,54 @@ describe('MemoryDeskRepository', () => {
         ...idempotency,
         requestHash: 'request-b',
       }),
+    ).rejects.toBeInstanceOf(IdempotencyConflictError);
+  });
+
+  it('atomically rejects concurrent natural replays with different creation fingerprints', async () => {
+    const repository = new MemoryDeskRepository({ now: () => new Date(NOW) });
+    const first = repository.createOffer(
+      { ...offer(), note: 'first presentation' },
+      { ...idempotency, requestHash: 'fingerprint-a' },
+    );
+    const second = repository.createOffer(
+      {
+        ...offer(),
+        note: 'second presentation',
+        usdc: { ...offer().usdc!, sourceTokenAccount: 'different-source' },
+      },
+      {
+        ...idempotency,
+        key: '018f47a0-9d20-7b45-a94e-f0da15f236de',
+        requestHash: 'fingerprint-b',
+      },
+    );
+
+    await expect(first).resolves.toMatchObject({ replayed: false });
+    await expect(second).rejects.toBeInstanceOf(OfferReplayConflictError);
+    await expect(repository.getOffer('a'.repeat(64))).resolves.toMatchObject({
+      note: 'first presentation',
+      usdc: { sourceTokenAccount: 'ata' },
+    });
+  });
+
+  it('atomically binds a fresh idempotency key to an exact natural replay', async () => {
+    const repository = new MemoryDeskRepository({ now: () => new Date(NOW) });
+    await repository.createOffer(offer(), idempotency);
+    const freshBinding = {
+      ...idempotency,
+      key: '018f47a0-9d20-7b45-a94e-f0da15f236de',
+      offerHash: 'a'.repeat(64),
+    };
+
+    await expect(repository.bindCreateOfferReplay(freshBinding)).resolves.toMatchObject({
+      replayed: true,
+      offer: { offerHash: 'a'.repeat(64) },
+    });
+    await expect(repository.bindCreateOfferReplay(freshBinding)).resolves.toMatchObject({
+      replayed: true,
+    });
+    await expect(
+      repository.bindCreateOfferReplay({ ...freshBinding, requestHash: 'request-b' }),
     ).rejects.toBeInstanceOf(IdempotencyConflictError);
   });
 
@@ -264,5 +313,146 @@ describe('MemoryDeskRepository', () => {
     await expect(
       repository.applyFinalizedBatch('desk-program', [], first, initial),
     ).rejects.toThrow('cursor changed');
+  });
+
+  it('never applies a cancellation event whose maker does not match the stored offer', async () => {
+    const repository = new MemoryDeskRepository({ now: () => new Date(NOW) });
+    await repository.createOffer(offer(), idempotency);
+    const cancellation = {
+      kind: 'offer_cancelled_v1' as const,
+      txSignature: 'forged-cancel',
+      instructionIndex: 0,
+      eventIndex: 0,
+      slot: '50',
+      commitment: 'finalized' as const,
+      programIdVerified: true,
+      offerHash: 'a'.repeat(64),
+      maker: 'attacker',
+      cancelledAt: '2000000000',
+      cancelReceiptVerified: true,
+      observedAt: NOW,
+    };
+    await repository.applyIndexedEvent(cancellation);
+    expect((await repository.getOffer(cancellation.offerHash))?.status).toBe('open');
+
+    await repository.applyIndexedEvent({
+      ...cancellation,
+      txSignature: 'real-cancel',
+      maker: 'maker',
+    });
+    expect((await repository.getOffer(cancellation.offerHash))?.status).toBe('cancelled');
+  });
+
+  it('stores signed observations idempotently without projecting client chain truth', async () => {
+    const repository = new MemoryDeskRepository({ now: () => new Date(NOW) });
+    await repository.createOffer(offer(), idempotency);
+    const replay = {
+      action: 'cancel_observation' as const,
+      signer: 'maker',
+      nonce: 'nonce-a',
+      requestHash: 'hash-a',
+      expiresAt: '2026-08-24T00:05:00.000Z',
+    };
+    const observation = {
+      offerHash: 'a'.repeat(64),
+      maker: 'maker',
+      txSignature: 'cancel-tx',
+      signature: 'wallet-signature',
+      intentNonce: replay.nonce,
+      issuedAtUnix: '1787529600',
+      expiresAtUnix: '1787529900',
+    };
+    const first = await repository.recordCancelObservation(observation, replay);
+    const second = await repository.recordCancelObservation(observation, replay);
+    expect(first.replayed).toBe(false);
+    expect(second).toEqual({ value: first.value, replayed: true });
+    expect((await repository.getOffer(observation.offerHash))?.status).toBe('open');
+    await expect(
+      repository.recordCancelObservation(
+        { ...observation, txSignature: 'different-tx' },
+        { ...replay, requestHash: 'hash-b' },
+      ),
+    ).rejects.toBeInstanceOf(SignedIntentConflictError);
+  });
+
+  it('lists owned assets and enforces indexed ownership for signed preferences and attempts', async () => {
+    const asset = {
+      mint: 'target',
+      collectionMint: null,
+      collectionVerified: false,
+      standard: 'metaplex_nft',
+      tokenProgram: 'token',
+      metadataJson: { name: 'Target' },
+      owner: 'taker',
+      ownerSlot: '42',
+      capability: 'classic_nft',
+      allowlisted: true,
+      updatedAt: NOW,
+    } as const;
+    const repository = new MemoryDeskRepository({ now: () => new Date(NOW), assets: [asset] });
+    await repository.createOffer(offer(), idempotency);
+    const assetPage = await repository.listAssets({ owner: 'taker', allowlisted: true, limit: 20 });
+    expect(assetPage.items).toEqual([asset]);
+    expect((await repository.listInbox({ address: 'taker', limit: 20 })).items).toHaveLength(1);
+
+    const preferenceReplay = {
+      action: 'asset_preference' as const,
+      signer: 'taker',
+      nonce: 'preference-nonce',
+      requestHash: 'preference-hash',
+      expiresAt: '2026-08-24T00:05:00.000Z',
+    };
+    await expect(
+      repository.upsertAssetPreference(
+        {
+          owner: 'attacker',
+          mint: 'target',
+          acceptingOffers: true,
+          signature: 'sig',
+          intentNonce: 'wrong-owner',
+          issuedAtUnix: '1',
+          expiresAtUnix: '2',
+        },
+        { ...preferenceReplay, signer: 'attacker', nonce: 'wrong-owner' },
+      ),
+    ).rejects.toBeInstanceOf(AssetOwnerConflictError);
+    await repository.upsertAssetPreference(
+      {
+        owner: 'taker',
+        mint: 'target',
+        acceptingOffers: true,
+        signature: 'sig',
+        intentNonce: preferenceReplay.nonce,
+        issuedAtUnix: '1',
+        expiresAtUnix: '2',
+      },
+      preferenceReplay,
+    );
+    expect(await repository.listAssetPreferences('taker')).toMatchObject([
+      { mint: 'target', acceptingOffers: true },
+    ]);
+
+    await repository.recordOfferAttempt(
+      {
+        id: 'attempt-id',
+        offerHash: 'a'.repeat(64),
+        observer: 'taker',
+        txSignature: 'attempt-tx',
+        state: 'client_submitted',
+        errorCode: null,
+        signature: 'sig',
+        intentNonce: 'attempt-nonce',
+        issuedAtUnix: '1',
+        expiresAtUnix: '2',
+      },
+      {
+        action: 'offer_attempt',
+        signer: 'taker',
+        nonce: 'attempt-nonce',
+        requestHash: 'attempt-hash',
+        expiresAt: '2026-08-24T00:05:00.000Z',
+      },
+    );
+    expect((await repository.getOffer('a'.repeat(64)))?.status).toBe('open');
   });
 });

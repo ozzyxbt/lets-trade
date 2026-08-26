@@ -2,7 +2,7 @@
 
 Status: **Provisional; controls not yet verified**
 
-Last reviewed: 2026-08-24
+Last reviewed: 2026-08-26
 
 ## Source and assurance notice
 
@@ -17,8 +17,8 @@ Mainnet deployment is out of scope and prohibited until an independent Solana pr
 In scope:
 
 - Collector Crypt and Phygitals pages, their untrusted DOM/data, and page navigation;
-- MV3 content script, MAIN-world wallet bridge, background worker, and side panel;
-- wallet discovery, message signing, transaction review/signing, and public recovery state;
+- MV3 content script, route watcher, background worker, and side panel;
+- the reviewed transaction gate and future one-shot wallet invocation;
 - canonical offer encoder/decoder and transaction builders;
 - Fastify API, PostgreSQL, outbox/jobs, indexer, RPC/WebSocket/provider adapters;
 - the `desk_settlement` Anchor program, PDAs, token/metadata CPI boundaries, allowlist, pause, and upgrade authority;
@@ -59,17 +59,17 @@ Out of scope as product functionality, but still considered as potential false c
 ```text
 Untrusted marketplace page / DOM / page JS
               |
-       MAIN-world wallet bridge
-              | postMessage: exact source + origin + channel + request + schema + deadline
+       MAIN-world route watcher (navigation signals only; no wallet methods)
+              | postMessage: untrusted route signal + channel + schema
        isolated content script
-              | validated runtime.Port messages, tab + route scoped
+              | validated runtime messages, tab + route scoped
        MV3 background worker <-> side panel
               | HTTPS / validated JSON
        API + PostgreSQL <-> Solana RPC/provider
               | chain observations, not settlement authority
        indexer/reconciler
 
-Wallet signer ---------------- signed transaction ----------------> Solana runtime
+Future one-shot wallet signer -- signed transaction -------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
 ```
@@ -120,7 +120,7 @@ All statuses below are **required/unverified** until linked tests, code review, 
 | P-12 | Expired offer accepted due to client/server clock                                |     High | Enforce `Clock.unix_timestamp < expiry`; UI only advisory                                                                                                                                              | Equality/boundary program tests                                              | Program                    | Required, unverified                        |
 | P-13 | Stale/replaced delegate drains or misrepresents maker sources                    |     High | Exact source owner/delegate/allowance/balance checks; stale projection; warning on replacement                                                                                                         | Revoke/replace/insufficient tests                                            | Program + Client + Indexer | Required, unverified                        |
 | P-14 | Compute/account/transaction limits cause denial or unsafe hard-coded basket size |   Medium | Measure `1..N`; configure bounded max; simulate; no guessed benchmark                                                                                                                                  | Retained compute/size/account measurements                                   | Program + Client           | Required, unverified                        |
-| E-01 | Hostile page spoofs wallet bridge response/request                               | Critical | Random per-navigation channel, exact source/origin, schema, request correlation, deadline, method allowlist                                                                                            | Malicious-message integration tests                                          | Extension                  | Required, unverified                        |
+| E-01 | Hostile page invokes or spoofs an extension wallet method                        | Critical | No persistent page wallet bridge or wallet runtime methods; reviewed signing fails closed; future invocation must be one-shot and signature-authenticated                                              | Correct-channel malicious-page/no-provider-invocation browser test           | Extension                  | Implemented; browser test passing           |
 | E-02 | Stale tab/SPA context signs for a previous asset                                 | Critical | Scope by tab/route/mint; abort on route change and after wallet prompt; clear unresolved context                                                                                                       | Navigation/tab-switch/race tests                                             | Extension                  | Required, unverified                        |
 | E-03 | Ambiguous or drifted DOM resolves wrong mint                                     | Critical | Adapter-specific evidence; all candidates agree; RPC/capability validation; safe failure                                                                                                               | Conflict/missing/drift fixtures and dated smoke                              | Extension                  | Required, unverified                        |
 | E-04 | Backend/page substitutes a serialized transaction                                | Critical | Client deterministic builder or semantic decode; expected program/instruction/account/amount comparison; simulation                                                                                    | Mutation tests for every economic field/instruction                          | Client + Extension         | Required, unverified                        |
@@ -153,15 +153,33 @@ verifies the embedded signature. The acceptor also signs the full Solana
 transaction, so a searcher cannot alter signer-bound accounts without
 invalidating the transaction.
 
-Before requesting that signature, the extension decodes the completed transaction and compares its program IDs, instruction ordering, account roles, mint identities, amount, recipients, cluster, and absence of a V1 fee against locally derived intent. Opaque backend-supplied transaction messages are not trusted.
+The current extension gate can decode transaction bytes and compare them with
+caller-supplied reviewed instruction objects, but that is not yet an end-to-end
+economic authorization boundary and wallet invocation remains disabled. Before
+activation, the extension must derive the reviewed intent from independently
+validated API/RPC state and compare every program ID, instruction, resolved
+account role, mint, amount, recipient, cluster, and fee field after any wallet
+prompt. Opaque backend-supplied transaction messages must never be trusted.
 
 ### Atomicity and account aliasing
 
 All semantic, authorization, capability, expiry, receipt, delegate, balance, and destination checks occur before transfers. Each transfer uses a checked token CPI and propagates errors. Writable accounts must be unique by economic role. Tests must force a later leg to fail after an earlier CPI would otherwise execute and prove transaction rollback restores all balances, owners, and receipts.
 
-### Page and bridge isolation
+### Page isolation and wallet invocation
 
-Every navigation gets an unpredictable 256-bit channel. Messages require `event.source === window`, exact expected origin, channel ID, unique request ID, strict method-specific schema, and unexpired deadline. Duplicate or late responses are ignored. Any tab, route, mint, origin, or wallet change while a prompt is open aborts the operation and requires a fresh review.
+Every navigation gets a fresh 256-bit channel for correlating route detection,
+but a value observable by page JavaScript is not authentication. The only
+MAIN-world listener is a route watcher; there is no persistent `postMessage`
+wallet request/response protocol, content relay, generic signing runtime method,
+or installed wallet-bridge bundle. Wallet discovery and connection are disabled
+and the panel stays read-only.
+
+Any future economic build must invoke a wallet only after exact local review via
+a one-shot MAIN-world mechanism that does not expose a reusable page capability.
+The isolated/background side must compare the returned message bytes and verify
+the expected wallet's Ed25519 signature itself. Tab, route, mint, origin,
+cluster, program, blockhash, chain state, and lookup-table state must be checked
+again after any prompt.
 
 ### Chain projection
 
@@ -194,7 +212,7 @@ Before any devnet demo is represented as complete:
 
 - [ ] Cross-language canonical golden vectors pass byte-for-byte.
 - [ ] Program negative/rollback/replay/concurrency matrix passes.
-- [ ] Wallet bridge malicious-message and stale-navigation tests pass.
+- [ ] No persistent wallet bridge is packaged; correct-channel malicious-page and stale-navigation tests pass.
 - [ ] Both marketplace fixture matrices pass without generic fallback.
 - [ ] API signature/idempotency/rate/reconcile tests pass against real PostgreSQL and local validator.
 - [ ] Secret, dependency, manifest, CSP, and client-bundle scans are retained.

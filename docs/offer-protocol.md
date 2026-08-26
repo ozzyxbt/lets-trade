@@ -179,8 +179,11 @@ current get-NFT source, and taker-owned destinations out of that table.
 These are deterministic serialization measurements, not validator compute-unit
 evidence and not a safe `max_give_nfts` decision. The repository can build and
 verify an unsigned v0 transaction against an exact, active, single-table
-snapshot, but it does not yet create, extend, activate, fetch, authenticate,
-rotate, or close first-party ALTs. Economic extension actions therefore remain
+snapshot. It now deterministically plans separate create/extend/freeze steps and
+authenticates a frozen, activated table from finalized RPC state against its full
+reviewed contents. It does not submit or confirm those lifecycle transactions,
+persist/recover the plan, rotate/deactivate/close tables, or invoke a wallet via
+the required one-shot boundary. Economic extension actions therefore remain
 disabled. See [ADR A10](adr/A10-compact-signature-v0-alt.md).
 
 Before a wallet prompt, the client:

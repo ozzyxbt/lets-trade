@@ -1,5 +1,4 @@
 import { detectMarketplaceAsset } from '../src/adapters';
-import { ContentWalletRelay } from '../src/bridge/content-relay';
 import { ContentInitResponseSchema, RouteSignalSchema } from '../src/messaging/runtime';
 
 const MATCHES = [
@@ -19,8 +18,6 @@ export default defineContentScript({
   main(ctx) {
     let channelId: string | null = null;
     let expectedOrigin = location.origin;
-    let relay: ContentWalletRelay | null = null;
-    let stopRelay: (() => void) | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let navigationEpoch = 0;
 
@@ -67,15 +64,6 @@ export default defineContentScript({
       if (epoch !== navigationEpoch || ctx.isInvalid) return;
       channelId = response.channelId;
       expectedOrigin = response.expectedOrigin;
-      const routeKey = currentRouteKey();
-
-      if (!relay) {
-        relay = new ContentWalletRelay({ channelId, expectedOrigin, routeKey });
-        stopRelay = relay.start();
-      } else {
-        relay.update({ channelId, expectedOrigin, routeKey });
-      }
-
       await publishDetection(epoch);
     };
 
@@ -128,7 +116,6 @@ export default defineContentScript({
       ++navigationEpoch;
       if (debounceTimer) clearTimeout(debounceTimer);
       observer.disconnect();
-      stopRelay?.();
       window.removeEventListener('message', onRouteSignal);
       chrome.runtime.onMessage.removeListener(onRecoveryMessage);
     });

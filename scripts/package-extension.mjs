@@ -22,8 +22,8 @@ const REQUIRED_OUTPUTS = [
   'content-scripts/content.js',
   'manifest.json',
   'sidepanel.html',
-  'wallet-bridge.js',
 ];
+const FORBIDDEN_OUTPUT_NAME = /^wallet-bridge(?:\s+\d+)?\.js$/;
 const FORBIDDEN_BUNDLE_MARKERS = [
   'SOLANA_ADMIN_KEYPAIR',
   'POSTGRES_PASSWORD',
@@ -136,9 +136,18 @@ const outputRoot = resolve(root, 'apps/extension/.output/chrome-mv3');
 for (const relative of REQUIRED_OUTPUTS) {
   if (!existsSync(resolve(outputRoot, relative))) fail(`missing output ${relative}`);
 }
+for (const path of walkFiles(outputRoot)) {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  if (FORBIDDEN_OUTPUT_NAME.test(name)) {
+    fail(`persistent page-world wallet bridge output is forbidden: ${name}`);
+  }
+}
 
 const manifest = JSON.parse(readFileSync(resolve(outputRoot, 'manifest.json'), 'utf8'));
 if (manifest.manifest_version !== 3) fail('manifest is not MV3');
+if (JSON.stringify(manifest.web_accessible_resources ?? []).includes('wallet-bridge')) {
+  fail('persistent page-world wallet bridge must not be web-accessible');
+}
 for (const permission of manifest.permissions ?? []) {
   if (!ALLOWED_PERMISSIONS.has(permission)) fail(`unexpected permission ${permission}`);
 }

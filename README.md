@@ -9,17 +9,22 @@ affiliation or taking custody of assets or physical cards.
 
 This repository is an implementation checkpoint, not a release-ready MVP. It
 currently contains the monorepo foundation, canonical domain protocol primitives,
-marketplace adapter and wallet-bridge foundations, API/database projection work,
-an indexer projection core, and an Anchor settlement program that is undergoing a
-compact-signature transaction redesign.
+marketplace adapters and a disconnected read path, signed lifecycle API/database
+endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlement
+program, and deterministic v0/Address Lookup Table review primitives.
 
 The following required paths are not complete:
 
 - economic create, accept, and cancel actions in the extension;
-- live indexer RPC/WebSocket subscription and backfill transport;
-- a final transaction design and post-redesign Anchor verification;
-- localnet browser/wallet E2E and real devnet deployment verification;
-- a non-placeholder deployed program ID and release artifacts.
+- a non-page-observable one-shot wallet invocation path (the persistent page
+  bridge was removed and wallet actions fail closed);
+- ALT submission/persistence/recovery, validator compute benchmarks, simulation,
+  send/confirmation, and indexer-convergence wiring;
+- WebSocket/confirmed low-latency indexing, live asset ingestion, provider
+  failover, and a local-validator restart/disconnect integration test;
+- local-validator transaction/browser-wallet E2E and real devnet deployment or
+  explorer verification;
+- a non-placeholder deployed program ID and deployment-backed release artifacts.
 
 The current program ID is a non-deployed scaffold identifier. Mainnet deployment
 is outside this build's scope.
@@ -27,6 +32,8 @@ is outside this build's scope.
 ## Trust boundaries
 
 - Marketplace DOM and page JavaScript are untrusted.
+- No persistent page-world wallet command bridge is installed; route signals are
+  untrusted and signing remains unavailable in this checkpoint.
 - An extracted mint is not economically actionable until RPC and allowlist checks
   succeed.
 - The backend is a discovery/projection service. It holds no wallet private keys,
@@ -135,9 +142,9 @@ absent economic actions or E2E flows work.
 
 ## Anchor build
 
-The official pinned container has built the program successfully, but that result
-predates the active compact-signature redesign and is not final release evidence.
-A reproducible container invocation is:
+The official pinned container is the reproducible SBF/IDL build environment. A
+successful build is evidence only for the exact tested tree; it is not deployment
+or economic E2E evidence. Run:
 
 ```bash
 docker run --rm \
@@ -153,10 +160,12 @@ SBF build.
 
 ## Evidence and CI placement
 
-[docs/release-evidence.md](docs/release-evidence.md) separates verified setup
-evidence from final checks that must wait for the transaction redesign.
+[docs/release-evidence.md](docs/release-evidence.md) records the exact verified
+checkpoint commands, test counts, browser runs, and artifact digests. Those
+results establish reproducibility for the tested tree, not release readiness.
 
-`desk-swap` is intended to be the Git repository root. In the current workspace,
-the actual `.git` directory is its parent, so GitHub will not discover the nested
-`.github/workflows/ci.yml` unless `desk-swap` becomes the published repository root
-or repository metadata is deliberately relocated.
+`desk-swap` is the actual Git repository root and is published privately at
+`ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
+The local frozen install used a reachable package mirror; the official-registry
+GitHub workflow is to be rerun after this checkpoint is pushed. Do not infer
+release readiness from workflow discovery alone.

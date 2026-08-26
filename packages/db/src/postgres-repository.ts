@@ -1,21 +1,34 @@
-import { and, desc, eq, inArray, lt, or, sql as drizzleSql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql as drizzleSql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 
 import type {
   ApplyIndexedEventResult,
+  AssetPage,
   AssetValidationRecord,
   ChainCursor,
   CreateOfferIdempotency,
+  CreateOfferReplayBinding,
   CreateOfferResult,
   DroppedFillRollback,
   IndexedChainEvent,
+  ListAssetsQuery,
+  ListInboxQuery,
   ListOffersQuery,
+  NewAssetPreference,
+  NewCancelObservation,
+  NewOfferAttempt,
   NewStoredOffer,
   OfferPage,
   OfferStatus,
   OfferStatusProjection,
+  SignedIntentReplay,
+  SignedWriteResult,
+  StoredAsset,
+  StoredAssetPreference,
+  StoredCancelObservation,
   StoredOffer,
+  StoredOfferAttempt,
 } from './models.js';
 import {
   chainCursors,
@@ -28,10 +41,14 @@ import {
 import * as databaseSchema from './schema.js';
 import {
   assertPublishableOffer,
+  AssetOwnerConflictError,
   compareCommitment,
   type DeskRepository,
   IdempotencyConflictError,
   indexedEventEvidenceStrength,
+  ObservationConflictError,
+  OfferReplayConflictError,
+  SignedIntentConflictError,
 } from './repository.js';
 
 type SqlClient = ReturnType<typeof postgres>;
@@ -41,6 +58,8 @@ type IndexedEventRow = {
   readonly commitment: IndexedChainEvent['commitment'];
   readonly payload_json: IndexedChainEvent;
 };
+
+type SignedIntentRow = { readonly request_hash: string; readonly response_json: unknown };
 
 const STATUS_PRECEDENCE: Readonly<Record<OfferStatus, number>> = {
   draft: 0,
@@ -99,7 +118,7 @@ export class PostgresDeskRepository implements DeskRepository {
   ): Promise<CreateOfferResult> {
     assertPublishableOffer(input);
     const result = await this.#db.transaction(async (transaction) => {
-      const idempotencyLock = `${idempotency.scope}\u0000${idempotency.key}`;
+      const idempotencyLock = JSON.stringify([idempotency.scope, idempotency.key]);
       await transaction.execute(
         drizzleSql`select pg_advisory_xact_lock(hashtextextended(${idempotencyLock}, 0))`,
       );
@@ -122,11 +141,39 @@ export class PostgresDeskRepository implements DeskRepository {
         if (existingKey.requestHash !== idempotency.requestHash) {
           throw new IdempotencyConflictError();
         }
-        const response = existingKey.responseJson as { readonly offerHash?: unknown };
+        const response = existingKey.responseJson as {
+          readonly offerHash?: unknown;
+          readonly validationCheckedAt?: unknown;
+        };
         if (typeof response.offerHash !== 'string') {
           throw new Error('Stored idempotency response is malformed');
         }
-        return { offerHash: response.offerHash, replayed: true };
+        if (response.offerHash !== input.offerHash) {
+          throw new IdempotencyConflictError();
+        }
+        const boundOffers = await transaction
+          .select({ creationFingerprint: offers.creationFingerprint })
+          .from(offers)
+          .where(eq(offers.offerHash, input.offerHash))
+          .limit(1);
+        const boundOffer = boundOffers[0];
+        if (boundOffer === undefined) {
+          throw new Error('Stored idempotency response references a missing offer');
+        }
+        if (
+          boundOffer.creationFingerprint !== null &&
+          boundOffer.creationFingerprint !== idempotency.requestHash
+        ) {
+          throw new OfferReplayConflictError();
+        }
+        return {
+          offerHash: response.offerHash,
+          replayed: true,
+          validationCheckedAt:
+            typeof response.validationCheckedAt === 'string'
+              ? response.validationCheckedAt
+              : (idempotency.validationCheckedAt ?? new Date().toISOString()),
+        };
       }
       if (existingKey !== undefined) {
         await transaction
@@ -140,11 +187,17 @@ export class PostgresDeskRepository implements DeskRepository {
       }
 
       const existingOffers = await transaction
-        .select({ offerHash: offers.offerHash })
+        .select({
+          offerHash: offers.offerHash,
+          creationFingerprint: offers.creationFingerprint,
+        })
         .from(offers)
         .where(eq(offers.offerHash, input.offerHash))
         .limit(1);
       const replayed = existingOffers.length > 0;
+      if (replayed && existingOffers[0]?.creationFingerprint !== idempotency.requestHash) {
+        throw new OfferReplayConflictError();
+      }
       if (!replayed) {
         const created = input.createdAt === undefined ? undefined : new Date(input.createdAt);
         const updated = input.updatedAt === undefined ? undefined : new Date(input.updatedAt);
@@ -172,6 +225,7 @@ export class PostgresDeskRepository implements DeskRepository {
           note: input.note,
           marketplace: input.marketplace,
           pageUrl: input.pageUrl,
+          creationFingerprint: idempotency.requestHash,
           ...(created === undefined ? {} : { createdAt: created }),
           ...(updated === undefined ? {} : { updatedAt: updated }),
         });
@@ -202,15 +256,119 @@ export class PostgresDeskRepository implements DeskRepository {
         key: idempotency.key,
         requestHash: idempotency.requestHash,
         responseHash: input.offerHash,
-        responseJson: { offerHash: input.offerHash },
+        responseJson: {
+          offerHash: input.offerHash,
+          validationCheckedAt: idempotency.validationCheckedAt ?? new Date().toISOString(),
+        },
         expiresAt: new Date(idempotency.expiresAt),
       });
-      return { offerHash: input.offerHash, replayed };
+      return {
+        offerHash: input.offerHash,
+        replayed,
+        validationCheckedAt: idempotency.validationCheckedAt ?? new Date().toISOString(),
+      };
     });
 
     const stored = await this.getOffer(result.offerHash);
     if (stored === null) throw new Error('Offer disappeared after a committed insert');
-    return { offer: stored, replayed: result.replayed };
+    return {
+      offer: stored,
+      replayed: result.replayed,
+      validationCheckedAt: result.validationCheckedAt,
+    };
+  }
+
+  public async bindCreateOfferReplay(
+    binding: CreateOfferReplayBinding,
+  ): Promise<CreateOfferResult | null> {
+    const result = await this.#db.transaction(async (transaction) => {
+      const idempotencyLock = JSON.stringify([binding.scope, binding.key]);
+      await transaction.execute(
+        drizzleSql`select pg_advisory_xact_lock(hashtextextended(${idempotencyLock}, 0))`,
+      );
+      await transaction.execute(
+        drizzleSql`select pg_advisory_xact_lock(hashtextextended(${binding.offerHash}, 1))`,
+      );
+
+      const rows = await transaction
+        .select()
+        .from(idempotencyKeys)
+        .where(and(eq(idempotencyKeys.scope, binding.scope), eq(idempotencyKeys.key, binding.key)))
+        .limit(1);
+      const existing = rows[0];
+      if (existing !== undefined && existing.expiresAt.getTime() > Date.now()) {
+        if (existing.requestHash !== binding.requestHash) throw new IdempotencyConflictError();
+        const response = existing.responseJson as {
+          readonly offerHash?: unknown;
+          readonly validationCheckedAt?: unknown;
+        };
+        if (typeof response.offerHash !== 'string') {
+          throw new Error('Stored idempotency response is malformed');
+        }
+        if (response.offerHash !== binding.offerHash) throw new IdempotencyConflictError();
+        const boundOffers = await transaction
+          .select({ creationFingerprint: offers.creationFingerprint })
+          .from(offers)
+          .where(eq(offers.offerHash, binding.offerHash))
+          .limit(1);
+        const boundOffer = boundOffers[0];
+        if (boundOffer === undefined) {
+          throw new Error('Stored idempotency response references a missing offer');
+        }
+        if (
+          boundOffer.creationFingerprint !== null &&
+          boundOffer.creationFingerprint !== binding.requestHash
+        ) {
+          throw new OfferReplayConflictError();
+        }
+        return {
+          offerHash: response.offerHash,
+          validationCheckedAt:
+            typeof response.validationCheckedAt === 'string' ? response.validationCheckedAt : null,
+        };
+      }
+      if (existing !== undefined) {
+        await transaction
+          .delete(idempotencyKeys)
+          .where(
+            and(eq(idempotencyKeys.scope, binding.scope), eq(idempotencyKeys.key, binding.key)),
+          );
+      }
+
+      const offerRows = await transaction
+        .select({
+          offerHash: offers.offerHash,
+          creationFingerprint: offers.creationFingerprint,
+          createdAt: offers.createdAt,
+        })
+        .from(offers)
+        .where(eq(offers.offerHash, binding.offerHash))
+        .limit(1);
+      const offer = offerRows[0];
+      if (offer === undefined) return null;
+      if (offer.creationFingerprint !== binding.requestHash) {
+        throw new OfferReplayConflictError();
+      }
+
+      const validationCheckedAt = toIso(offer.createdAt);
+      await transaction.insert(idempotencyKeys).values({
+        scope: binding.scope,
+        key: binding.key,
+        requestHash: binding.requestHash,
+        responseHash: binding.offerHash,
+        responseJson: { offerHash: binding.offerHash, validationCheckedAt },
+        expiresAt: new Date(binding.expiresAt),
+      });
+      return { offerHash: binding.offerHash, validationCheckedAt };
+    });
+    if (result === null) return null;
+    const offer = await this.getOffer(result.offerHash);
+    if (offer === null) throw new Error('Stored idempotency response references a missing offer');
+    return {
+      offer,
+      replayed: true,
+      validationCheckedAt: result.validationCheckedAt ?? offer.createdAt,
+    };
   }
 
   public async getOffer(offerHash: string): Promise<StoredOffer | null> {
@@ -252,6 +410,360 @@ export class PostgresDeskRepository implements DeskRepository {
           ? { createdAt: last.createdAt, offerHash: last.offerHash }
           : null,
     };
+  }
+
+  public async listInbox(query: ListInboxQuery): Promise<OfferPage> {
+    const conditions = [
+      or(
+        eq(offers.maker, query.address),
+        eq(offers.taker, query.address),
+        and(
+          isNull(offers.taker),
+          drizzleSql`exists (
+            select 1 from assets inbox_asset
+            where inbox_asset.mint = ${offers.getMint} and inbox_asset.owner = ${query.address}
+          )`,
+        ),
+      )!,
+    ];
+    if (query.cursor !== undefined) {
+      const cursorDate = new Date(query.cursor.createdAt);
+      conditions.push(
+        or(
+          lt(offers.createdAt, cursorDate),
+          and(eq(offers.createdAt, cursorDate), lt(offers.offerHash, query.cursor.offerHash)),
+        )!,
+      );
+    }
+    const rows = await this.#db
+      .select()
+      .from(offers)
+      .where(and(...conditions))
+      .orderBy(desc(offers.createdAt), desc(offers.offerHash))
+      .limit(query.limit + 1);
+    const hasMore = rows.length > query.limit;
+    const items = await this.#loadOffers(hasMore ? rows.slice(0, query.limit) : rows);
+    const last = items.at(-1);
+    return {
+      items,
+      nextCursor:
+        hasMore && last !== undefined
+          ? { createdAt: last.createdAt, offerHash: last.offerHash }
+          : null,
+    };
+  }
+
+  public async getAsset(mint: string): Promise<StoredAsset | null> {
+    const page = await this.#queryAssets({ mint, limit: 1 });
+    return page[0] ?? null;
+  }
+
+  public async listAssets(query: ListAssetsQuery): Promise<AssetPage> {
+    const rows = await this.#queryAssets({
+      owner: query.owner,
+      ...(query.allowlisted === undefined ? {} : { allowlisted: query.allowlisted }),
+      ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+      limit: query.limit + 1,
+    });
+    const hasMore = rows.length > query.limit;
+    const items = hasMore ? rows.slice(0, query.limit) : rows;
+    const last = items.at(-1);
+    return {
+      items,
+      nextCursor:
+        hasMore && last !== undefined ? { updatedAt: last.updatedAt, mint: last.mint } : null,
+    };
+  }
+
+  async #queryAssets(query: {
+    readonly mint?: string;
+    readonly owner?: string;
+    readonly allowlisted?: boolean;
+    readonly cursor?: { readonly updatedAt: string; readonly mint: string };
+    readonly limit: number;
+  }): Promise<StoredAsset[]> {
+    const rows = await this.#sql<
+      {
+        readonly mint: string;
+        readonly collection_mint: string | null;
+        readonly collection_verified: boolean;
+        readonly standard: string;
+        readonly token_program: string;
+        readonly metadata_json: unknown | null;
+        readonly owner: string | null;
+        readonly owner_slot: string | null;
+        readonly capability: string;
+        readonly allowlisted: boolean;
+        readonly updated_at: Date;
+      }[]
+    >`
+      select a.mint, a.collection_mint, a.collection_verified, a.standard, a.token_program,
+        a.metadata_json, a.owner, a.owner_slot, a.capability, a.updated_at,
+        (
+          coalesce(m.active and (m.capabilities & 1) = 1, false)
+          or coalesce(c.active and (c.capabilities & 1) = 1, false)
+        ) as allowlisted
+      from assets a
+      left join allowlist_assets m on m.key = a.mint and m.kind = 'mint'
+      left join allowlist_assets c on c.key = a.collection_mint
+        and c.kind = 'verified_collection' and a.collection_verified = true
+      where (${query.mint ?? null}::text is null or a.mint = ${query.mint ?? null})
+        and (${query.owner ?? null}::text is null or a.owner = ${query.owner ?? null})
+        and (
+          ${query.allowlisted ?? null}::boolean is null
+          or (
+            coalesce(m.active and (m.capabilities & 1) = 1, false)
+            or coalesce(c.active and (c.capabilities & 1) = 1, false)
+          ) = ${query.allowlisted ?? null}
+        )
+        and (
+          ${query.cursor?.updatedAt ?? null}::timestamptz is null
+          or a.updated_at < ${query.cursor?.updatedAt ?? null}::timestamptz
+          or (a.updated_at = ${query.cursor?.updatedAt ?? null}::timestamptz
+            and a.mint < ${query.cursor?.mint ?? null})
+        )
+      order by a.updated_at desc, a.mint desc
+      limit ${query.limit}
+    `;
+    return rows.map((row) => ({
+      mint: row.mint,
+      collectionMint: row.collection_mint,
+      collectionVerified: row.collection_verified,
+      standard: row.standard,
+      tokenProgram: row.token_program,
+      metadataJson: row.metadata_json,
+      owner: row.owner,
+      ownerSlot: row.owner_slot,
+      capability: row.capability,
+      allowlisted: row.allowlisted,
+      updatedAt: toIso(new Date(row.updated_at)),
+    }));
+  }
+
+  public async listAssetPreferences(owner: string): Promise<readonly StoredAssetPreference[]> {
+    const rows = await this.#db
+      .select()
+      .from(databaseSchema.assetPreferences)
+      .where(
+        and(
+          eq(databaseSchema.assetPreferences.owner, owner),
+          isNotNull(databaseSchema.assetPreferences.intentNonce),
+          isNotNull(databaseSchema.assetPreferences.issuedAtUnix),
+          isNotNull(databaseSchema.assetPreferences.expiresAtUnix),
+        ),
+      )
+      .orderBy(databaseSchema.assetPreferences.mint);
+    return rows.map((row) => {
+      if (row.intentNonce === null || row.issuedAtUnix === null || row.expiresAtUnix === null) {
+        throw new Error('Signed preference query returned quarantined legacy provenance');
+      }
+      return {
+        owner: row.owner,
+        mint: row.mint,
+        acceptingOffers: row.acceptingOffers,
+        signature: row.signature,
+        intentNonce: row.intentNonce,
+        issuedAtUnix: row.issuedAtUnix,
+        expiresAtUnix: row.expiresAtUnix,
+        updatedAt: toIso(row.updatedAt),
+      };
+    });
+  }
+
+  async #findSignedIntent(client: SqlClient, replay: SignedIntentReplay): Promise<unknown | null> {
+    const rows = await client<SignedIntentRow[]>`
+      select request_hash, response_json from signed_intent_replays
+      where action = ${replay.action} and signer = ${replay.signer} and nonce = ${replay.nonce}
+      for update
+    `;
+    const existing = rows[0];
+    if (existing === undefined) return null;
+    if (existing.request_hash !== replay.requestHash) throw new SignedIntentConflictError();
+    return existing.response_json;
+  }
+
+  async #saveSignedIntent(
+    client: SqlClient,
+    replay: SignedIntentReplay,
+    response: unknown,
+  ): Promise<void> {
+    await client`
+      insert into signed_intent_replays (
+        action, signer, nonce, request_hash, response_json, expires_at, created_at
+      ) values (
+        ${replay.action}, ${replay.signer}, ${replay.nonce}, ${replay.requestHash},
+        ${JSON.stringify(response)}::jsonb, ${replay.expiresAt}::timestamptz, now()
+      )
+    `;
+  }
+
+  public async recordCancelObservation(
+    observation: NewCancelObservation,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredCancelObservation>> {
+    return this.#sql.begin(async (transaction) => {
+      await transaction`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([replay.action, replay.signer, replay.nonce])}, 4))`;
+      const replayed = await this.#findSignedIntent(transaction, replay);
+      if (replayed !== null) {
+        return { value: replayed as StoredCancelObservation, replayed: true };
+      }
+      const existingRows = await transaction<
+        {
+          readonly maker: string;
+          readonly created_at: Date;
+          readonly client_signature: string;
+          readonly intent_nonce: string;
+          readonly issued_at_unix: string;
+          readonly expires_at_unix: string;
+        }[]
+      >`
+        select maker, created_at, client_signature, intent_nonce, issued_at_unix, expires_at_unix
+        from cancel_observations
+        where offer_hash = ${observation.offerHash} and tx_signature = ${observation.txSignature}
+        for update
+      `;
+      const existing = existingRows[0];
+      let value: StoredCancelObservation;
+      let naturalReplay = false;
+      if (existing !== undefined) {
+        if (existing.maker !== observation.maker) throw new ObservationConflictError();
+        naturalReplay = true;
+        value = {
+          ...observation,
+          signature: existing.client_signature,
+          intentNonce: existing.intent_nonce,
+          issuedAtUnix: existing.issued_at_unix,
+          expiresAtUnix: existing.expires_at_unix,
+          createdAt: toIso(new Date(existing.created_at)),
+        };
+      } else {
+        const rows = await transaction<{ readonly created_at: Date }[]>`
+          insert into cancel_observations (
+            id, offer_hash, maker, tx_signature, client_signature, intent_nonce,
+            issued_at_unix, expires_at_unix, created_at
+          ) values (
+            ${`${observation.offerHash}:${observation.txSignature}`}, ${observation.offerHash},
+            ${observation.maker}, ${observation.txSignature}, ${observation.signature},
+            ${observation.intentNonce}, ${observation.issuedAtUnix}, ${observation.expiresAtUnix}, now()
+          ) returning created_at
+        `;
+        value = { ...observation, createdAt: toIso(new Date(rows[0]!.created_at)) };
+      }
+      await this.#saveSignedIntent(transaction, replay, value);
+      return { value, replayed: naturalReplay };
+    });
+  }
+
+  public async recordOfferAttempt(
+    attempt: NewOfferAttempt,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredOfferAttempt>> {
+    return this.#sql.begin(async (transaction) => {
+      await transaction`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([replay.action, replay.signer, replay.nonce])}, 5))`;
+      const replayed = await this.#findSignedIntent(transaction, replay);
+      if (replayed !== null) return { value: replayed as StoredOfferAttempt, replayed: true };
+      const existingRows = await transaction<
+        {
+          readonly offer_hash: string;
+          readonly observer: string | null;
+          readonly state: string;
+          readonly error_code: string | null;
+          readonly client_signature: string | null;
+          readonly intent_nonce: string | null;
+          readonly issued_at_unix: string | null;
+          readonly expires_at_unix: string | null;
+          readonly slot: string | null;
+          readonly commitment: IndexedChainEvent['commitment'] | null;
+          readonly created_at: Date;
+        }[]
+      >`
+        select offer_hash, observer, state, error_code, client_signature, intent_nonce,
+          issued_at_unix, expires_at_unix, slot, commitment, created_at
+        from offer_attempts where tx_signature = ${attempt.txSignature} for update
+      `;
+      const existing = existingRows[0];
+      let value: StoredOfferAttempt;
+      let naturalReplay = false;
+      if (existing !== undefined) {
+        if (
+          existing.offer_hash !== attempt.offerHash ||
+          existing.observer !== attempt.observer ||
+          existing.state !== attempt.state ||
+          existing.error_code !== attempt.errorCode
+        )
+          throw new ObservationConflictError();
+        if (
+          existing.client_signature === null ||
+          existing.intent_nonce === null ||
+          existing.issued_at_unix === null ||
+          existing.expires_at_unix === null
+        )
+          throw new ObservationConflictError();
+        naturalReplay = true;
+        value = {
+          ...attempt,
+          errorCode: existing.error_code,
+          signature: existing.client_signature,
+          intentNonce: existing.intent_nonce,
+          issuedAtUnix: existing.issued_at_unix,
+          expiresAtUnix: existing.expires_at_unix,
+          slot: existing.slot,
+          commitment: existing.commitment,
+          createdAt: toIso(new Date(existing.created_at)),
+        };
+      } else {
+        const rows = await transaction<{ readonly created_at: Date }[]>`
+          insert into offer_attempts (
+            id, offer_hash, tx_signature, state, slot, commitment, error_code, raw_error_json,
+            observer, client_signature, intent_nonce, issued_at_unix, expires_at_unix, created_at
+          ) values (
+            ${attempt.id}, ${attempt.offerHash}, ${attempt.txSignature}, ${attempt.state}, null, null,
+            ${attempt.errorCode}, null, ${attempt.observer}, ${attempt.signature},
+            ${attempt.intentNonce}, ${attempt.issuedAtUnix}, ${attempt.expiresAtUnix}, now()
+          ) returning created_at
+        `;
+        value = {
+          ...attempt,
+          slot: null,
+          commitment: null,
+          createdAt: toIso(new Date(rows[0]!.created_at)),
+        };
+      }
+      await this.#saveSignedIntent(transaction, replay, value);
+      return { value, replayed: naturalReplay };
+    });
+  }
+
+  public async upsertAssetPreference(
+    preference: NewAssetPreference,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredAssetPreference>> {
+    return this.#sql.begin(async (transaction) => {
+      await transaction`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([replay.action, replay.signer, replay.nonce])}, 6))`;
+      const replayed = await this.#findSignedIntent(transaction, replay);
+      if (replayed !== null) return { value: replayed as StoredAssetPreference, replayed: true };
+      const ownerRows = await transaction<{ readonly owner: string | null }[]>`
+        select owner from assets where mint = ${preference.mint} for update
+      `;
+      if (ownerRows[0]?.owner !== preference.owner) throw new AssetOwnerConflictError();
+      const rows = await transaction<{ readonly updated_at: Date }[]>`
+        insert into asset_preferences (
+          owner, mint, accepting_offers, signature, intent_nonce, issued_at_unix,
+          expires_at_unix, updated_at
+        ) values (
+          ${preference.owner}, ${preference.mint}, ${preference.acceptingOffers},
+          ${preference.signature}, ${preference.intentNonce}, ${preference.issuedAtUnix},
+          ${preference.expiresAtUnix}, now()
+        ) on conflict (owner, mint) do update set
+          accepting_offers = excluded.accepting_offers, signature = excluded.signature,
+          intent_nonce = excluded.intent_nonce, issued_at_unix = excluded.issued_at_unix,
+          expires_at_unix = excluded.expires_at_unix, updated_at = now()
+        returning updated_at
+      `;
+      const value = { ...preference, updatedAt: toIso(new Date(rows[0]!.updated_at)) };
+      await this.#saveSignedIntent(transaction, replay, value);
+      return { value, replayed: false };
+    });
   }
 
   public async getAssetValidationRecords(
@@ -486,8 +998,8 @@ export class PostgresDeskRepository implements DeskRepository {
         payload_json, program_id_verified, observed_at, updated_at
       ) values (
         ${event.txSignature}, ${event.instructionIndex}, ${event.eventIndex}, ${event.slot},
-        ${event.commitment}, ${event.kind}, ${client.json(event)}, ${event.programIdVerified},
-        ${new Date(event.observedAt)}, now()
+        ${event.commitment}, ${event.kind}, ${JSON.stringify(event)}::jsonb, ${event.programIdVerified},
+        ${event.observedAt}::timestamptz, now()
       )
       on conflict (tx_signature, instruction_index, event_index) do update set
         slot = excluded.slot,
@@ -531,7 +1043,8 @@ export class PostgresDeskRepository implements DeskRepository {
           await client`
             update offers set status = 'cancelled', status_reason = 'onchain_cancel_receipt',
               status_slot = ${event.slot}, status_commitment = ${event.commitment}, updated_at = now()
-            where offer_hash = ${event.offerHash} and status <> 'settled'
+            where offer_hash = ${event.offerHash} and maker = ${event.maker}
+              and status <> 'settled'
           `;
         }
         return;
@@ -567,7 +1080,7 @@ export class PostgresDeskRepository implements DeskRepository {
               key, kind, capabilities, active, provenance_json, onchain_slot, updated_at
             )
             values (${event.key}, ${event.allowlistKind}, ${event.capabilities}, ${event.active},
-              ${client.json({ source: 'onchain_indexer', txSignature: event.txSignature })},
+              ${JSON.stringify({ source: 'onchain_indexer', txSignature: event.txSignature })}::jsonb,
               ${event.slot}, now())
             on conflict (kind, key) do update set
               capabilities = excluded.capabilities, active = excluded.active,
@@ -582,7 +1095,7 @@ export class PostgresDeskRepository implements DeskRepository {
           const outboxId = `${event.kind}:${event.txSignature}:${event.instructionIndex}:${event.eventIndex}`;
           await client`
             insert into outbox (id, topic, payload_json, attempts, available_at, created_at)
-            values (${outboxId}, ${event.kind}, ${client.json(event)}, 0, now(), now())
+            values (${outboxId}, ${event.kind}, ${JSON.stringify(event)}::jsonb, 0, now(), now())
             on conflict (id) do nothing
           `;
         }

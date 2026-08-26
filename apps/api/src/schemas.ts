@@ -19,7 +19,7 @@ const CanonicalBase64Schema = z
     }
   }, 'Expected canonical RFC 4648 base64 no larger than 8192 bytes');
 
-const Ed25519SignatureBase58Schema = z
+export const Ed25519SignatureBase58Schema = z
   .string()
   .min(64)
   .max(88)
@@ -32,7 +32,7 @@ const Ed25519SignatureBase58Schema = z
     }
   }, 'Expected a canonical base58 Ed25519 signature');
 
-const UuidV4Schema = z
+export const UuidV4Schema = z
   .string()
   .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
@@ -138,3 +138,91 @@ export const ListOffersQuerySchema = z
 export const OfferHashParameterSchema = z
   .object({ offerHash: z.string().regex(/^[0-9a-f]{64}$/) })
   .strict();
+
+export const MintParameterSchema = z.object({ mint: SolanaAddressSchema }).strict();
+
+const CanonicalUnixSchema = z
+  .string()
+  .regex(/^(0|[1-9][0-9]*)$/)
+  .refine((value) => BigInt(value) <= 9_223_372_036_854_775_807n, 'Unix value exceeds i64');
+
+const TransactionSignatureSchema = Ed25519SignatureBase58Schema;
+
+const SignedIntentCommon = {
+  intentVersion: z.literal(1),
+  chain: z.literal('solana'),
+  clusterGenesisHash: SolanaAddressSchema,
+  programId: SolanaAddressSchema,
+  signer: SolanaAddressSchema,
+  issuedAtUnix: CanonicalUnixSchema,
+  expiresAtUnix: CanonicalUnixSchema,
+  nonce: UuidV4Schema,
+  signatureBase58: Ed25519SignatureBase58Schema,
+} as const;
+
+export const CancelObservationRequestSchema = z
+  .object({
+    ...SignedIntentCommon,
+    action: z.literal('cancel_observation'),
+    offerHash: z.string().regex(/^[0-9a-f]{64}$/),
+    txSignature: TransactionSignatureSchema,
+  })
+  .strict();
+
+export const OfferAttemptRequestSchema = z
+  .object({
+    ...SignedIntentCommon,
+    action: z.literal('offer_attempt'),
+    offerHash: z.string().regex(/^[0-9a-f]{64}$/),
+    txSignature: TransactionSignatureSchema,
+    outcome: z.enum(['submitted', 'failed']),
+    errorCode: z
+      .string()
+      .regex(/^[A-Z0-9_]{1,64}$/)
+      .nullable(),
+  })
+  .strict()
+  .superRefine((request, context) => {
+    if (request.outcome === 'submitted' && request.errorCode !== null) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['errorCode'],
+        message: 'Submitted attempts cannot include an error code',
+      });
+    }
+  });
+
+export const AssetPreferenceRequestSchema = z
+  .object({
+    ...SignedIntentCommon,
+    action: z.literal('asset_preference'),
+    mint: SolanaAddressSchema,
+    acceptingOffers: z.boolean(),
+  })
+  .strict();
+
+export const InboxQuerySchema = z
+  .object({
+    address: SolanaAddressSchema,
+    cursor: z.string().min(1).max(1024).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+  })
+  .strict();
+
+export const ListAssetsQuerySchema = z
+  .object({
+    owner: SolanaAddressSchema,
+    allowlisted: z
+      .enum(['true', 'false'])
+      .transform((value) => value === 'true')
+      .optional(),
+    cursor: z.string().min(1).max(1024).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+  })
+  .strict();
+
+export const AssetPreferencesQuerySchema = z.object({ address: SolanaAddressSchema }).strict();
+
+export type CancelObservationRequest = z.infer<typeof CancelObservationRequestSchema>;
+export type OfferAttemptRequest = z.infer<typeof OfferAttemptRequestSchema>;
+export type AssetPreferenceRequest = z.infer<typeof AssetPreferenceRequestSchema>;

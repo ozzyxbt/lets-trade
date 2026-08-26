@@ -1,7 +1,6 @@
 import { z } from 'zod';
 
 import { isSolanaPublicKey } from '../adapters/base58';
-import { BridgeRequestSchema, BridgeResponseSchema } from '../bridge/messages';
 import { ReviewedTransactionCommandSchema } from '../bridge/reviewed-signing';
 
 const MarketplaceSchema = z.enum(['collector_crypt', 'phygitals']);
@@ -76,36 +75,6 @@ export const RouteSignalSchema = z
   })
   .strict();
 
-export const WalletForwardMessageSchema = z
-  .object({
-    type: z.literal('WALLET_BRIDGE_FORWARD'),
-    routeKey: z.string().min(1).max(2048),
-    request: BridgeRequestSchema,
-  })
-  .strict();
-
-export const WalletForwardResponseSchema = z
-  .object({
-    type: z.literal('WALLET_BRIDGE_RESULT'),
-    response: BridgeResponseSchema,
-  })
-  .strict();
-
-export const WalletCommandSchema = z
-  .object({
-    type: z.literal('WALLET_COMMAND'),
-    method: z.enum([
-      'discoverWallets',
-      'connect',
-      'signMessage',
-      'signTransaction',
-      'signAllTransactions',
-    ]),
-    payload: z.unknown(),
-    timeoutMs: z.number().int().min(1_000).max(120_000).default(60_000),
-  })
-  .strict();
-
 export const WalletOwnershipCheckSchema = z
   .object({
     type: z.literal('CHECK_ACTIVE_WALLET_OWNERSHIP'),
@@ -117,8 +86,6 @@ export const RuntimeMessageSchema = z.discriminatedUnion('type', [
   ContentInitMessageSchema,
   PageAssetCandidateMessageSchema,
   PageAssetUnresolvedMessageSchema,
-  WalletForwardMessageSchema,
-  WalletCommandSchema,
   WalletOwnershipCheckSchema,
   ReviewedTransactionCommandSchema,
   z.object({ type: z.literal('GET_ACTIVE_TAB_CONTEXT') }).strict(),
@@ -127,4 +94,3 @@ export const RuntimeMessageSchema = z.discriminatedUnion('type', [
 export type ContentInitResponse = z.infer<typeof ContentInitResponseSchema>;
 export type PageAssetCandidateMessage = z.infer<typeof PageAssetCandidateMessageSchema>;
 export type RuntimeMessage = z.infer<typeof RuntimeMessageSchema>;
-export type WalletForwardMessage = z.infer<typeof WalletForwardMessageSchema>;

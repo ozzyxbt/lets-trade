@@ -23,7 +23,11 @@ the repository `.env.example`. Start the compiled executable with
 The worker intentionally stops instead of advancing its cursor when it cannot
 find the exact prior signature, exhausts its configured backfill window,
 encounters malformed program logs, or cannot verify required account evidence.
-Signatures are opaque cursor tokens and are never sorted lexically.
+On first bootstrap, a short address-history page is accepted only when the RPC's
+ledger and first-available-block floors prove that `INDEXER_START_SLOT` is still
+retained. Set that value to the inclusive deployment/backfill slot; `0` is only
+appropriate for a fresh local validator. Signatures are opaque cursor tokens and
+are never sorted lexically.
 
 WebSocket/confirmed subscriptions are not wired yet. They remain an optional
 low-latency path; finalized polling and exact-cursor backfill are the implemented

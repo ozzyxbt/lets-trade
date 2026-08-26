@@ -87,7 +87,7 @@ export class FixedWindowRateLimiter {
   #throwLimited(resetAtMs: number, now: number): never {
     throw new ApiError({
       code: 'RATE_LIMITED',
-      message: 'Too many offer publication attempts for this rate-limit dimension.',
+      message: 'Too many API requests for this rate-limit dimension.',
       statusCode: 429,
       retryable: true,
       details: { retryAfterSeconds: Math.max(1, Math.ceil((resetAtMs - now) / 1000)) },

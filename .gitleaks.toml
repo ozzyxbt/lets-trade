@@ -1,0 +1,16 @@
+title = "Desk Swap secret-scanning policy"
+
+[extend]
+useDefault = true
+
+# These exact values are deterministic public fixtures. Do not allowlist whole
+# files or generic Solana/base58 patterns; real credentials must still fail CI.
+[allowlist]
+description = "Deterministic public test identifiers"
+regexTarget = "secret"
+regexes = [
+    '''72f91f3c-1183-4c9e-8581-4b85a6d22bd0''',
+    '''018f47a0-9d20-7b45-a94e-f0da15f236d[d-f]''',
+    '''5dc9d63a-3536-40aa-b487-85388aa23e04''',
+    '''LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY''',
+]

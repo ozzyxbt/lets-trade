@@ -18,7 +18,6 @@ import {
   listOpenOffers,
   type OfferListItem,
 } from '../../src/lib/api';
-import { useWalletStore } from '../../src/stores/wallet';
 
 const ContextResponseSchema = z.object({
   context: z
@@ -151,11 +150,9 @@ function EmptySection({ children }: { children: string }) {
 export function App() {
   const [activeTab, setActiveTab] = useState<TabName>('This NFT');
   const [contextVersion, setContextVersion] = useState(0);
-  const [walletError, setWalletError] = useState<string | null>(null);
+  const [activeAddress] = useState<string | null>(null);
   const [selectedOfferHash, setSelectedOfferHash] = useState<string | null>(null);
   const [nowUnix, setNowUnix] = useState(() => BigInt(Math.floor(Date.now() / 1_000)));
-  const { wallets, activeWalletId, activeAddress, setWallets, connect, disconnect } =
-    useWalletStore();
 
   const contextQuery = useQuery({
     // A tab or navigation signal selects a new cache entry immediately. This
@@ -231,76 +228,20 @@ export function App() {
     };
   }, []);
 
-  const discover = async (): Promise<void> => {
-    setWalletError(null);
-    const response = (await chrome.runtime.sendMessage({
-      type: 'WALLET_COMMAND',
-      method: 'discoverWallets',
-      payload: {},
-      timeoutMs: 10_000,
-    })) as {
-      ok?: boolean;
-      result?: { wallets?: Array<{ id: string; name: string; accounts: string[] }> };
-      error?: { message?: string; userCancelled?: boolean };
-    };
-    if (!response.ok || !response.result?.wallets) {
-      setWalletError(response.error?.message || 'No compatible wallet was found on this page.');
-      return;
-    }
-    setWallets(response.result.wallets);
-  };
-
-  const connectWallet = async (walletId: string): Promise<void> => {
-    setWalletError(null);
-    const response = (await chrome.runtime.sendMessage({
-      type: 'WALLET_COMMAND',
-      method: 'connect',
-      payload: { walletId },
-      timeoutMs: 60_000,
-    })) as {
-      ok?: boolean;
-      result?: { accounts?: string[] };
-      error?: { message?: string; userCancelled?: boolean };
-    };
-    const address = response.result?.accounts?.[0];
-    if (!response.ok || !address) {
-      setWalletError(
-        response.error?.userCancelled
-          ? 'Wallet connection was cancelled.'
-          : response.error?.message || 'Wallet connection failed.',
-      );
-      return;
-    }
-    connect(walletId, address);
-  };
-
-  const walletChooser = !activeAddress ? (
+  const walletChooser = (
     <Card className="space-y-3">
       <div>
         <p className="text-sm font-semibold text-slate-100">Owner actions</p>
         <p className="mt-1 text-xs leading-relaxed text-slate-400">
-          Offers remain readable without a wallet. Connect only to check owner-only actions.
+          Wallet connection is disabled in this read-only checkpoint. A reviewed one-shot signer
+          will replace page messaging before owner actions are enabled.
         </p>
       </div>
-      {wallets.length === 0 ? (
-        <Button className="w-full" variant="secondary" onClick={() => void discover()}>
-          Find page wallets
-        </Button>
-      ) : (
-        wallets.map((wallet) => (
-          <Button
-            key={wallet.id}
-            className="w-full"
-            variant="secondary"
-            onClick={() => void connectWallet(wallet.id)}
-          >
-            Connect {wallet.name}
-          </Button>
-        ))
-      )}
-      {walletError ? <p className="text-xs text-red-200">{walletError}</p> : null}
+      <Button className="w-full" variant="secondary" disabled>
+        Wallet unavailable
+      </Button>
     </Card>
-  ) : null;
+  );
 
   const review = reviewQuery.data;
 
@@ -526,29 +467,7 @@ export function App() {
         </section>
       ) : null}
 
-      {activeTab === 'My assets' ? (
-        <section className="space-y-4">
-          {!activeAddress ? (
-            walletChooser
-          ) : (
-            <>
-              <Card>
-                <p className="text-xs text-slate-500">Connected account</p>
-                <p className="mt-2 break-all font-mono text-xs text-slate-200">{activeAddress}</p>
-                <p className="mt-3 text-xs leading-relaxed text-slate-500">
-                  Allowlisted asset inventory and offer preferences are not available in this build.
-                </p>
-              </Card>
-              <Button className="w-full" variant="ghost" onClick={disconnect}>
-                Disconnect panel session
-              </Button>
-            </>
-          )}
-          {activeWalletId && walletError ? (
-            <p className="text-xs text-red-200">{walletError}</p>
-          ) : null}
-        </section>
-      ) : null}
+      {activeTab === 'My assets' ? <section className="space-y-4">{walletChooser}</section> : null}
 
       <div className="mt-6">
         <TrustCopy />

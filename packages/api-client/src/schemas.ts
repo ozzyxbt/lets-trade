@@ -4,6 +4,8 @@ import {
   PositiveU64DecimalStringSchema,
   SolanaAddressSchema,
   U64DecimalStringSchema,
+  decodeBase58Bytes,
+  encodeBase58,
 } from '@desk/domain';
 import { z } from 'zod';
 
@@ -18,6 +20,19 @@ export const OfferStatusSchema = z.enum([
   'cancelled',
   'settled',
 ]);
+
+const CanonicalSignatureBase58Schema = z
+  .string()
+  .min(64)
+  .max(88)
+  .refine((value) => {
+    try {
+      const bytes = decodeBase58Bytes(value, 64);
+      return encodeBase58(bytes) === value;
+    } catch {
+      return false;
+    }
+  }, 'Expected a canonical base58 64-byte signature');
 
 const MarketplaceSchema = z.enum(['collector_crypt', 'phygitals']);
 const MARKETPLACE_ORIGINS: Readonly<
@@ -199,9 +214,121 @@ export const CreateOfferResponseSchema = z
   })
   .strict();
 
+const SignedIntentCommonSchema = z.object({
+  intentVersion: z.literal(1),
+  chain: z.literal('solana'),
+  clusterGenesisHash: SolanaAddressSchema,
+  programId: SolanaAddressSchema,
+  signer: SolanaAddressSchema,
+  issuedAtUnix: U64DecimalStringSchema,
+  expiresAtUnix: U64DecimalStringSchema,
+  nonce: z.string().uuid(),
+  signatureBase58: CanonicalSignatureBase58Schema,
+});
+
+export const CancelObservationRequestSchema = SignedIntentCommonSchema.extend({
+  action: z.literal('cancel_observation'),
+  offerHash: OfferHashSchema,
+  txSignature: CanonicalSignatureBase58Schema,
+}).strict();
+
+export const OfferAttemptRequestSchema = SignedIntentCommonSchema.extend({
+  action: z.literal('offer_attempt'),
+  offerHash: OfferHashSchema,
+  txSignature: CanonicalSignatureBase58Schema,
+  outcome: z.enum(['submitted', 'failed']),
+  errorCode: z
+    .string()
+    .regex(/^[A-Z0-9_]{1,64}$/)
+    .nullable(),
+})
+  .strict()
+  .superRefine((request, context) => {
+    if (request.outcome === 'submitted' && request.errorCode !== null) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['errorCode'],
+        message: 'Submitted attempts cannot include an error code',
+      });
+    }
+  });
+
+export const AssetPreferenceRequestSchema = SignedIntentCommonSchema.extend({
+  action: z.literal('asset_preference'),
+  mint: SolanaAddressSchema,
+  acceptingOffers: z.boolean(),
+}).strict();
+
+const ObservationStatusResponseSchema = z
+  .object({
+    observation: z.literal('unverified'),
+    txSignature: CanonicalSignatureBase58Schema,
+    status: OfferStatusSchema,
+    statusCommitment: z.enum(['processed', 'confirmed', 'finalized']).nullable(),
+    createdAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export const CancelObservationResponseSchema = ObservationStatusResponseSchema;
+
+export const OfferAttemptResponseSchema = ObservationStatusResponseSchema.extend({
+  attemptId: z.string().regex(/^[0-9a-f]{64}$/),
+  state: z.enum(['client_submitted', 'client_failed']),
+}).strict();
+
+export const InboxItemSchema = OfferListItemSchema.extend({
+  direction: z.enum(['inbound', 'outbound']),
+}).strict();
+
+export const InboxResponseSchema = z
+  .object({ items: z.array(InboxItemSchema), nextCursor: z.string().nullable() })
+  .strict();
+
+export const AssetSchema = z
+  .object({
+    mint: SolanaAddressSchema,
+    collectionMint: SolanaAddressSchema.nullable(),
+    collectionVerified: z.boolean(),
+    standard: z.string().min(1),
+    tokenProgram: SolanaAddressSchema,
+    metadataJson: z.unknown(),
+    owner: SolanaAddressSchema.nullable(),
+    ownerSlot: U64DecimalStringSchema.nullable(),
+    capability: z.string().min(1),
+    allowlisted: z.boolean(),
+    updatedAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export const AssetListResponseSchema = z
+  .object({ items: z.array(AssetSchema), nextCursor: z.string().nullable() })
+  .strict();
+
+export const AssetPreferenceResponseSchema = z
+  .object({
+    owner: SolanaAddressSchema,
+    mint: SolanaAddressSchema,
+    acceptingOffers: z.boolean(),
+    updatedAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export const AssetPreferencesResponseSchema = z
+  .object({ items: z.array(AssetPreferenceResponseSchema) })
+  .strict();
+
 export type ProtocolConfigResponse = z.infer<typeof ProtocolConfigResponseSchema>;
 export type OfferListItem = z.infer<typeof OfferListItemSchema>;
 export type OfferListResponse = z.infer<typeof OfferListResponseSchema>;
 export type OfferDetailResponse = z.infer<typeof OfferDetailResponseSchema>;
 export type CreateOfferRequest = z.infer<typeof CreateOfferRequestSchema>;
 export type CreateOfferResponse = z.infer<typeof CreateOfferResponseSchema>;
+export type CancelObservationRequest = z.infer<typeof CancelObservationRequestSchema>;
+export type CancelObservationResponse = z.infer<typeof CancelObservationResponseSchema>;
+export type OfferAttemptRequest = z.infer<typeof OfferAttemptRequestSchema>;
+export type OfferAttemptResponse = z.infer<typeof OfferAttemptResponseSchema>;
+export type InboxResponse = z.infer<typeof InboxResponseSchema>;
+export type AssetListResponse = z.infer<typeof AssetListResponseSchema>;
+export type AssetPreferenceRequest = z.infer<typeof AssetPreferenceRequestSchema>;
+export type AssetPreferenceResponse = z.infer<typeof AssetPreferenceResponseSchema>;
+export type AssetPreferencesResponse = z.infer<typeof AssetPreferencesResponseSchema>;

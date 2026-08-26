@@ -1,27 +1,13 @@
-import { base64ToBytes } from '@desk/domain';
 import { z } from 'zod';
 
 import { isSolanaPublicKey, settlementCapability } from '../src/adapters';
 import type { PageAssetContext } from '../src/adapters/types';
 import {
-  BridgeResponseSchema,
-  SignTransactionResultSchema,
-  type BridgeRequest,
-} from '../src/bridge/messages';
-import {
   validateReviewedTransactionCommand,
   type ReviewedTransactionCommand,
 } from '../src/bridge/reviewed-signing';
-import {
-  assertWalletPreservedTransaction,
-  assertWalletSignatureAuthentic,
-} from '../src/bridge/transaction-integrity';
 import { checkClassicNftOwnership } from '../src/lib/solana-rpc';
-import {
-  RuntimeMessageSchema,
-  WalletForwardResponseSchema,
-  type PageAssetCandidateMessage,
-} from '../src/messaging/runtime';
+import { RuntimeMessageSchema, type PageAssetCandidateMessage } from '../src/messaging/runtime';
 
 const ALLOWED_ORIGINS = new Set([
   'https://collectorcrypt.com',
@@ -123,29 +109,8 @@ function installRouteWatcher(channelId: string, expectedOrigin: string): void {
   });
 }
 
-function activateWalletBridge(channelId: string, expectedOrigin: string): void {
-  const page = window as Window & {
-    __deskInstallWalletBridgeV1?: (channel: string, origin: string) => void;
-  };
-  const install = page.__deskInstallWalletBridgeV1;
-  if (typeof install !== 'function') throw new Error('Wallet bridge installer unavailable');
-  install(channelId, expectedOrigin);
-  delete page.__deskInstallWalletBridgeV1;
-}
-
 async function installMainWorld(tabId: number, channelId: string, origin: string): Promise<void> {
   const target = { tabId, allFrames: false };
-  await chrome.scripting.executeScript({
-    target,
-    world: 'MAIN',
-    files: ['wallet-bridge.js'],
-  });
-  await chrome.scripting.executeScript({
-    target,
-    world: 'MAIN',
-    func: activateWalletBridge,
-    args: [channelId, origin],
-  });
   await chrome.scripting.executeScript({
     target,
     world: 'MAIN',
@@ -336,48 +301,6 @@ function commandError(code: string, message: string, retryable = false): unknown
   return { ok: false, error: { code, message, userCancelled: false, retryable } };
 }
 
-async function forwardWalletCommand(
-  method: BridgeRequest['method'],
-  payload: unknown,
-  timeoutMs: number,
-): Promise<unknown> {
-  const tabId = await activeTabId();
-  const state = tabId === null ? null : tabStates.get(tabId);
-  if (tabId === null || !state) {
-    return { error: { code: 'NO_SUPPORTED_ACTIVE_TAB', retryable: false } };
-  }
-  const request: BridgeRequest = {
-    protocol: 'desk-wallet-bridge',
-    version: 1,
-    channelId: state.channelId,
-    requestId: crypto.randomUUID(),
-    method,
-    payload,
-    expiresAtMs: Date.now() + timeoutMs,
-  };
-  const rawResponse = await chrome.tabs.sendMessage(tabId, {
-    type: 'WALLET_BRIDGE_FORWARD',
-    routeKey: state.routeKey,
-    request,
-  });
-  const envelope = WalletForwardResponseSchema.parse(rawResponse);
-  return BridgeResponseSchema.parse(envelope.response);
-}
-
-async function handleWalletCommand(
-  method: BridgeRequest['method'],
-  payload: unknown,
-  timeoutMs: number,
-): Promise<unknown> {
-  if (method !== 'discoverWallets' && method !== 'connect') {
-    return commandError(
-      'REVIEW_REQUIRED',
-      'Signing is only available through a locally decoded, exact transaction review.',
-    );
-  }
-  return forwardWalletCommand(method, payload, timeoutMs);
-}
-
 async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResponse> {
   const tabId = await activeTabId();
   const context = tabId === null ? null : tabStates.get(tabId)?.context;
@@ -406,7 +329,18 @@ async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResp
 }
 
 async function handleReviewedTransaction(message: ReviewedTransactionCommand): Promise<unknown> {
-  const reviewed = await validateReviewedTransactionCommand(message);
+  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(message.timeoutMs, 8_000));
+  try {
+    await validateReviewedTransactionCommand(
+      message,
+      BigInt(Math.floor(Date.now() / 1_000)),
+      rpcUrl ? { rpcUrl, signal: controller.signal } : undefined,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   const tabId = await activeTabId();
   if (tabId !== message.tabId) {
     return commandError(
@@ -457,31 +391,10 @@ async function handleReviewedTransaction(message: ReviewedTransactionCommand): P
       );
     }
   }
-  const response = await forwardWalletCommand(
-    'signTransaction',
-    reviewed.walletPayload,
-    message.timeoutMs,
+  return commandError(
+    'REVIEWED_SIGNER_UNAVAILABLE',
+    'Reviewed signing remains disabled until a one-shot MAIN-world wallet invocation is implemented.',
   );
-  const envelope = BridgeResponseSchema.parse(response);
-  if (!envelope.ok) return envelope;
-  const result = SignTransactionResultSchema.parse(envelope.result);
-  if (result.address !== message.address) {
-    return commandError('WALLET_ACCOUNT_CHANGED', 'The wallet signed with a different account.');
-  }
-  const unsignedTransaction = base64ToBytes(message.transactionBase64);
-  const signedTransaction = base64ToBytes(result.signedTransactionBase64);
-  assertWalletPreservedTransaction({
-    unsignedTransaction,
-    signedTransaction,
-    kind: message.transactionKind,
-    expectedSigner: message.address,
-  });
-  await assertWalletSignatureAuthentic({
-    signedTransaction,
-    kind: message.transactionKind,
-    expectedSigner: message.address,
-  });
-  return envelope;
 }
 
 export default defineBackground({
@@ -516,9 +429,6 @@ export default defineBackground({
             });
           }
           return { context: tabId === null ? null : (tabStates.get(tabId)?.context ?? null) };
-        }
-        if (message.type === 'WALLET_COMMAND') {
-          return handleWalletCommand(message.method, message.payload, message.timeoutMs);
         }
         if (message.type === 'CHECK_ACTIVE_WALLET_OWNERSHIP') {
           return handleOwnershipCheck(message.address);

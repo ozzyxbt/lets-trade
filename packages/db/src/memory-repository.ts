@@ -1,29 +1,47 @@
 import type {
   ApplyIndexedEventResult,
+  AssetPage,
   AssetValidationRecord,
   ChainCursor,
   CreateOfferIdempotency,
+  CreateOfferReplayBinding,
   CreateOfferResult,
   DroppedFillRollback,
   IndexedChainEvent,
+  ListAssetsQuery,
+  ListInboxQuery,
   ListOffersQuery,
+  NewAssetPreference,
+  NewCancelObservation,
+  NewOfferAttempt,
   NewStoredOffer,
   OfferPage,
   OfferStatus,
   OfferStatusProjection,
+  SignedIntentReplay,
+  SignedWriteResult,
+  StoredAsset,
+  StoredAssetPreference,
+  StoredCancelObservation,
   StoredOffer,
+  StoredOfferAttempt,
 } from './models.js';
 import { indexedEventKey } from './models.js';
 import {
   compareCommitment,
+  AssetOwnerConflictError,
   assertPublishableOffer,
   indexedEventEvidenceStrength,
   type DeskRepository,
   IdempotencyConflictError,
+  ObservationConflictError,
+  OfferReplayConflictError,
+  SignedIntentConflictError,
 } from './repository.js';
 
 type IdempotencyRecord = CreateOfferIdempotency & { readonly offerHash: string };
 type IndexedEventRecord = { event: IndexedChainEvent };
+type SignedIntentRecord = SignedIntentReplay & { readonly value: unknown };
 
 const STATUS_PRECEDENCE: Readonly<Record<OfferStatus, number>> = {
   draft: 0,
@@ -56,6 +74,18 @@ function compareOfferOrder(left: StoredOffer, right: StoredOffer): number {
   return created === 0 ? right.offerHash.localeCompare(left.offerHash) : created;
 }
 
+function compareAssetOrder(left: StoredAsset, right: StoredAsset): number {
+  const updated = right.updatedAt.localeCompare(left.updatedAt);
+  return updated === 0 ? right.mint.localeCompare(left.mint) : updated;
+}
+
+function assetComesAfterCursor(asset: StoredAsset, cursor: NonNullable<ListAssetsQuery['cursor']>) {
+  return (
+    asset.updatedAt < cursor.updatedAt ||
+    (asset.updatedAt === cursor.updatedAt && asset.mint < cursor.mint)
+  );
+}
+
 function comesAfterCursor(
   offer: StoredOffer,
   cursor: NonNullable<ListOffersQuery['cursor']>,
@@ -75,15 +105,22 @@ export type MemoryDeskRepositoryOptions = {
   readonly now?: () => Date;
   readonly assetValidationRecords?: readonly AssetValidationRecord[];
   readonly makerMinNonces?: Readonly<Record<string, string>>;
+  readonly assets?: readonly StoredAsset[];
 };
 
 /** Deterministic repository used by unit/API inject tests; it makes no chain-validity claims. */
 export class MemoryDeskRepository implements DeskRepository {
   readonly #offers = new Map<string, StoredOffer>();
+  readonly #creationFingerprints = new Map<string, string>();
   readonly #idempotency = new Map<string, IdempotencyRecord>();
   readonly #events = new Map<string, IndexedEventRecord>();
   readonly #cursors = new Map<string, ChainCursor>();
   readonly #makerMinNonce = new Map<string, string>();
+  readonly #assets = new Map<string, StoredAsset>();
+  readonly #preferences = new Map<string, StoredAssetPreference>();
+  readonly #cancelObservations = new Map<string, StoredCancelObservation>();
+  readonly #attempts = new Map<string, StoredOfferAttempt>();
+  readonly #signedIntents = new Map<string, SignedIntentRecord>();
   readonly #now: () => Date;
   readonly #assetValidationRecords = new Map<string, AssetValidationRecord>();
   #tail: Promise<void> = Promise.resolve();
@@ -96,6 +133,7 @@ export class MemoryDeskRepository implements DeskRepository {
     for (const [maker, nonce] of Object.entries(options.makerMinNonces ?? {})) {
       this.#makerMinNonce.set(maker, nonce);
     }
+    for (const asset of options.assets ?? []) this.#assets.set(asset.mint, { ...asset });
   }
 
   async #exclusive<T>(operation: () => T | Promise<T>): Promise<T> {
@@ -131,14 +169,27 @@ export class MemoryDeskRepository implements DeskRepository {
         if (existingIdempotency.requestHash !== idempotency.requestHash) {
           throw new IdempotencyConflictError();
         }
+        if (existingIdempotency.offerHash !== input.offerHash) {
+          throw new IdempotencyConflictError();
+        }
         const replayedOffer = this.#offers.get(existingIdempotency.offerHash);
         if (replayedOffer === undefined) {
           throw new Error('In-memory idempotency record references a missing offer');
         }
-        return { offer: cloneOffer(replayedOffer), replayed: true };
+        return {
+          offer: cloneOffer(replayedOffer),
+          replayed: true,
+          validationCheckedAt: existingIdempotency.validationCheckedAt ?? replayedOffer.createdAt,
+        };
       }
 
       const existingOffer = this.#offers.get(input.offerHash);
+      if (
+        existingOffer !== undefined &&
+        this.#creationFingerprints.get(input.offerHash) !== idempotency.requestHash
+      ) {
+        throw new OfferReplayConflictError();
+      }
       const nowIso = this.#now().toISOString();
       const offer: StoredOffer =
         existingOffer ??
@@ -147,12 +198,66 @@ export class MemoryDeskRepository implements DeskRepository {
           createdAt: input.createdAt ?? nowIso,
           updatedAt: input.updatedAt ?? nowIso,
         });
-      if (existingOffer === undefined) this.#offers.set(offer.offerHash, offer);
+      if (existingOffer === undefined) {
+        this.#offers.set(offer.offerHash, offer);
+        this.#creationFingerprints.set(offer.offerHash, idempotency.requestHash);
+      }
       this.#idempotency.set(idempotencyId, {
         ...idempotency,
         offerHash: offer.offerHash,
       });
-      return { offer: cloneOffer(offer), replayed: existingOffer !== undefined };
+      return {
+        offer: cloneOffer(offer),
+        replayed: existingOffer !== undefined,
+        validationCheckedAt: idempotency.validationCheckedAt ?? offer.createdAt,
+      };
+    });
+  }
+
+  public async bindCreateOfferReplay(
+    binding: CreateOfferReplayBinding,
+  ): Promise<CreateOfferResult | null> {
+    return this.#exclusive(() => {
+      const idempotencyId = `${binding.scope}\u0000${binding.key}`;
+      const existing = this.#idempotency.get(idempotencyId);
+      if (
+        existing !== undefined &&
+        new Date(existing.expiresAt).getTime() > this.#now().getTime()
+      ) {
+        if (
+          existing.requestHash !== binding.requestHash ||
+          existing.offerHash !== binding.offerHash
+        ) {
+          throw new IdempotencyConflictError();
+        }
+        const replayedOffer = this.#offers.get(existing.offerHash);
+        if (replayedOffer === undefined) {
+          throw new Error('In-memory idempotency record references a missing offer');
+        }
+        return {
+          offer: cloneOffer(replayedOffer),
+          replayed: true,
+          validationCheckedAt: existing.validationCheckedAt ?? replayedOffer.createdAt,
+        };
+      }
+      if (existing !== undefined) this.#idempotency.delete(idempotencyId);
+
+      const offer = this.#offers.get(binding.offerHash);
+      if (offer === undefined) return null;
+      if (this.#creationFingerprints.get(binding.offerHash) !== binding.requestHash) {
+        throw new OfferReplayConflictError();
+      }
+
+      const validationCheckedAt = offer.createdAt;
+      this.#idempotency.set(idempotencyId, {
+        ...binding,
+        validationCheckedAt,
+      });
+      return {
+        offer: cloneOffer(offer),
+        replayed: true,
+        validationCheckedAt,
+      };
     });
   }
 
@@ -181,6 +286,149 @@ export class MemoryDeskRepository implements DeskRepository {
           ? { createdAt: last.createdAt, offerHash: last.offerHash }
           : null,
     };
+  }
+
+  public async listInbox(query: ListInboxQuery): Promise<OfferPage> {
+    const ownedMints = new Set(
+      [...this.#assets.values()]
+        .filter((asset) => asset.owner === query.address)
+        .map((asset) => asset.mint),
+    );
+    const matching = [...this.#offers.values()]
+      .filter(
+        (offer) =>
+          (offer.maker === query.address ||
+            offer.taker === query.address ||
+            (offer.taker === null && ownedMints.has(offer.getMint))) &&
+          (query.cursor === undefined || comesAfterCursor(offer, query.cursor)),
+      )
+      .sort(compareOfferOrder);
+    const page = matching.slice(0, query.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map(cloneOffer),
+      nextCursor:
+        matching.length > query.limit && last !== undefined
+          ? { createdAt: last.createdAt, offerHash: last.offerHash }
+          : null,
+    };
+  }
+
+  public async getAsset(mint: string): Promise<StoredAsset | null> {
+    const asset = this.#assets.get(mint);
+    return asset === undefined ? null : { ...asset };
+  }
+
+  public async listAssets(query: ListAssetsQuery): Promise<AssetPage> {
+    const matching = [...this.#assets.values()]
+      .filter(
+        (asset) =>
+          asset.owner === query.owner &&
+          (query.allowlisted === undefined || asset.allowlisted === query.allowlisted) &&
+          (query.cursor === undefined || assetComesAfterCursor(asset, query.cursor)),
+      )
+      .sort(compareAssetOrder);
+    const page = matching.slice(0, query.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map((asset) => ({ ...asset })),
+      nextCursor:
+        matching.length > query.limit && last !== undefined
+          ? { updatedAt: last.updatedAt, mint: last.mint }
+          : null,
+    };
+  }
+
+  public async listAssetPreferences(owner: string): Promise<readonly StoredAssetPreference[]> {
+    return [...this.#preferences.values()]
+      .filter((preference) => preference.owner === owner)
+      .sort((left, right) => left.mint.localeCompare(right.mint))
+      .map((preference) => ({ ...preference }));
+  }
+
+  #signedIntentKey(replay: SignedIntentReplay): string {
+    return `${replay.action}\u0000${replay.signer}\u0000${replay.nonce}`;
+  }
+
+  #existingSignedIntent<T>(replay: SignedIntentReplay): SignedWriteResult<T> | null {
+    const existing = this.#signedIntents.get(this.#signedIntentKey(replay));
+    if (existing === undefined) return null;
+    if (existing.requestHash !== replay.requestHash) throw new SignedIntentConflictError();
+    return { value: existing.value as T, replayed: true };
+  }
+
+  #rememberSignedIntent(replay: SignedIntentReplay, value: unknown): void {
+    this.#signedIntents.set(this.#signedIntentKey(replay), { ...replay, value });
+  }
+
+  public async recordCancelObservation(
+    observation: NewCancelObservation,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredCancelObservation>> {
+    return this.#exclusive(() => {
+      const replayed = this.#existingSignedIntent<StoredCancelObservation>(replay);
+      if (replayed !== null) return replayed;
+      const key = `${observation.offerHash}\u0000${observation.txSignature}`;
+      const existing = this.#cancelObservations.get(key);
+      if (existing !== undefined) {
+        if (existing.maker !== observation.maker) throw new ObservationConflictError();
+        this.#rememberSignedIntent(replay, existing);
+        return { value: { ...existing }, replayed: true };
+      }
+      const stored = { ...observation, createdAt: this.#now().toISOString() };
+      this.#cancelObservations.set(key, stored);
+      this.#rememberSignedIntent(replay, stored);
+      return { value: { ...stored }, replayed: false };
+    });
+  }
+
+  public async recordOfferAttempt(
+    attempt: NewOfferAttempt,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredOfferAttempt>> {
+    return this.#exclusive(() => {
+      const replayed = this.#existingSignedIntent<StoredOfferAttempt>(replay);
+      if (replayed !== null) return replayed;
+      const existing = this.#attempts.get(attempt.txSignature);
+      if (existing !== undefined) {
+        if (
+          existing.offerHash !== attempt.offerHash ||
+          existing.observer !== attempt.observer ||
+          existing.state !== attempt.state ||
+          existing.errorCode !== attempt.errorCode
+        ) {
+          throw new ObservationConflictError();
+        }
+        this.#rememberSignedIntent(replay, existing);
+        return { value: { ...existing }, replayed: true };
+      }
+      const stored: StoredOfferAttempt = {
+        ...attempt,
+        slot: null,
+        commitment: null,
+        createdAt: this.#now().toISOString(),
+      };
+      this.#attempts.set(attempt.txSignature, stored);
+      this.#rememberSignedIntent(replay, stored);
+      return { value: { ...stored }, replayed: false };
+    });
+  }
+
+  public async upsertAssetPreference(
+    preference: NewAssetPreference,
+    replay: SignedIntentReplay,
+  ): Promise<SignedWriteResult<StoredAssetPreference>> {
+    return this.#exclusive(() => {
+      const replayed = this.#existingSignedIntent<StoredAssetPreference>(replay);
+      if (replayed !== null) return replayed;
+      if (this.#assets.get(preference.mint)?.owner !== preference.owner) {
+        throw new AssetOwnerConflictError();
+      }
+      const stored = { ...preference, updatedAt: this.#now().toISOString() };
+      this.#preferences.set(`${preference.owner}\u0000${preference.mint}`, stored);
+      this.#rememberSignedIntent(replay, stored);
+      return { value: { ...stored }, replayed: false };
+    });
   }
 
   public async getAssetValidationRecords(
@@ -299,7 +547,11 @@ export class MemoryDeskRepository implements DeskRepository {
         return result;
       }
       case 'offer_cancelled_v1':
-        if (event.commitment === 'finalized' && event.cancelReceiptVerified) {
+        if (
+          event.commitment === 'finalized' &&
+          event.cancelReceiptVerified &&
+          this.#offers.get(event.offerHash)?.maker === event.maker
+        ) {
           this.#projectOfferStatus({
             offerHash: event.offerHash,
             status: 'cancelled',

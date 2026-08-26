@@ -420,6 +420,7 @@ export class SolanaRpcFinalizedSource implements IndexerChainSource {
         if (cursor.lastSignature !== null) {
           throw new SolanaCursorGapError('Stored transaction cursor is absent from RPC history');
         }
+        await this.#assertBootstrapHistoryAvailable();
         boundaryReached = true;
         break;
       }
@@ -454,6 +455,7 @@ export class SolanaRpcFinalizedSource implements IndexerChainSource {
         if (cursor.lastSignature !== null) {
           throw new SolanaCursorGapError('Stored transaction cursor is absent from RPC history');
         }
+        await this.#assertBootstrapHistoryAvailable();
         boundaryReached = true;
         break;
       }
@@ -464,6 +466,25 @@ export class SolanaRpcFinalizedSource implements IndexerChainSource {
       );
     }
     return found;
+  }
+
+  async #assertBootstrapHistoryAvailable(): Promise<void> {
+    // A short address-history page is ambiguous: it can mean either that the
+    // program has no older transactions or that the RPC node pruned them. The
+    // indexer may bootstrap only when the node proves it still retains the
+    // configured inclusive start boundary.
+    const [minimumLedgerSlotResult, firstAvailableBlockResult] = await Promise.all([
+      this.#client.request('minimumLedgerSlot', []),
+      this.#client.request('getFirstAvailableBlock', []),
+    ]);
+    const slotSchema = z.number().int().nonnegative().safe();
+    const minimumLedgerSlot = BigInt(slotSchema.parse(minimumLedgerSlotResult));
+    const firstAvailableBlock = BigInt(slotSchema.parse(firstAvailableBlockResult));
+    if (minimumLedgerSlot > this.#startSlot || firstAvailableBlock > this.#startSlot) {
+      throw new SolanaCursorGapError(
+        'RPC history does not retain the configured INDEXER_START_SLOT; cursor was not advanced',
+      );
+    }
   }
 
   async #fetchEvidenceAccounts(

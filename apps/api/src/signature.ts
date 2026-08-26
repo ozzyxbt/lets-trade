@@ -49,3 +49,22 @@ export function verifyCanonicalOfferSignature(
     return false;
   }
 }
+
+export function verifyEd25519Signature(
+  message: Uint8Array,
+  signerAddress: string,
+  signatureBase58: string,
+): boolean {
+  try {
+    const publicKeyBytes = decodeBase58Bytes(signerAddress, 32);
+    const signature = decodeBase58Bytes(signatureBase58, 64);
+    const key = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKeyBytes)]),
+      format: 'der',
+      type: 'spki',
+    });
+    return verify(null, Buffer.from(message), key, Buffer.from(signature));
+  } catch {
+    return false;
+  }
+}

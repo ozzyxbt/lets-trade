@@ -58,6 +58,7 @@ export const offers = pgTable(
     note: text('note'),
     marketplace: text('marketplace'),
     pageUrl: text('page_url'),
+    creationFingerprint: text('creation_fingerprint'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -73,6 +74,10 @@ export const offers = pgTable(
     check('offers_chain_solana', sql`${table.chain} = 'solana'`),
     check('offers_version_v1', sql`${table.version} = 1`),
     check('offers_hash_hex', sql`${table.offerHash} ~ '^[0-9a-f]{64}$'`),
+    check(
+      'offers_creation_fingerprint_hex',
+      sql`${table.creationFingerprint} is null or ${table.creationFingerprint} ~ '^[0-9a-f]{64}$'`,
+    ),
     check(
       'offers_canonical_bytes_bounded',
       sql`octet_length(${table.canonicalBytes}) between 200 and 8192`,
@@ -160,6 +165,11 @@ export const offerAttempts = pgTable(
     commitment: text('commitment'),
     errorCode: text('error_code'),
     rawErrorJson: jsonb('raw_error_json'),
+    observer: text('observer'),
+    clientSignature: text('client_signature'),
+    intentNonce: text('intent_nonce'),
+    issuedAtUnix: numeric('issued_at_unix', { precision: 20, scale: 0 }),
+    expiresAtUnix: numeric('expires_at_unix', { precision: 20, scale: 0 }),
     createdAt: createdAt(),
   },
   (table) => [
@@ -204,9 +214,34 @@ export const assetPreferences = pgTable(
     mint: text('mint').notNull(),
     acceptingOffers: boolean('accepting_offers').notNull(),
     signature: text('signature').notNull(),
+    intentNonce: text('intent_nonce'),
+    issuedAtUnix: numeric('issued_at_unix', { precision: 20, scale: 0 }),
+    expiresAtUnix: numeric('expires_at_unix', { precision: 20, scale: 0 }),
     updatedAt: updatedAt(),
   },
   (table) => [primaryKey({ name: 'asset_preferences_pk', columns: [table.owner, table.mint] })],
+);
+
+export const cancelObservations = pgTable(
+  'cancel_observations',
+  {
+    id: text('id').primaryKey(),
+    offerHash: text('offer_hash')
+      .notNull()
+      .references(() => offers.offerHash, { onDelete: 'cascade' }),
+    maker: text('maker').notNull(),
+    txSignature: text('tx_signature').notNull(),
+    clientSignature: text('client_signature').notNull(),
+    intentNonce: text('intent_nonce').notNull(),
+    issuedAtUnix: numeric('issued_at_unix', { precision: 20, scale: 0 }).notNull(),
+    expiresAtUnix: numeric('expires_at_unix', { precision: 20, scale: 0 }).notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    uniqueIndex('cancel_observations_offer_tx_uidx').on(table.offerHash, table.txSignature),
+    index('cancel_observations_offer_created_idx').on(table.offerHash, table.createdAt),
+    check('cancel_observations_time_order', sql`${table.expiresAtUnix} > ${table.issuedAtUnix}`),
+  ],
 );
 
 export const allowlistAssets = pgTable(
@@ -335,5 +370,29 @@ export const idempotencyKeys = pgTable(
   (table) => [
     primaryKey({ name: 'idempotency_keys_pk', columns: [table.scope, table.key] }),
     index('idempotency_keys_expiry_idx').on(table.expiresAt),
+  ],
+);
+
+export const signedIntentReplays = pgTable(
+  'signed_intent_replays',
+  {
+    action: text('action').notNull(),
+    signer: text('signer').notNull(),
+    nonce: text('nonce').notNull(),
+    requestHash: text('request_hash').notNull(),
+    responseJson: jsonb('response_json').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'signed_intent_replays_pk',
+      columns: [table.action, table.signer, table.nonce],
+    }),
+    index('signed_intent_replays_expiry_idx').on(table.expiresAt),
+    check(
+      'signed_intent_replays_action_valid',
+      sql`${table.action} in ('cancel_observation','offer_attempt','asset_preference')`,
+    ),
   ],
 );

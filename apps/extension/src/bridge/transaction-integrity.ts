@@ -72,8 +72,10 @@ export function assertWalletPreservedTransaction(input: {
 }
 
 /**
- * A page can spoof postMessage responses, so non-zero bytes are insufficient.
- * Verify the expected wallet's Ed25519 signature again in extension world.
+ * Future one-shot wallet results still require cryptographic authentication;
+ * non-zero bytes are insufficient. Persistent page postMessage signing is
+ * forbidden, but the expected wallet signature is reverified in extension
+ * world regardless of transport.
  */
 export async function assertWalletSignatureAuthentic(input: {
   signedTransaction: Uint8Array;

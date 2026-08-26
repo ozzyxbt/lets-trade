@@ -299,3 +299,246 @@ export const CREATE_OFFER_ROUTE_SCHEMA: FastifySchema = {
   },
   response: { 200: createOfferResponse, 201: createOfferResponse },
 };
+
+const signedIntentCommonProperties = {
+  intentVersion: { const: 1 },
+  chain: { const: 'solana' },
+  clusterGenesisHash: solanaAddress,
+  programId: solanaAddress,
+  signer: solanaAddress,
+  issuedAtUnix: u64String,
+  expiresAtUnix: u64String,
+  nonce: { type: 'string', format: 'uuid' },
+  signatureBase58: { type: 'string', minLength: 64, maxLength: 88 },
+} as const;
+
+const signedIntentRequired = [
+  'intentVersion',
+  'action',
+  'chain',
+  'clusterGenesisHash',
+  'programId',
+  'signer',
+  'issuedAtUnix',
+  'expiresAtUnix',
+  'nonce',
+  'signatureBase58',
+] as const;
+
+const transactionSignature = { type: 'string', minLength: 64, maxLength: 88 } as const;
+
+const observationStatusResponse = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['observation', 'txSignature', 'status', 'statusCommitment', 'createdAt'],
+  properties: {
+    observation: { const: 'unverified' },
+    txSignature: transactionSignature,
+    status: { enum: offerStatuses },
+    statusCommitment: {
+      anyOf: [{ enum: ['processed', 'confirmed', 'finalized'] }, { type: 'null' }],
+    },
+    createdAt: { type: 'string' },
+  },
+} as const;
+
+export const CANCEL_OBSERVATION_ROUTE_SCHEMA: FastifySchema = {
+  params: OFFER_DETAIL_ROUTE_SCHEMA.params,
+  body: {
+    type: 'object',
+    additionalProperties: false,
+    required: [...signedIntentRequired, 'offerHash', 'txSignature'],
+    properties: {
+      ...signedIntentCommonProperties,
+      action: { const: 'cancel_observation' },
+      offerHash,
+      txSignature: transactionSignature,
+    },
+  },
+  response: { 200: observationStatusResponse, 202: observationStatusResponse },
+};
+
+const attemptResponse = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'attemptId',
+    'observation',
+    'state',
+    'txSignature',
+    'status',
+    'statusCommitment',
+    'createdAt',
+  ],
+  properties: {
+    attemptId: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+    observation: { const: 'unverified' },
+    state: { enum: ['client_submitted', 'client_failed'] },
+    txSignature: transactionSignature,
+    status: { enum: offerStatuses },
+    statusCommitment: {
+      anyOf: [{ enum: ['processed', 'confirmed', 'finalized'] }, { type: 'null' }],
+    },
+    createdAt: { type: 'string' },
+  },
+} as const;
+
+export const OFFER_ATTEMPT_ROUTE_SCHEMA: FastifySchema = {
+  params: OFFER_DETAIL_ROUTE_SCHEMA.params,
+  body: {
+    type: 'object',
+    additionalProperties: false,
+    required: [...signedIntentRequired, 'offerHash', 'txSignature', 'outcome', 'errorCode'],
+    properties: {
+      ...signedIntentCommonProperties,
+      action: { const: 'offer_attempt' },
+      offerHash,
+      txSignature: transactionSignature,
+      outcome: { enum: ['submitted', 'failed'] },
+      errorCode: {
+        anyOf: [{ type: 'string', pattern: '^[A-Z0-9_]{1,64}$' }, { type: 'null' }],
+      },
+    },
+  },
+  response: { 200: attemptResponse, 202: attemptResponse },
+};
+
+export const INBOX_ROUTE_SCHEMA: FastifySchema = {
+  querystring: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['address'],
+    properties: {
+      address: solanaAddress,
+      cursor: { type: 'string', minLength: 1, maxLength: 1024 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    },
+  },
+  response: {
+    200: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items', 'nextCursor'],
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            ...offerListItem,
+            required: [...offerListItem.required, 'direction'],
+            properties: {
+              ...offerListItem.properties,
+              direction: { enum: ['inbound', 'outbound'] },
+            },
+          },
+        },
+        nextCursor: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+    },
+  },
+};
+
+const assetItem = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'mint',
+    'collectionMint',
+    'collectionVerified',
+    'standard',
+    'tokenProgram',
+    'metadataJson',
+    'owner',
+    'ownerSlot',
+    'capability',
+    'allowlisted',
+    'updatedAt',
+  ],
+  properties: {
+    mint: solanaAddress,
+    collectionMint: { anyOf: [solanaAddress, { type: 'null' }] },
+    collectionVerified: { type: 'boolean' },
+    standard: { type: 'string', minLength: 1 },
+    tokenProgram: solanaAddress,
+    metadataJson: {},
+    owner: { anyOf: [solanaAddress, { type: 'null' }] },
+    ownerSlot: { anyOf: [u64String, { type: 'null' }] },
+    capability: { type: 'string', minLength: 1 },
+    allowlisted: { type: 'boolean' },
+    updatedAt: { type: 'string' },
+  },
+} as const;
+
+export const LIST_ASSETS_ROUTE_SCHEMA: FastifySchema = {
+  querystring: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['owner'],
+    properties: {
+      owner: solanaAddress,
+      allowlisted: { enum: ['true', 'false'] },
+      cursor: { type: 'string', minLength: 1, maxLength: 1024 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    },
+  },
+  response: {
+    200: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items', 'nextCursor'],
+      properties: {
+        items: { type: 'array', items: assetItem },
+        nextCursor: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+    },
+  },
+};
+
+const preferenceResponse = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['owner', 'mint', 'acceptingOffers', 'updatedAt'],
+  properties: {
+    owner: solanaAddress,
+    mint: solanaAddress,
+    acceptingOffers: { type: 'boolean' },
+    updatedAt: { type: 'string' },
+  },
+} as const;
+
+export const PUT_ASSET_PREFERENCE_ROUTE_SCHEMA: FastifySchema = {
+  params: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['mint'],
+    properties: { mint: solanaAddress },
+  },
+  body: {
+    type: 'object',
+    additionalProperties: false,
+    required: [...signedIntentRequired, 'mint', 'acceptingOffers'],
+    properties: {
+      ...signedIntentCommonProperties,
+      action: { const: 'asset_preference' },
+      mint: solanaAddress,
+      acceptingOffers: { type: 'boolean' },
+    },
+  },
+  response: { 200: preferenceResponse, 201: preferenceResponse },
+};
+
+export const LIST_ASSET_PREFERENCES_ROUTE_SCHEMA: FastifySchema = {
+  querystring: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['address'],
+    properties: { address: solanaAddress },
+  },
+  response: {
+    200: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items'],
+      properties: { items: { type: 'array', items: preferenceResponse } },
+    },
+  },
+};

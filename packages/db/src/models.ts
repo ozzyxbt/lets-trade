@@ -82,16 +82,112 @@ export type OfferPage = {
   readonly nextCursor: OfferCursor | null;
 };
 
+export type ListInboxQuery = {
+  readonly address: string;
+  readonly cursor?: OfferCursor;
+  readonly limit: number;
+};
+
+export type StoredAsset = {
+  readonly mint: string;
+  readonly collectionMint: string | null;
+  readonly collectionVerified: boolean;
+  readonly standard: string;
+  readonly tokenProgram: string;
+  readonly metadataJson: unknown | null;
+  readonly owner: string | null;
+  readonly ownerSlot: string | null;
+  readonly capability: string;
+  readonly allowlisted: boolean;
+  readonly updatedAt: string;
+};
+
+export type AssetCursor = { readonly updatedAt: string; readonly mint: string };
+
+export type ListAssetsQuery = {
+  readonly owner: string;
+  readonly allowlisted?: boolean;
+  readonly cursor?: AssetCursor;
+  readonly limit: number;
+};
+
+export type AssetPage = {
+  readonly items: readonly StoredAsset[];
+  readonly nextCursor: AssetCursor | null;
+};
+
+export type StoredAssetPreference = {
+  readonly owner: string;
+  readonly mint: string;
+  readonly acceptingOffers: boolean;
+  readonly signature: string;
+  readonly intentNonce: string;
+  readonly issuedAtUnix: string;
+  readonly expiresAtUnix: string;
+  readonly updatedAt: string;
+};
+
+export type SignedIntentReplay = {
+  readonly action: 'cancel_observation' | 'offer_attempt' | 'asset_preference';
+  readonly signer: string;
+  readonly nonce: string;
+  readonly requestHash: string;
+  readonly expiresAt: string;
+};
+
+export type NewCancelObservation = {
+  readonly offerHash: string;
+  readonly maker: string;
+  readonly txSignature: string;
+  readonly signature: string;
+  readonly intentNonce: string;
+  readonly issuedAtUnix: string;
+  readonly expiresAtUnix: string;
+};
+
+export type StoredCancelObservation = NewCancelObservation & { readonly createdAt: string };
+
+export type OfferAttemptState = 'client_submitted' | 'client_failed';
+
+export type NewOfferAttempt = {
+  readonly id: string;
+  readonly offerHash: string;
+  readonly observer: string;
+  readonly txSignature: string;
+  readonly state: OfferAttemptState;
+  readonly errorCode: string | null;
+  readonly signature: string;
+  readonly intentNonce: string;
+  readonly issuedAtUnix: string;
+  readonly expiresAtUnix: string;
+};
+
+export type StoredOfferAttempt = NewOfferAttempt & {
+  readonly slot: string | null;
+  readonly commitment: ChainCommitment | null;
+  readonly createdAt: string;
+};
+
+export type NewAssetPreference = Omit<StoredAssetPreference, 'updatedAt'>;
+
+export type SignedWriteResult<T> = { readonly value: T; readonly replayed: boolean };
+
 export type CreateOfferIdempotency = {
   readonly scope: string;
   readonly key: string;
   readonly requestHash: string;
   readonly expiresAt: string;
+  readonly validationCheckedAt?: string;
 };
 
 export type CreateOfferResult = {
   readonly offer: StoredOffer;
   readonly replayed: boolean;
+  readonly validationCheckedAt: string;
+};
+
+export type CreateOfferReplayBinding = CreateOfferIdempotency & {
+  readonly offerHash: string;
 };
 
 export type ChainCursor = {

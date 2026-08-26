@@ -1,5 +1,5 @@
 import { decodeCanonicalOffer, hashCanonicalOffer, sha256 } from '@desk/domain';
-import { ComputeBudgetProgram, SystemProgram } from '@solana/web3.js';
+import { ComputeBudgetProgram, SystemProgram, TransactionInstruction } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
 import { SETTLEMENT_INSTRUCTION_DISCRIMINATORS } from './anchor.js';
@@ -220,6 +220,23 @@ describe('Anchor instruction builders', () => {
       Ed25519Program.programId.toBase58(),
       PROGRAM.toBase58(),
     ]);
+    const malformedAta = new TransactionInstruction({
+      programId: ata.programId,
+      keys: ata.keys,
+      data: Buffer.from([2]),
+    });
+    await expect(
+      assertAtomicFillInstructionSequence(
+        [instructions[0]!, malformedAta, instructions[2]!, instructions[3]!],
+        { programId: PROGRAM, canonicalOffer, makerSignature: SIGNATURE },
+      ),
+    ).rejects.toMatchObject({ code: 'WRONG_ACCOUNTS' });
+    await expect(
+      assertAtomicFillInstructionSequence(
+        [instructions[0]!, instructions[0]!, instructions[2]!, instructions[3]!],
+        { programId: PROGRAM, canonicalOffer, makerSignature: SIGNATURE },
+      ),
+    ).rejects.toMatchObject({ code: 'WRONG_INSTRUCTION_ORDER' });
 
     await expect(
       buildAtomicFillInstructionSequence({

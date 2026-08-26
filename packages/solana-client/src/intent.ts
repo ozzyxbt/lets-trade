@@ -217,7 +217,7 @@ export type ReviewedUnsignedTransaction = Readonly<{
 }>;
 
 /**
- * Final pre-bridge gate for unsigned wallet-bound bytes. The decoded wire
+ * Final pre-signing gate for unsigned wallet-bound bytes. The decoded wire
  * transaction must exactly equal the locally reviewed instruction objects.
  */
 export function validateUnsignedReviewedTransaction(
@@ -240,13 +240,13 @@ export function validateUnsignedReviewedTransaction(
   if (decoded.signatures.some((signature) => signature.some((byte) => byte !== 0))) {
     throw new SolanaClientError(
       'INTENT_MISMATCH',
-      'Expected an unsigned transaction before the wallet bridge.',
+      'Expected an unsigned transaction before reviewed wallet signing.',
     );
   }
   return decoded;
 }
 
-/** Exact pre-bridge validation plus V1's compute → ATA → Ed25519 → fill rule. */
+/** Exact pre-signing validation plus V1's compute → ATA → Ed25519 → fill rule. */
 export async function validateUnsignedAtomicFillTransaction(
   serializedUnsignedTransaction: Uint8Array,
   reviewed: ReviewedUnsignedTransaction &

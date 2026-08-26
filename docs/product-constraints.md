@@ -2,7 +2,7 @@
 
 Status: **Provisional**
 
-Last reviewed: 2026-08-24
+Last reviewed: 2026-08-26
 
 ## Source status
 
@@ -69,7 +69,7 @@ The allowlist is enforced on-chain using a verified collection entry or an exact
 - A mint detected from a page is not economic authority. It must pass exact adapter evidence, public-key parsing, RPC existence, and allowlist/capability checks.
 - The side panel constructs economic intent from canonical API/RPC records, not arbitrary DOM text.
 - The backend discovers and projects offers; it does not custody funds, hold user signing keys, sign settlements, or determine on-chain validity.
-- The injected wallet bridge exposes only the minimum wallet methods. Every message is bound to the page origin, `event.source`, a per-navigation random channel, a request identifier, a schema, and a deadline.
+- No persistent page-world wallet command bridge is installed. The MAIN-world route watcher emits untrusted navigation signals only; wallet discovery, connection, and signing remain disabled until a reviewed one-shot invocation design is implemented and malicious-page tests pass.
 - A serialized transaction is decoded and compared with the expected program, instructions, accounts, assets, and amounts before a wallet prompt.
 - Admin and upgrade authorities are separate from extension and API runtime credentials.
 
@@ -86,7 +86,7 @@ Localnet and devnet are required targets. Mainnet deployment is outside this MVP
 
 The system includes:
 
-- the MV3 extension and wallet bridge;
+- the MV3 extension route watcher, read-only panel, and fail-closed transaction review gate;
 - browser-safe canonical domain code;
 - the Anchor settlement program and client transaction builders;
 - a Fastify discovery API, PostgreSQL storage, and an indexer/reconciler;
@@ -138,6 +138,7 @@ These are evidence gaps, not permission to invent defaults:
 4. Confirm whether to keep the provisional safe local/devnet default—an unmistakably labeled “Test USDC”—or use actual Circle devnet USDC after its mint is independently verified. This remains a user/source-spec choice, not a silent deployment fact.
 5. Record program ID, genesis hash, USDC mint, deploy slot, and admin/upgrade authority only after an actual deployment and verification.
 6. Define the organization-specific authority owner, incident contacts, RPC provider, finality policy, retention policy, and privacy/legal review owners.
+7. Resolve the brief's internal offer-shape conflict: its top-level success text requires `1..N` give NFTs, while its detailed invariant and golden-vector requirement permit zero give NFTs when positive USDC is present. The current encoder/program allow the USDC-only form, while the provisional normative text above requires at least one NFT; economic activation remains blocked until one rule is selected and applied consistently.
 
 ## Related decisions
 
@@ -150,3 +151,4 @@ These are evidence gaps, not permission to invent defaults:
 - [A7: off-chain note](./adr/A7-offchain-offer-note.md)
 - [A8: owner-bound open offers](./adr/A8-owner-bound-open-offers.md)
 - [A9: on-chain expiry clock](./adr/A9-onchain-expiry-clock.md)
+- [A10: compact signature and reviewed v0/ALT](./adr/A10-compact-signature-v0-alt.md)

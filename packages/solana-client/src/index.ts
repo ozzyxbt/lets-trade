@@ -1,4 +1,5 @@
 export * from './anchor.js';
+export * from './alt.js';
 export * from './constants.js';
 export * from './ed25519.js';
 export * from './errors.js';

@@ -8,20 +8,34 @@ import type { OfferChainValidator } from './chain-validator.js';
 import type { ApiRuntimeConfig } from './config.js';
 import { publicProtocolConfig } from './config.js';
 import { ApiError, invalidRequest } from './errors.js';
+import { LifecycleService } from './lifecycle-service.js';
 import { OfferService } from './offer-service.js';
 import { FixedWindowRateLimiter } from './rate-limit.js';
 import {
   CONFIG_ROUTE_SCHEMA,
+  CANCEL_OBSERVATION_ROUTE_SCHEMA,
   CREATE_OFFER_ROUTE_SCHEMA,
   HEALTH_ROUTE_SCHEMA,
   LIST_OFFERS_ROUTE_SCHEMA,
+  INBOX_ROUTE_SCHEMA,
+  LIST_ASSETS_ROUTE_SCHEMA,
+  LIST_ASSET_PREFERENCES_ROUTE_SCHEMA,
   OFFER_DETAIL_ROUTE_SCHEMA,
+  OFFER_ATTEMPT_ROUTE_SCHEMA,
+  PUT_ASSET_PREFERENCE_ROUTE_SCHEMA,
   READY_ROUTE_SCHEMA,
 } from './route-schemas.js';
 import {
+  AssetPreferenceRequestSchema,
+  AssetPreferencesQuerySchema,
+  CancelObservationRequestSchema,
   CreateOfferRequestSchema,
+  InboxQuerySchema,
+  ListAssetsQuerySchema,
   ListOffersQuerySchema,
+  MintParameterSchema,
   OfferHashParameterSchema,
+  OfferAttemptRequestSchema,
 } from './schemas.js';
 
 export type BuildApiServerOptions = {
@@ -99,6 +113,7 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
                 'req.headers.authorization',
                 'req.body.canonicalBytesBase64',
                 'req.body.makerSignatureBase58',
+                'req.body.signatureBase58',
               ],
               censor: '[REDACTED]',
             },
@@ -130,7 +145,21 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
     windowMs: 60 * 60 * 1000,
     ...limiterClock,
   });
-  const readRateLimiter = new FixedWindowRateLimiter({ limit: 300, windowMs: 60 * 1000 });
+  const readRateLimiter = new FixedWindowRateLimiter({
+    limit: 300,
+    windowMs: 60 * 1000,
+    ...limiterClock,
+  });
+  const signedWriteIpRateLimiter = new FixedWindowRateLimiter({
+    limit: 120,
+    windowMs: 60 * 60 * 1000,
+    ...limiterClock,
+  });
+  const signedWriteSignerRateLimiter = new FixedWindowRateLimiter({
+    limit: 60,
+    windowMs: 60 * 60 * 1000,
+    ...limiterClock,
+  });
   const offerService = new OfferService({
     repository: options.repository,
     validator: options.validator,
@@ -140,6 +169,12 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
       asset: offerAssetRateLimiter,
       makerAsset: offerMakerAssetRateLimiter,
     },
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+  const lifecycleService = new LifecycleService({
+    repository: options.repository,
+    config: options.config,
+    signerRateLimiter: signedWriteSignerRateLimiter,
     ...(options.now === undefined ? {} : { now: options.now }),
   });
 
@@ -161,7 +196,7 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
       }
       reply.header('access-control-allow-origin', origin);
       reply.header('vary', 'Origin');
-      reply.header('access-control-allow-methods', 'GET,POST,OPTIONS');
+      reply.header('access-control-allow-methods', 'GET,POST,PUT,OPTIONS');
       reply.header('access-control-allow-headers', 'content-type');
       reply.header('access-control-max-age', '600');
     }
@@ -215,11 +250,85 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
     return offerService.detail(offerHash);
   });
 
+  server.get('/v1/inbox', { schema: INBOX_ROUTE_SCHEMA }, async (request) => {
+    readRateLimiter.consume(`inbox:list\u0000${request.ip}`);
+    const query = InboxQuerySchema.parse(request.query);
+    return lifecycleService.listInbox({
+      address: query.address,
+      limit: query.limit,
+      ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+    });
+  });
+
+  server.get('/v1/assets', { schema: LIST_ASSETS_ROUTE_SCHEMA }, async (request) => {
+    readRateLimiter.consume(`assets:list\u0000${request.ip}`);
+    const query = ListAssetsQuerySchema.parse(request.query);
+    return lifecycleService.listAssets({
+      owner: query.owner,
+      limit: query.limit,
+      ...(query.allowlisted === undefined ? {} : { allowlisted: query.allowlisted }),
+      ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+    });
+  });
+
+  server.get(
+    '/v1/assets/preferences',
+    { schema: LIST_ASSET_PREFERENCES_ROUTE_SCHEMA },
+    async (request) => {
+      readRateLimiter.consume(`assets:preferences\u0000${request.ip}`);
+      const { address } = AssetPreferencesQuerySchema.parse(request.query);
+      return lifecycleService.listPreferences(address);
+    },
+  );
+
   server.post('/v1/offers', { schema: CREATE_OFFER_ROUTE_SCHEMA }, async (request, reply) => {
+    // Cheap ingress quota runs before canonical parsing and Ed25519 verification.
     offerIpRateLimiter.consume(`offers:ip\u0000${request.ip}`);
     const result = await offerService.create(CreateOfferRequestSchema.parse(request.body));
     return reply.status(result.replayed ? 200 : 201).send(result.body);
   });
+
+  server.post(
+    '/v1/offers/:offerHash/cancel-observation',
+    { schema: CANCEL_OBSERVATION_ROUTE_SCHEMA },
+    async (request, reply) => {
+      signedWriteIpRateLimiter.consume(`signed-write:ip\u0000${request.ip}`);
+      const { offerHash } = OfferHashParameterSchema.parse(request.params);
+      const result = await lifecycleService.cancelObservation(
+        offerHash,
+        CancelObservationRequestSchema.parse(request.body),
+      );
+      return reply.status(result.replayed ? 200 : 202).send(result.body);
+    },
+  );
+
+  server.post(
+    '/v1/offers/:offerHash/attempts',
+    { schema: OFFER_ATTEMPT_ROUTE_SCHEMA },
+    async (request, reply) => {
+      signedWriteIpRateLimiter.consume(`signed-write:ip\u0000${request.ip}`);
+      const { offerHash } = OfferHashParameterSchema.parse(request.params);
+      const result = await lifecycleService.recordAttempt(
+        offerHash,
+        OfferAttemptRequestSchema.parse(request.body),
+      );
+      return reply.status(result.replayed ? 200 : 202).send(result.body);
+    },
+  );
+
+  server.put(
+    '/v1/assets/:mint/preferences',
+    { schema: PUT_ASSET_PREFERENCE_ROUTE_SCHEMA },
+    async (request, reply) => {
+      signedWriteIpRateLimiter.consume(`signed-write:ip\u0000${request.ip}`);
+      const { mint } = MintParameterSchema.parse(request.params);
+      const result = await lifecycleService.setPreference(
+        mint,
+        AssetPreferenceRequestSchema.parse(request.body),
+      );
+      return reply.status(result.replayed ? 200 : 201).send(result.body);
+    },
+  );
 
   server.setNotFoundHandler((request, reply) => {
     const error = new ApiError({

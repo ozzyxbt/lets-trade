@@ -17,6 +17,20 @@ jobs:
     name: JavaScript quality gates
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.11-alpine3.24
+        env:
+          POSTGRES_DB: desk_test
+          POSTGRES_USER: desk
+          POSTGRES_PASSWORD: desk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U desk -d desk_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -36,6 +50,17 @@ jobs:
 
       - name: Install exact dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Apply migrations to disposable PostgreSQL
+        env:
+          DATABASE_URL: postgresql://desk:desk@127.0.0.1:5432/desk_test
+        run: pnpm db:migrate
+
+      - name: Exercise real PostgreSQL repository
+        env:
+          DESK_RUN_POSTGRES_TESTS: '1'
+          TEST_DATABASE_URL: postgresql://desk:desk@127.0.0.1:5432/desk_test
+        run: pnpm --filter @desk/db test
 
       - name: Check formatting
         run: pnpm format:check
@@ -87,6 +112,9 @@ jobs:
 
       - name: Install exact dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Build extension workspace dependencies
+        run: pnpm exec turbo run build --filter=@desk/extension
 
       - name: Install pinned Chrome for Testing runtime
         run: pnpm exec playwright install --with-deps chromium

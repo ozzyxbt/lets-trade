@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { DeskRepository, StoredOffer } from '@desk/db';
-import { IdempotencyConflictError } from '@desk/db';
+import { IdempotencyConflictError, OfferReplayConflictError } from '@desk/db';
 import {
   CanonicalOfferPolicyError,
   base64ToBytes,
@@ -233,9 +233,40 @@ export class OfferService {
     }
     assertSourceAccountShape(offer, request);
 
-    // The route independently limits the client IP before this point. These
-    // post-signature dimensions prevent one maker or one target asset from
-    // evading policy by rotating the other field.
+    const offerHash = canonicalOfferHash(canonicalBytes);
+    const requestHash = canonicalRequestFingerprint(request, canonicalBytes, signature);
+    const idempotencyScope = `offers:${offer.maker}`;
+    const replayCheckedAt = this.#now();
+    const replayExpiresAt = new Date(
+      replayCheckedAt.getTime() + this.#config.idempotencyTtlSeconds * 1000,
+    ).toISOString();
+    try {
+      const replay = await this.#repository.bindCreateOfferReplay({
+        scope: idempotencyScope,
+        key: request.idempotencyKey,
+        requestHash,
+        offerHash,
+        expiresAt: replayExpiresAt,
+      });
+      if (replay !== null) {
+        return {
+          replayed: true,
+          body: {
+            offerHash: replay.offer.offerHash,
+            status: replay.offer.status,
+            validity: { chain: 'valid' as const, checkedAt: replay.validationCheckedAt },
+            createdAt: replay.offer.createdAt,
+          },
+        };
+      }
+    } catch (error) {
+      if (error instanceof IdempotencyConflictError) this.#idempotencyConflict();
+      if (error instanceof OfferReplayConflictError) this.#offerReplayConflict();
+      throw error;
+    }
+
+    // Only a new, authenticated fingerprint consumes mutation quotas. Exact
+    // retries return above without mutable chain validation or quota changes.
     this.#rateLimiters.maker.consume(`offers:maker\u0000${offer.maker}`);
     this.#rateLimiters.asset.consume(`offers:asset\u0000${offer.get[0].mint}`);
     this.#rateLimiters.makerAsset.consume(
@@ -285,8 +316,6 @@ export class OfferService {
       });
     }
 
-    const offerHash = canonicalOfferHash(canonicalBytes);
-    const requestHash = canonicalRequestFingerprint(request, canonicalBytes, signature);
     const giveNfts = offer.give.filter((leg) => leg.type === 'nft');
     const sourceByMint = new Map(
       request.sourceAccounts.giveNfts.map((source) => [source.mint, source.tokenAccount]),
@@ -301,6 +330,9 @@ export class OfferService {
     }
 
     const now = this.#now();
+    const idempotencyExpiresAt = new Date(
+      now.getTime() + this.#config.idempotencyTtlSeconds * 1000,
+    ).toISOString();
     try {
       const created = await this.#repository.createOffer(
         {
@@ -346,12 +378,11 @@ export class OfferService {
           updatedAt: now.toISOString(),
         },
         {
-          scope: `offers:${offer.maker}`,
+          scope: idempotencyScope,
           key: request.idempotencyKey,
           requestHash,
-          expiresAt: new Date(
-            now.getTime() + this.#config.idempotencyTtlSeconds * 1000,
-          ).toISOString(),
+          expiresAt: idempotencyExpiresAt,
+          validationCheckedAt: chainValidation.checkedAt,
         },
       );
       return {
@@ -359,20 +390,31 @@ export class OfferService {
         body: {
           offerHash: created.offer.offerHash,
           status: created.offer.status,
-          validity: { chain: 'valid' as const, checkedAt: chainValidation.checkedAt },
+          validity: { chain: 'valid' as const, checkedAt: created.validationCheckedAt },
           createdAt: created.offer.createdAt,
         },
       };
     } catch (error) {
-      if (error instanceof IdempotencyConflictError) {
-        throw new ApiError({
-          code: 'IDEMPOTENCY_KEY_REUSED',
-          message: 'The idempotency key was already used for a different request.',
-          statusCode: 409,
-        });
-      }
+      if (error instanceof IdempotencyConflictError) this.#idempotencyConflict();
+      if (error instanceof OfferReplayConflictError) this.#offerReplayConflict();
       throw error;
     }
+  }
+
+  #idempotencyConflict(): never {
+    throw new ApiError({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+      message: 'The idempotency key was already used for a different request.',
+      statusCode: 409,
+    });
+  }
+
+  #offerReplayConflict(): never {
+    throw new ApiError({
+      code: 'OFFER_REPLAY_MISMATCH',
+      message: 'The stored offer hash is bound to different source or presentation data.',
+      statusCode: 409,
+    });
   }
 
   public async list(query: {

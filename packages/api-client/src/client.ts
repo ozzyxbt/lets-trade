@@ -3,17 +3,29 @@ import { SolanaAddressSchema } from '@desk/domain';
 
 import {
   ApiErrorEnvelopeSchema,
+  AssetListResponseSchema,
+  AssetPreferenceRequestSchema,
+  AssetPreferenceResponseSchema,
+  AssetPreferencesResponseSchema,
+  CancelObservationRequestSchema,
+  CancelObservationResponseSchema,
   CreateOfferRequestSchema,
   CreateOfferResponseSchema,
   HealthResponseSchema,
+  InboxResponseSchema,
   OfferDetailResponseSchema,
   OfferHashSchema,
   OfferListResponseSchema,
+  OfferAttemptRequestSchema,
+  OfferAttemptResponseSchema,
   OfferStatusSchema,
   ProtocolConfigResponseSchema,
   ReadyResponseSchema,
   type ApiErrorEnvelope,
   type CreateOfferRequest,
+  type AssetPreferenceRequest,
+  type CancelObservationRequest,
+  type OfferAttemptRequest,
 } from './schemas.js';
 
 export class DeskApiError extends Error {
@@ -130,6 +142,119 @@ export class DeskApiClient {
       body: JSON.stringify(body),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
+  }
+
+  public listInbox(
+    input: { readonly address: string; readonly cursor?: string; readonly limit?: number },
+    options: RequestOptions = {},
+  ) {
+    const query = z
+      .object({
+        address: SolanaAddressSchema,
+        cursor: z.string().min(1).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      })
+      .strict()
+      .parse(input);
+    const parameters = new URLSearchParams({ address: query.address });
+    if (query.cursor !== undefined) parameters.set('cursor', query.cursor);
+    if (query.limit !== undefined) parameters.set('limit', query.limit.toString());
+    return this.#request(`v1/inbox?${parameters.toString()}`, InboxResponseSchema, {
+      method: 'GET',
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  }
+
+  public recordCancelObservation(
+    offerHash: string,
+    input: CancelObservationRequest,
+    options: RequestOptions = {},
+  ) {
+    const parsedHash = OfferHashSchema.parse(offerHash);
+    const body = CancelObservationRequestSchema.parse(input);
+    return this.#request(
+      `v1/offers/${parsedHash}/cancel-observation`,
+      CancelObservationResponseSchema,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
+    );
+  }
+
+  public recordOfferAttempt(
+    offerHash: string,
+    input: OfferAttemptRequest,
+    options: RequestOptions = {},
+  ) {
+    const parsedHash = OfferHashSchema.parse(offerHash);
+    const body = OfferAttemptRequestSchema.parse(input);
+    return this.#request(`v1/offers/${parsedHash}/attempts`, OfferAttemptResponseSchema, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  }
+
+  public listAssets(
+    input: {
+      readonly owner: string;
+      readonly allowlisted?: boolean;
+      readonly cursor?: string;
+      readonly limit?: number;
+    },
+    options: RequestOptions = {},
+  ) {
+    const query = z
+      .object({
+        owner: SolanaAddressSchema,
+        allowlisted: z.boolean().optional(),
+        cursor: z.string().min(1).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      })
+      .strict()
+      .parse(input);
+    const parameters = new URLSearchParams({ owner: query.owner });
+    if (query.allowlisted !== undefined) {
+      parameters.set('allowlisted', query.allowlisted ? 'true' : 'false');
+    }
+    if (query.cursor !== undefined) parameters.set('cursor', query.cursor);
+    if (query.limit !== undefined) parameters.set('limit', query.limit.toString());
+    return this.#request(`v1/assets?${parameters.toString()}`, AssetListResponseSchema, {
+      method: 'GET',
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  }
+
+  public setAssetPreference(
+    mint: string,
+    input: AssetPreferenceRequest,
+    options: RequestOptions = {},
+  ) {
+    const parsedMint = SolanaAddressSchema.parse(mint);
+    const body = AssetPreferenceRequestSchema.parse(input);
+    return this.#request(`v1/assets/${parsedMint}/preferences`, AssetPreferenceResponseSchema, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  }
+
+  public listAssetPreferences(address: string, options: RequestOptions = {}) {
+    const parsedAddress = SolanaAddressSchema.parse(address);
+    const parameters = new URLSearchParams({ address: parsedAddress });
+    return this.#request(
+      `v1/assets/preferences?${parameters.toString()}`,
+      AssetPreferencesResponseSchema,
+      {
+        method: 'GET',
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
+    );
   }
 
   async #request<Output>(

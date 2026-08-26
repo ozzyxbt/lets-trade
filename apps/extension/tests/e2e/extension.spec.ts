@@ -88,7 +88,7 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
         installerRemoved: Reflect.get(window, '__deskInstallWalletBridgeV1') === undefined,
       })),
     )
-    .toEqual({ routeWatcher: true, walletBridge: true, installerRemoved: true });
+    .toEqual({ routeWatcher: true, walletBridge: false, installerRemoved: true });
 
   const context = await expectActiveMint(extensionControlPage, assetPage, COLLECTOR_MINT);
   expect(context).toMatchObject({
@@ -198,7 +198,7 @@ test('selects context by active tab and clears it after unsupported SPA navigati
   await collectorPage.close();
 });
 
-test('rejects wrong-channel, wrong-origin, and wrong-source bridge messages', async ({
+test('does not expose a wallet bridge even after the page learns the route channel', async ({
   extensionContext,
   extensionControlPage,
   fixturePages,
@@ -208,111 +208,101 @@ test('rejects wrong-channel, wrong-origin, and wrong-source bridge messages', as
   await page.goto(COLLECTOR_URL, { waitUntil: 'domcontentloaded' });
   await expectActiveMint(extensionControlPage, page, COLLECTOR_MINT);
 
-  const captureRequest = page.evaluate(
-    () =>
-      new Promise<string>((resolveCapture, rejectCapture) => {
-        const timeout = setTimeout(() => {
-          window.removeEventListener('message', listener);
-          rejectCapture(new Error('Did not observe the extension wallet request'));
-        }, 5_000);
-        const listener = (event: MessageEvent<unknown>) => {
-          const candidate = event.data as {
-            protocol?: unknown;
-            method?: unknown;
-            ok?: unknown;
-            channelId?: unknown;
-          };
-          if (
-            event.source !== window ||
-            event.origin !== location.origin ||
-            candidate?.protocol !== 'desk-wallet-bridge' ||
-            candidate.method !== 'discoverWallets' ||
-            candidate.ok !== undefined ||
-            typeof candidate.channelId !== 'string'
-          ) {
-            return;
-          }
-          clearTimeout(timeout);
-          window.removeEventListener('message', listener);
-          resolveCapture(candidate.channelId);
-        };
-        window.addEventListener('message', listener);
-      }),
-  );
-  const discovery = extensionControlPage.evaluate(async () => {
-    const runtime = (
-      globalThis as unknown as {
-        chrome: { runtime: { sendMessage(message: unknown): Promise<unknown> } };
-      }
-    ).chrome.runtime;
-    return await runtime.sendMessage({
-      type: 'WALLET_COMMAND',
-      method: 'discoverWallets',
-      payload: {},
-      timeoutMs: 5_000,
-    });
-  });
-  const [channelId, discoveryResponse] = await Promise.all([captureRequest, discovery]);
-  expect(discoveryResponse).toMatchObject({
-    protocol: 'desk-wallet-bridge',
-    method: 'discoverWallets',
-    ok: true,
-    result: { wallets: expect.any(Array) },
-  });
-
-  const probe = async (mode: 'wrong-channel' | 'wrong-origin' | 'wrong-source') =>
-    page.evaluate(
-      async ({ activeChannel, probeMode }) => {
-        const requestId = crypto.randomUUID();
-        const request = {
-          protocol: 'desk-wallet-bridge',
-          version: 1,
-          channelId: probeMode === 'wrong-channel' ? '00'.repeat(32) : activeChannel,
-          requestId,
-          method: 'discoverWallets',
-          payload: {},
-          expiresAtMs: Date.now() + 5_000,
-        };
-        return await new Promise<unknown>((resolveProbe) => {
-          let frame: HTMLIFrameElement | null = null;
-          const listener = (event: MessageEvent<unknown>) => {
-            const response = event.data as { requestId?: unknown; ok?: unknown };
-            if (response?.requestId !== requestId || typeof response.ok !== 'boolean') return;
-            window.removeEventListener('message', listener);
-            frame?.remove();
-            resolveProbe(response);
-          };
-          window.addEventListener('message', listener);
-
-          if (probeMode === 'wrong-origin') {
-            window.dispatchEvent(
-              new MessageEvent('message', {
-                data: request,
-                origin: 'https://malicious.invalid',
-                source: window,
-              }),
-            );
-          } else if (probeMode === 'wrong-source') {
-            frame = document.createElement('iframe');
-            frame.srcdoc = `<script>parent.postMessage(${JSON.stringify(request)}, '*');</script>`;
-            document.body.append(frame);
-          } else {
-            window.postMessage(request, location.origin);
-          }
-
-          setTimeout(() => {
-            window.removeEventListener('message', listener);
-            frame?.remove();
-            resolveProbe(null);
-          }, 400);
-        });
+  const leakedChannelSigningProbe = await page.evaluate(async () => {
+    const host = window as unknown as Window & {
+      solana?: {
+        isPhantom: boolean;
+        publicKey: { toString(): string };
+        connect(): Promise<void>;
+        signMessage(): Promise<{ signature: Uint8Array }>;
+      };
+    };
+    let signingCalls = 0;
+    host.solana = {
+      isPhantom: true,
+      publicKey: {
+        toString: () => '49DHPHUUkpUkUcsF7CgTTnfJjabQgGzPzZke54vXC197',
       },
-      { activeChannel: channelId, probeMode: mode },
-    );
+      connect: async () => undefined,
+      signMessage: async () => {
+        signingCalls += 1;
+        return { signature: new Uint8Array(64).fill(7) };
+      },
+    };
 
-  await expect(probe('wrong-channel')).resolves.toBeNull();
-  await expect(probe('wrong-origin')).resolves.toBeNull();
-  await expect(probe('wrong-source')).resolves.toBeNull();
+    const activeChannel = await new Promise<string>((resolveChannel, rejectChannel) => {
+      const timeout = setTimeout(() => {
+        window.removeEventListener('message', listener);
+        rejectChannel(new Error('Did not observe the route-watcher channel'));
+      }, 5_000);
+      const listener = (event: MessageEvent<unknown>) => {
+        const candidate = event.data as { protocol?: unknown; channelId?: unknown };
+        if (
+          event.source !== window ||
+          event.origin !== location.origin ||
+          candidate?.protocol !== 'desk-route-watcher' ||
+          typeof candidate.channelId !== 'string'
+        ) {
+          return;
+        }
+        clearTimeout(timeout);
+        window.removeEventListener('message', listener);
+        resolveChannel(candidate.channelId);
+      };
+      window.addEventListener('message', listener);
+      // Trigger the observable route-watcher signal without changing the reviewed route.
+      history.replaceState({}, '', location.href);
+    });
+
+    const requestId = crypto.randomUUID();
+    const request = {
+      protocol: 'desk-wallet-bridge',
+      version: 1,
+      channelId: activeChannel,
+      requestId,
+      method: 'signMessage',
+      payload: {
+        walletId: 'legacy:phantom',
+        address: host.solana.publicKey.toString(),
+        messageBase64: 'REVTS19PRkZFUg==',
+      },
+      expiresAtMs: Date.now() + 5_000,
+    };
+    const response = await new Promise<unknown>((resolveProbe) => {
+      const listener = (event: MessageEvent<unknown>) => {
+        const candidate = event.data as { requestId?: unknown; ok?: unknown };
+        if (candidate?.requestId !== requestId || typeof candidate.ok !== 'boolean') return;
+        window.removeEventListener('message', listener);
+        resolveProbe(candidate);
+      };
+      window.addEventListener('message', listener);
+      window.postMessage(request, location.origin);
+      setTimeout(() => {
+        window.removeEventListener('message', listener);
+        resolveProbe(null);
+      }, 400);
+    });
+    return {
+      response,
+      signingCalls,
+      bridgeStatePresent: Reflect.get(window, '__deskWalletBridgeStateV1') !== undefined,
+      bridgeInstallerPresent: Reflect.get(window, '__deskInstallWalletBridgeV1') !== undefined,
+    };
+  });
+  expect(leakedChannelSigningProbe).toEqual({
+    response: null,
+    signingCalls: 0,
+    bridgeStatePresent: false,
+    bridgeInstallerPresent: false,
+  });
+
+  const panel = await extensionContext.newPage();
+  const extensionId = new URL(extensionControlPage.url()).host;
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await page.bringToFront();
+  await expect(panel.getByRole('button', { name: 'Wallet unavailable' })).toBeDisabled();
+  await expect(panel.getByText('Read only')).toBeVisible();
+  await panel.close();
 
   await page.close();
 });

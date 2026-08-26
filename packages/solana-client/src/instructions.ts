@@ -7,6 +7,7 @@ import {
   type CanonicalOfferInput,
 } from '@desk/domain';
 import {
+  ComputeBudgetInstruction,
   SystemProgram,
   TransactionInstruction,
   SYSVAR_CLOCK_PUBKEY,
@@ -605,6 +606,7 @@ export async function assertAtomicFillInstructionSequence(
   }
 
   let sawAta = false;
+  const computeKinds = new Set<string>();
   for (let index = 0; index < ed25519Index; index += 1) {
     const instruction = instructions[index]!;
     if (instruction.programId.equals(ComputeBudgetProgram.programId)) {
@@ -614,6 +616,29 @@ export async function assertAtomicFillInstructionSequence(
           'Compute-budget instructions must precede ATA instructions.',
         );
       }
+      let kind: string;
+      try {
+        kind = ComputeBudgetInstruction.decodeInstructionType(instruction);
+      } catch (cause) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Compute-budget instruction is malformed.',
+          cause,
+        );
+      }
+      if (kind !== 'SetComputeUnitLimit' && kind !== 'SetComputeUnitPrice') {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Only compute-unit limit and price instructions are valid for fills.',
+        );
+      }
+      if (computeKinds.has(kind)) {
+        throw new SolanaClientError(
+          'WRONG_INSTRUCTION_ORDER',
+          'Fill transaction contains a duplicate compute-budget setting.',
+        );
+      }
+      computeKinds.add(kind);
     } else if (instruction.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)) {
       sawAta = true;
     } else {
@@ -645,6 +670,68 @@ export async function assertAtomicFillInstructionSequence(
       'INVALID_SIGNATURE',
       'Offer signature envelope hash does not match the canonical offer hash.',
     );
+  }
+
+  const giveNftCount = canonical.give.filter((leg) => leg.type === 'nft').length;
+  const hasUsdc = canonical.give.some((leg) => leg.type === 'spl_token');
+  const expectedFillAccountCount = 11 + (1 + giveNftCount) * 5 + (hasUsdc ? 3 : 0);
+  if (fill.keys.length !== expectedFillAccountCount) {
+    throw new SolanaClientError(
+      'WRONG_ACCOUNTS',
+      'fill_offer account count does not match the canonical basket.',
+    );
+  }
+  const taker = fill.keys[1]!;
+  const validDestinations = new Set<string>([fill.keys[12]!.pubkey.toBase58()]);
+  for (let index = 0; index < giveNftCount; index += 1) {
+    validDestinations.add(fill.keys[16 + index * 5 + 1]!.pubkey.toBase58());
+  }
+  if (hasUsdc) validDestinations.add(fill.keys[16 + giveNftCount * 5 + 1]!.pubkey.toBase58());
+
+  const seenAtas = new Set<string>();
+  for (let index = 0; index < ed25519Index; index += 1) {
+    const instruction = instructions[index]!;
+    if (!instruction.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)) continue;
+    const [payer, associatedToken, owner, mint, systemProgram, tokenProgram] = instruction.keys;
+    if (
+      instruction.data.length !== 1 ||
+      instruction.data[0] !== 1 ||
+      instruction.keys.length !== 6 ||
+      payer === undefined ||
+      associatedToken === undefined ||
+      owner === undefined ||
+      mint === undefined ||
+      systemProgram === undefined ||
+      tokenProgram === undefined ||
+      !payer.pubkey.equals(taker.pubkey) ||
+      !payer.isSigner ||
+      !payer.isWritable ||
+      associatedToken.isSigner ||
+      !associatedToken.isWritable ||
+      ((owner.isSigner || owner.isWritable) && !owner.pubkey.equals(taker.pubkey)) ||
+      mint.isSigner ||
+      mint.isWritable ||
+      systemProgram.isSigner ||
+      systemProgram.isWritable ||
+      tokenProgram.isSigner ||
+      tokenProgram.isWritable ||
+      !systemProgram.pubkey.equals(SystemProgram.programId) ||
+      !tokenProgram.pubkey.equals(CLASSIC_TOKEN_PROGRAM_ID) ||
+      !associatedToken.pubkey.equals(
+        deriveAssociatedTokenAddress({ owner: owner.pubkey, mint: mint.pubkey }),
+      ) ||
+      !validDestinations.has(associatedToken.pubkey.toBase58())
+    ) {
+      throw new SolanaClientError(
+        'WRONG_ACCOUNTS',
+        'ATA prelude is not an exact idempotent create for a fill destination.',
+      );
+    }
+    const encoded = associatedToken.pubkey.toBase58();
+    if (seenAtas.has(encoded)) {
+      throw new SolanaClientError('WRONG_ACCOUNTS', 'ATA prelude contains a duplicate account.');
+    }
+    seenAtas.add(encoded);
   }
 }
 

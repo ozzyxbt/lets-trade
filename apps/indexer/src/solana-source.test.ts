@@ -75,6 +75,7 @@ function createRpcFetch(handler: RpcHandler): {
 function createBoundRpcFetch(
   handler: RpcHandler,
   finalizedHead = 100,
+  historyFloor = 0,
 ): ReturnType<typeof createRpcFetch> {
   return createRpcFetch((call) => {
     switch (call.method) {
@@ -91,6 +92,9 @@ function createBoundRpcFetch(
         };
       case 'getSlot':
         return finalizedHead;
+      case 'minimumLedgerSlot':
+      case 'getFirstAvailableBlock':
+        return historyFloor;
       default:
         return handler(call);
     }
@@ -195,6 +199,70 @@ describe('SolanaRpcFinalizedSource cursor recovery', () => {
     await expect(source(rpc.fetch, 1).fetchFinalizedEventsAfter(cursor, 2)).rejects.toThrow(
       'Finalized gap exceeds maxPagesPerPoll',
     );
+  });
+
+  it('halts bootstrap when a pruned RPC cannot prove the configured start-slot history', async () => {
+    const rpc = createBoundRpcFetch(
+      (call) => {
+        if (call.method !== 'getSignaturesForAddress') {
+          throw new Error(`Unexpected RPC method ${call.method}`);
+        }
+        return [failedSignature(signature(33), 3)];
+      },
+      3,
+      2,
+    );
+
+    await expect(
+      source(rpc.fetch).fetchFinalizedEventsAfter(
+        { stream: STREAM, lastFinalizedSlot: '0', lastSignature: null },
+        2,
+      ),
+    ).rejects.toThrow('RPC history does not retain the configured INDEXER_START_SLOT');
+  });
+
+  it('also rejects an empty bootstrap page from a pruned RPC', async () => {
+    const rpc = createBoundRpcFetch(
+      (call) => {
+        if (call.method !== 'getSignaturesForAddress') {
+          throw new Error(`Unexpected RPC method ${call.method}`);
+        }
+        return [];
+      },
+      3,
+      2,
+    );
+
+    await expect(
+      source(rpc.fetch).fetchFinalizedEventsAfter(
+        { stream: STREAM, lastFinalizedSlot: '0', lastSignature: null },
+        2,
+      ),
+    ).rejects.toThrow('RPC history does not retain the configured INDEXER_START_SLOT');
+  });
+
+  it('accepts a short bootstrap page only when the RPC retains the start-slot boundary', async () => {
+    const transactionSignature = signature(34);
+    const rpc = createBoundRpcFetch(
+      (call) => {
+        if (call.method === 'getSignaturesForAddress') {
+          return [failedSignature(transactionSignature, 3)];
+        }
+        throw new Error(`Unexpected RPC method ${call.method}`);
+      },
+      3,
+      1,
+    );
+
+    await expect(
+      source(rpc.fetch).fetchFinalizedEventsAfter(
+        { stream: STREAM, lastFinalizedSlot: '0', lastSignature: null },
+        2,
+      ),
+    ).resolves.toMatchObject({
+      transactions: [{ signature: transactionSignature, slot: '3' }],
+      nextCursor: { lastFinalizedSlot: '3', lastSignature: transactionSignature },
+    });
   });
 
   it('does not advance the repository cursor when finalized transaction logs are malformed', async () => {
