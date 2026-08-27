@@ -1,6 +1,8 @@
 import {
   getTransactionOrchestrationAction,
+  parseAddressLookupTableLifecycleState,
   parseTransactionOrchestrationState,
+  type AddressLookupTableLifecycleState,
   type TransactionOrchestrationAction,
   type TransactionOrchestrationState,
 } from '@desk/solana-client';
@@ -18,6 +20,7 @@ const WorkflowRecordSchema = z
     orchestration: z.unknown(),
     walletPromptClaim: z.unknown().nullable().optional(),
     sendClaim: z.unknown().nullable().optional(),
+    altLifecycleState: z.unknown().nullable().optional(),
     expiresAtMs: z.number().int().positive().optional(),
     documentMatches: z.boolean().optional(),
     observationOnly: z.boolean().optional(),
@@ -71,6 +74,7 @@ export type ReviewedWorkflowView = Readonly<{
   postSendObservationOnly: boolean;
   documentMatches: boolean;
   canAbandon: boolean;
+  altLifecycleState: AddressLookupTableLifecycleState | null;
 }>;
 
 export type RecoverableReviewedWorkflowView = Readonly<{
@@ -132,6 +136,10 @@ export function parseReviewedWorkflowResponse(
         (record.sendClaim !== null && record.sendClaim !== undefined) ||
         orchestration.sendAttempts > 0
       ),
+    altLifecycleState:
+      record.altLifecycleState === null || record.altLifecycleState === undefined
+        ? null
+        : parseAddressLookupTableLifecycleState(record.altLifecycleState),
   };
 }
 

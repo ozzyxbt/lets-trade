@@ -48,8 +48,17 @@ jobs:
       - name: Require committed lockfile
         run: test -f pnpm-lock.yaml
 
-      - name: Install exact dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install exact dependencies without lifecycle scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # WXT resolves the extension's workspace packages during its postinstall
+      # prepare hook. A clean runner has no package dist/ trees yet, so build
+      # those prerequisites before replaying the deferred lifecycle scripts.
+      - name: Build extension workspace prerequisites
+        run: pnpm exec turbo run build --filter=@desk/extension^...
+
+      - name: Run deferred lifecycle scripts
+        run: pnpm --recursive rebuild --pending
 
       - name: Apply migrations to disposable PostgreSQL
         env:
@@ -111,8 +120,14 @@ jobs:
           corepack enable
           corepack prepare pnpm@9.0.5 --activate
 
-      - name: Install exact dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install exact dependencies without lifecycle scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build extension workspace prerequisites
+        run: pnpm exec turbo run build --filter=@desk/extension^...
+
+      - name: Run deferred lifecycle scripts
+        run: pnpm --recursive rebuild --pending
 
       - name: Build extension workspace dependencies
         run: pnpm exec turbo run build --filter=@desk/extension
@@ -191,6 +206,9 @@ jobs:
     name: Secret scan
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Check out full history
         uses: actions/checkout@v4

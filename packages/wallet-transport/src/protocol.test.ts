@@ -1,0 +1,167 @@
+import { bytesToBase64, bytesToHex, sha256 } from '@desk/domain';
+import { describe, expect, it } from 'vitest';
+
+import {
+  createTrustedSignerRequest,
+  normalizeTrustedSignerSender,
+  parseTrustedSignerOrigin,
+  trustedSignerLaunchUrl,
+  validateTrustedSignerRequest,
+  type TrustedSignerRequestBody,
+} from './protocol.js';
+
+const extensionId = 'a'.repeat(32);
+const capability = 'A'.repeat(43);
+const address = '11111111111111111111111111111111';
+const signerOrigin = 'https://signer.desk.example';
+const nowMs = 1_800_000_000_000;
+
+async function signMessageBody(
+  overrides: Partial<TrustedSignerRequestBody> = {},
+): Promise<TrustedSignerRequestBody> {
+  const messageBase64 = bytesToBase64(new TextEncoder().encode('reviewed-message'));
+  return {
+    protocol: 'desk-trusted-wallet',
+    version: 1,
+    requestId: '123e4567-e89b-42d3-a456-426614174000',
+    capability,
+    issuedAtMs: nowMs,
+    expiresAtMs: nowMs + 60_000,
+    recoveryExpiresAtMs: nowMs + 3_600_000,
+    context: {
+      extensionId,
+      signerOrigin,
+      signerPath: '/extension-wallet/v1/',
+      marketplaceOrigin: 'https://collectorcrypt.com',
+      marketplaceRouteKey: `https://collectorcrypt.com/assets/solana/${address}`,
+      marketplaceDocumentId: 'marketplace-document-1',
+      targetMint: address,
+      chain: 'solana:devnet',
+    },
+    operation: 'signMessage',
+    expectedAddress: address,
+    reviewAction: 'wallet_confirmation',
+    messageBase64,
+    payloadDigestHex: bytesToHex(await sha256(new TextEncoder().encode('reviewed-message'))),
+    ...overrides,
+  } as TrustedSignerRequestBody;
+}
+
+describe('trusted signer origin and sender', () => {
+  it('allows exact HTTPS origins and explicit 127.0.0.1 development origins only', () => {
+    expect(parseTrustedSignerOrigin(signerOrigin)).toBe(signerOrigin);
+    expect(() => parseTrustedSignerOrigin('http://signer.desk.example')).toThrow();
+    expect(() => parseTrustedSignerOrigin('https://signer.desk.example/path')).toThrow();
+    expect(() => parseTrustedSignerOrigin('https://collectorcrypt.com')).toThrow();
+    expect(() =>
+      parseTrustedSignerOrigin('http://127.0.0.1:4173', { allowDevelopmentLoopback: true }),
+    ).not.toThrow();
+    expect(() =>
+      parseTrustedSignerOrigin('http://localhost:4173', { allowDevelopmentLoopback: true }),
+    ).toThrow();
+  });
+
+  it('puts only public extension identity and the random capability in the fragment', () => {
+    const launch = new URL(trustedSignerLaunchUrl({ signerOrigin, extensionId, capability }));
+    expect(launch.origin).toBe(signerOrigin);
+    expect(launch.pathname).toBe('/extension-wallet/v1/');
+    expect(launch.search).toBe('');
+    expect(new URLSearchParams(launch.hash.slice(1))).toEqual(
+      new URLSearchParams({ extension: extensionId, capability }),
+    );
+  });
+
+  it('binds an external message to the exact top-level Chrome document', () => {
+    const sender = {
+      origin: signerOrigin,
+      url: trustedSignerLaunchUrl({ signerOrigin, extensionId, capability }),
+      tabId: 91,
+      documentId: 'signer-document-1',
+      frameId: 0,
+      documentLifecycle: 'active',
+    };
+    expect(
+      normalizeTrustedSignerSender(sender, {
+        signerOrigin,
+        tabId: 91,
+        extensionId,
+        capability,
+      }),
+    ).toEqual({
+      origin: signerOrigin,
+      pathname: '/extension-wallet/v1/',
+      tabId: 91,
+      documentId: 'signer-document-1',
+      frameId: 0,
+      documentLifecycle: 'active',
+    });
+    for (const hostile of [
+      { ...sender, origin: 'https://collectorcrypt.com' },
+      { ...sender, url: `${signerOrigin}/other/` },
+      { ...sender, url: `${signerOrigin}/extension-wallet/v1/?request=leak` },
+      { ...sender, url: `${signerOrigin}/extension-wallet/v1/#capability=${capability}` },
+      {
+        ...sender,
+        url: `${trustedSignerLaunchUrl({ signerOrigin, extensionId, capability })}&payload=leak`,
+      },
+      { ...sender, tabId: 92 },
+      { ...sender, documentId: 'replacement-document' },
+      { ...sender, frameId: 3 },
+      { ...sender, documentLifecycle: 'prerender' },
+    ]) {
+      expect(() =>
+        normalizeTrustedSignerSender(hostile, {
+          signerOrigin,
+          tabId: 91,
+          extensionId,
+          capability,
+          documentId: 'signer-document-1',
+        }),
+      ).toThrow();
+    }
+  });
+});
+
+describe('trusted signer request binding', () => {
+  it('authenticates the complete command, exact payload, origin, extension, and TTL', async () => {
+    const request = await createTrustedSignerRequest(await signMessageBody());
+    await expect(
+      validateTrustedSignerRequest(request, {
+        nowMs: nowMs + 1_000,
+        signerOrigin,
+        extensionId,
+      }),
+    ).resolves.toEqual(request);
+
+    await expect(
+      validateTrustedSignerRequest(
+        {
+          ...request,
+          body: { ...request.body, expectedAddress: 'Vote111111111111111111111111111111111111111' },
+        },
+        { nowMs: nowMs + 1_000, signerOrigin, extensionId },
+      ),
+    ).rejects.toThrow(/digest/u);
+    await expect(
+      validateTrustedSignerRequest(request, {
+        nowMs: nowMs + 60_000,
+        signerOrigin,
+        extensionId,
+      }),
+    ).rejects.toThrow(/validity/u);
+    await expect(
+      validateTrustedSignerRequest(request, {
+        nowMs: nowMs + 1_000,
+        signerOrigin: 'https://other.desk.example',
+        extensionId,
+      }),
+    ).rejects.toThrow(/different origin/u);
+  });
+
+  it('rejects a payload whose claimed digest is stale before request creation', async () => {
+    const body = await signMessageBody({
+      messageBase64: bytesToBase64(new TextEncoder().encode('substituted-message')),
+    });
+    await expect(createTrustedSignerRequest(body)).rejects.toThrow(/payload digest/u);
+  });
+});

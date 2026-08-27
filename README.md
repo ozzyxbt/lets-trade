@@ -13,14 +13,17 @@ marketplace adapters and a disconnected read path, signed lifecycle API/database
 endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlement
 program, deterministic frozen-ALT/v0 builders, extension-private exact-bound
 transaction recovery state with a 24-hour usability cap, finalized extension
-preflight/composer views, and a disposable native local-validator proof harness.
+preflight/composer views, a default-off trusted-signer channel protocol scaffold,
+default-off ALT/offer/lifecycle UI adapters, and a disposable native
+local-validator proof harness.
 
 The following required paths are not complete:
 
 - a separately authenticated Desk-controlled wallet transport; marketplace
   page-world providers are rejected and all wallet/economic actions fail closed;
-- signed create, later ALT lifecycle steps, offer publication, accept, cancel,
-  send/finality, and indexer-convergence wiring in the extension UI;
+- production-enabled trusted signing plus fully restart-recoverable create,
+  accept, cancel, API-write, and indexer-convergence flows; the current UI
+  adapters remain default-off and have no real wallet/provider invocation;
 - a real-browser wallet/local-validator economic E2E (the native harness proves
   program/client transactions but does not exercise a browser wallet);
 - WebSocket/confirmed low-latency indexing, live asset ingestion, provider
@@ -64,6 +67,7 @@ packages/domain      browser-safe schemas, state machine, and canonical encoding
 packages/db          Drizzle schema, migrations, and repositories
 packages/solana-client  PDA and transaction client utilities
 packages/localnet-p0 disposable native Agave lifecycle/benchmark harness
+packages/wallet-transport default-off trusted signer protocol/state primitives
 programs/desk_settlement Anchor settlement program
 docs                 decisions, protocol, operations, and evidence
 ```
@@ -184,9 +188,10 @@ results establish reproducibility for the tested tree, not release readiness.
 
 `desk-swap` is the actual Git repository root and is published privately at
 `ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
-The exact current tree passed a local frozen install for all 12 workspace
-projects. The linked
-[GitHub workflow run](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930)
-passed for an earlier pre-P0 tree and is historical context, not exact-tree
-evidence. A new push, reachable dependency-advisory query, and green workflow
-remain release gates.
+The exact current tree passed a local frozen install for all 13 workspace
+projects. The trusted-signer code/config checkpoint passed all jobs in
+[pull-request run 33053674502](https://github.com/ozzyxbt/desk-swap/actions/runs/33053674502).
+The current production dependency audit passed its configured high-severity
+threshold with one documented moderate transitive advisory. This documentation
+follow-up must remain green in the PR, and a green `main` workflow after merge
+remains a release gate.

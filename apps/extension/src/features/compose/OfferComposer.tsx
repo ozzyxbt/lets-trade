@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { ReviewedWorkflowControls } from '../workflows/ReviewedWorkflowControls';
 import {
   getProtocolConfig,
   listAllowlistedAssets,
@@ -26,6 +25,7 @@ import {
   prepareMakerWorkflowReview,
   type PreparedMakerWorkflowReview,
 } from './maker-workflow-review';
+import { MakerWorkflowSequence } from './MakerWorkflowSequence';
 
 const CLASSIC_TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TTL_OPTIONS = [1, 6, 24, 72, 168] as const;
@@ -76,14 +76,14 @@ function PreparedConfirmation({
   prepared,
   config,
   note,
-  economicActionsEnabled,
   makerWorkflows,
+  context,
 }: {
   prepared: PreparedOfferDraft;
   config: ProtocolConfigResponse;
   note?: string;
-  economicActionsEnabled: boolean;
   makerWorkflows: PreparedMakerWorkflowReview;
+  context: ComposerPageContext;
 }) {
   return (
     <Card className="space-y-4 border-cyan-300/20">
@@ -168,40 +168,13 @@ function PreparedConfirmation({
           wallet but delegated sources can settle atomically while you are offline.
         </div>
       </div>
-      <Button className="w-full" disabled>
-        Trusted signer required before any wallet prompt
-      </Button>
-      <div className="space-y-3">
-        <p className="rounded-xl border border-amber-300/15 bg-amber-300/6 p-3 text-xs leading-relaxed text-amber-100/85">
-          This is a read-only preparation/recovery view, not a complete create flow. Every later ALT
-          extend/freeze step requires the previous step to finalize onchain, a fresh finalized
-          reconciliation, new transaction bytes, and a new explicit review.
-        </p>
-        <div>
-          <p className="mb-2 text-xs font-semibold text-slate-200">
-            ALT create · step 1 of {makerWorkflows.firstAltStep.totalSteps} ·{' '}
-            {makerWorkflows.firstAltStep.wireSize} bytes
-          </p>
-          <ReviewedWorkflowControls
-            workflowId={`alt:${prepared.offerHashHex.slice(0, 32)}:0:${makerWorkflows.firstAltStep.reviewedTransaction.review.recentBlockhash}`}
-            reviewedTransaction={makerWorkflows.firstAltStep.reviewedTransaction}
-            lastValidBlockHeight={makerWorkflows.lastValidBlockHeight}
-            economicActionsEnabled={economicActionsEnabled}
-            altLifecycleState={makerWorkflows.firstAltStep.lifecycleState}
-          />
-        </div>
-        <div>
-          <p className="mb-2 text-xs font-semibold text-slate-200">
-            Exact narrow approvals · {makerWorkflows.createPrep.wireSize} bytes
-          </p>
-          <ReviewedWorkflowControls
-            workflowId={`create:${prepared.offerHashHex}:${makerWorkflows.createPrep.reviewedTransaction.review.recentBlockhash}`}
-            reviewedTransaction={makerWorkflows.createPrep.reviewedTransaction}
-            lastValidBlockHeight={makerWorkflows.lastValidBlockHeight}
-            economicActionsEnabled={economicActionsEnabled}
-          />
-        </div>
-      </div>
+      <MakerWorkflowSequence
+        prepared={prepared}
+        config={config}
+        context={context}
+        {...(note === undefined ? {} : { note })}
+        makerWorkflows={makerWorkflows}
+      />
     </Card>
   );
 }
@@ -476,8 +449,8 @@ export function OfferComposer({
           prepared={prepared}
           config={configQuery.data}
           {...(preparedNote === undefined ? {} : { note: preparedNote })}
-          economicActionsEnabled={context.economicActionsEnabled}
           makerWorkflows={makerWorkflows}
+          context={context}
         />
       ) : null}
     </div>

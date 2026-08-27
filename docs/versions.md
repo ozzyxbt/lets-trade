@@ -9,7 +9,7 @@ listed in [release-evidence.md](./release-evidence.md) records a successful run.
 | Component         | Repository pin                                      | Observed state                                                                                                                                            |
 | ----------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Node.js           | `22.23.1` in `.nvmrc`; `>=22 <23` in `package.json` | `node --version` returned `v22.23.1`                                                                                                                      |
-| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 11 child projects                                  |
+| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 12 child projects                                  |
 | Turborepo         | `2.10.10`                                           | Repo-local executable returned `2.10.10`                                                                                                                  |
 | TypeScript        | `5.9.3`                                             | Repo-local executable returned `Version 5.9.3`                                                                                                            |
 | ESLint            | `9.39.4`                                            | Repo-local executable returned `v9.39.4`                                                                                                                  |
@@ -39,13 +39,14 @@ separate compatibility bound for Solana 2.3's embedded SBF compiler:
 Both deterministic dependency inputs exist:
 
 - `pnpm-lock.yaml` uses lockfile format `9.0`. The workspace now contains the
-  root plus 11 child projects, including `@desk/localnet-p0`. All 12 projects
-  are installed, and the pinned pnpm executable completed a frozen installation
+  root plus 12 child projects, including `@desk/localnet-p0` and
+  `@desk/wallet-transport`. All 13 projects are installed, and the pinned pnpm executable completed a frozen installation
   with lockfile integrity enforced and WXT postinstall preparation successful.
-  [GitHub Actions run 32928506930](https://github.com/ozzyxbt/desk-swap/actions/runs/32928506930)
-  is a green historical pre-P0 run, not exact-tree evidence. The current-tree
-  registry advisory request timed out, so a new dependency audit and green CI
-  run remain release gates.
+  [Pull-request run 33053674502](https://github.com/ozzyxbt/desk-swap/actions/runs/33053674502)
+  passed the complete code/config checkpoint. The current-tree production audit
+  passed the configured high threshold with one moderate transitive UUID
+  advisory retained and documented in the release evidence. The documentation
+  follow-up must remain green before merge, followed by a green `main` run.
 - `Cargo.lock` is present. Workspace-local Cargo successfully parsed it with
   `cargo metadata --locked --no-deps --format-version 1`.
 

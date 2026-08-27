@@ -29,8 +29,10 @@ import {
   type OfferListItem,
 } from '../../src/lib/api';
 import { ReviewedWorkflowControls } from '../../src/features/workflows/ReviewedWorkflowControls';
+import { ReviewedLifecyclePublicationControl } from '../../src/features/workflows/ReviewedLifecyclePublicationControl';
 import { ReviewedMessagePromptRecovery } from '../../src/features/workflows/ReviewedMessagePromptRecovery';
 import { ReviewedTransactionWorkflowRecovery } from '../../src/features/workflows/ReviewedTransactionWorkflowRecovery';
+import type { ReviewedWorkflowView } from '../../src/features/workflows/reviewed-workflow';
 
 const ContextResponseSchema = z.object({
   context: z
@@ -205,6 +207,7 @@ export function App() {
   const [acceptBusy, setAcceptBusy] = useState(false);
   const [acceptError, setAcceptError] = useState<string | null>(null);
   const [preparedFill, setPreparedFill] = useState<PreparedAtomicFillReview | null>(null);
+  const [acceptWorkflowView, setAcceptWorkflowView] = useState<ReviewedWorkflowView | null>(null);
   const [publicWalletInput, setPublicWalletInput] = useState('');
   const [nowUnix, setNowUnix] = useState(() => BigInt(Math.floor(Date.now() / 1_000)));
   const parsedPublicWallet = useMemo(
@@ -286,11 +289,13 @@ export function App() {
     setShowComposer(false);
     setCancelItem(null);
     setPreparedFill(null);
+    setAcceptWorkflowView(null);
     setAcceptError(null);
   }, [context?.mint, context?.routeKey, context?.tabId]);
 
   useEffect(() => {
     setPreparedFill(null);
+    setAcceptWorkflowView(null);
     setAcceptError(null);
   }, [selectedOfferHash]);
 
@@ -634,7 +639,34 @@ export function App() {
                             reviewedTransaction={preparedFill.reviewedTransaction}
                             lastValidBlockHeight={preparedFill.lastValidBlockHeight}
                             economicActionsEnabled={context.economicActionsEnabled}
+                            onViewChange={setAcceptWorkflowView}
                           />
+                          {acceptWorkflowView?.orchestration.phase === 'finalized' &&
+                          acceptWorkflowView.orchestration.signature &&
+                          activeAddress ? (
+                            <ReviewedLifecyclePublicationControl
+                              action="offer_attempt"
+                              outcome="submitted"
+                              errorCode={null}
+                              wallet={{
+                                tabId: preparedFill.reviewedTransaction.tabId,
+                                origin: preparedFill.reviewedTransaction.origin,
+                                routeKey: preparedFill.reviewedTransaction.routeKey,
+                                targetMint: preparedFill.reviewedTransaction.targetMint,
+                                address: activeAddress,
+                                chain: preparedFill.reviewedTransaction.chain,
+                              }}
+                              programId={preparedFill.reviewedTransaction.review.programId}
+                              expectedClusterGenesisHash={
+                                preparedFill.reviewedTransaction.review.expectedClusterGenesisHash
+                              }
+                              canonicalOfferBase64={review.detail.canonicalBytesBase64}
+                              offerHash={review.detail.offerHash}
+                              workflowId={`accept:${selectedOfferHash}:${preparedFill.reviewedTransaction.review.recentBlockhash}`}
+                              txSignature={acceptWorkflowView.orchestration.signature}
+                              economicActionsEnabled={context.economicActionsEnabled}
+                            />
+                          ) : null}
                         </div>
                       ) : null}
                     </div>

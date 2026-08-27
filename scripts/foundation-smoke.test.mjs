@@ -36,7 +36,16 @@ test('example environment does not expose server secrets as public variables', a
   const env = await read('.env.example');
   const publicAssignments = env.split('\n').filter((line) => line.startsWith('WXT_PUBLIC_'));
 
-  assert.equal(publicAssignments.length, 4);
+  assert.deepEqual(
+    publicAssignments.map((assignment) => assignment.slice(0, assignment.indexOf('='))),
+    [
+      'WXT_PUBLIC_API_URL',
+      'WXT_PUBLIC_SOLANA_CLUSTER',
+      'WXT_PUBLIC_SOLANA_RPC_HTTP',
+      'WXT_PUBLIC_PROGRAM_ID',
+      'WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN',
+    ],
+  );
   for (const assignment of publicAssignments) {
     assert.doesNotMatch(assignment, /(ADMIN|KEYPAIR|PASSWORD|SECRET|WEBHOOK)/u);
   }

@@ -1376,6 +1376,7 @@ async function publicWorkflowRecord(
     orchestration: record.orchestration,
     walletPromptClaim: record.walletPromptClaim,
     sendClaim: record.sendClaim,
+    altLifecycleState: record.altLifecycleState,
     expiresAtMs: record.expiresAtMs,
     documentMatches,
     observationOnly,

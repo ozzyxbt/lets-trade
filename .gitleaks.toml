@@ -12,5 +12,7 @@ regexes = [
     '''72f91f3c-1183-4c9e-8581-4b85a6d22bd0''',
     '''018f47a0-9d20-7b45-a94e-f0da15f236d[d-f]''',
     '''5dc9d63a-3536-40aa-b487-85388aa23e04''',
+    '''14e96e9a-b62b-48e9-bbda-22fdceef7b1b''',
     '''LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY''',
+    '''P0_SAFE_MAX_GIVE_NFTS''',
 ]

@@ -37,18 +37,29 @@ the extension is release-ready or deployed.
       rechecks, and terminal idempotency.
 - [x] Establish canonical/program, API/database, Solana-client, and indexer
       foundations for offer validation and chain-derived lifecycle projection.
-- [ ] Implement a separately authenticated Desk-controlled wallet transport
-      that never crosses the marketplace page world, then satisfy
-      [ADR A12](adr/A12-trusted-wallet-transport.md) before enabling any wallet
-      call.
-- [ ] Complete the signed maker flow in the UI: connect through the trusted
-      transport, approve assets, create/extend/freeze the ALT, sign the exact
-      offer envelope, publish idempotently, and recover safely after each step.
-- [ ] Complete the signed accept flow in the UI: refresh finalized state, build
-      and review the exact v0 transaction, simulate, sign the same bytes, send
-      once, and reconcile finality.
-- [ ] Complete exact-offer and nonce-based cancellation UI, optional approval
-      cleanup, simulation, signing, finality, and recovery.
+- [x] Select and test the default-off trusted-channel scaffold: exact HTTPS
+      external-connect origin, one-shot capability/request digest, exact Chrome
+      tab/document/top-frame binding, and a persist-before-prompt transition
+      contract. It contains no provider call and does not activate signing.
+- [x] Wire default-off UI adapters for finalized ALT step continuation, exact
+      offer-envelope signing plus v4-shaped idempotent publication, and
+      workflow-bound cancel/fill lifecycle-intent recording. Their buttons
+      remain unreachable while the independent economic and trusted-transport
+      gates are false.
+- [ ] Deploy and review the dedicated Desk signer origin, add its pinned raw-sign
+      wallet adapter and revisioned session store, then satisfy the remaining
+      [ADR A12](adr/A12-trusted-wallet-transport.md) evidence before enabling any
+      wallet call.
+- [ ] Complete and activate the signed maker flow: trusted wallet confirmation,
+      durable draft/step discovery after side-panel or browser restart, real
+      ALT/approval submission, exact offer signature, ambiguous API recovery,
+      and end-to-end indexer convergence.
+- [ ] Complete and activate the signed accept flow: trusted wallet confirmation,
+      real exact-byte simulation/sign/send, finalized reconciliation, and
+      restart-safe lifecycle/API convergence.
+- [ ] Complete and activate exact-offer and nonce-based cancellation, optional
+      approval cleanup, real wallet submission, finalized reconciliation, and
+      restart-safe lifecycle/API convergence.
 - [ ] Pass a real extension-path browser-wallet/local-validator E2E covering
       create, ALT lifecycle, publish, accept, cancel, failure recovery, and
       indexer convergence. The existing native harness is not this browser E2E.

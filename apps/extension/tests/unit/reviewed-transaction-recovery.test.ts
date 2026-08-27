@@ -129,6 +129,7 @@ describe('sidepanel persisted transaction recovery', () => {
         postSendObservationOnly: true,
         documentMatches: false,
         canAbandon: false,
+        altLifecycleState: null,
       },
     };
     const sendMessage = vi.fn().mockResolvedValue({
@@ -176,6 +177,7 @@ describe('sidepanel persisted transaction recovery', () => {
         postSendObservationOnly: false,
         documentMatches: false,
         canAbandon: true,
+        altLifecycleState: null,
       },
     };
     const sendMessage = vi.fn().mockResolvedValue({

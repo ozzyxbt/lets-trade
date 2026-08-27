@@ -1,20 +1,28 @@
 import {
   DeskApiClient,
   type AssetListResponse,
+  type CancelObservationRequest,
+  type CancelObservationResponse,
   type CreateOfferRequest,
   type InboxResponse,
   type OfferDetailResponse,
   type OfferListItem,
+  type OfferAttemptRequest,
+  type OfferAttemptResponse,
   type ProtocolConfigResponse,
 } from '@desk/api-client';
 import { formatBaseUnits } from '@desk/domain';
 
 export type {
   AssetListResponse,
+  CancelObservationRequest,
+  CancelObservationResponse,
   CreateOfferRequest,
   InboxResponse,
   OfferDetailResponse,
   OfferListItem,
+  OfferAttemptRequest,
+  OfferAttemptResponse,
   ProtocolConfigResponse,
 };
 export type InboxItem = InboxResponse['items'][number];
@@ -72,6 +80,30 @@ export async function listAllowlistedAssets(owner: string, signal?: AbortSignal)
 
 export async function publishOffer(request: CreateOfferRequest, signal?: AbortSignal) {
   return deskApiClient().createOffer(request, signal === undefined ? undefined : { signal });
+}
+
+export async function recordCancelObservation(
+  offerHash: string,
+  request: CancelObservationRequest,
+  signal?: AbortSignal,
+) {
+  return deskApiClient().recordCancelObservation(
+    offerHash,
+    request,
+    signal === undefined ? undefined : { signal },
+  );
+}
+
+export async function recordOfferAttempt(
+  offerHash: string,
+  request: OfferAttemptRequest,
+  signal?: AbortSignal,
+) {
+  return deskApiClient().recordOfferAttempt(
+    offerHash,
+    request,
+    signal === undefined ? undefined : { signal },
+  );
 }
 
 export function formatTokenBaseUnits(amount: string, decimals: number): string {

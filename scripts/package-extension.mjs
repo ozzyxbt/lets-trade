@@ -10,6 +10,9 @@ const MARKETPLACE_PATTERNS = new Set([
   'https://phygitals.com/*',
   'https://www.phygitals.com/*',
 ]);
+const MARKETPLACE_ORIGINS = new Set(
+  [...MARKETPLACE_PATTERNS].map((pattern) => pattern.slice(0, -2)),
+);
 const ALLOWED_PERMISSIONS = new Set([
   'activeTab',
   'notifications',
@@ -92,6 +95,30 @@ function publicUrl(name, fallback, target) {
   return url.origin;
 }
 
+function optionalTrustedSignerOrigin() {
+  const raw = process.env.WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN;
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    fail('WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN must be one separate exact HTTPS origin');
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.origin !== raw ||
+    url.username ||
+    url.password ||
+    url.pathname !== '/' ||
+    url.search ||
+    url.hash ||
+    MARKETPLACE_ORIGINS.has(raw)
+  ) {
+    fail('WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN must be one separate exact HTTPS origin');
+  }
+  return raw;
+}
+
 function walkFiles(root) {
   const output = [];
   for (const name of readdirSync(root)) {
@@ -118,6 +145,10 @@ const rpcOrigin = publicUrl(
   target === 'localnet' ? 'http://127.0.0.1:8899' : undefined,
   target,
 );
+const trustedSignerOrigin = optionalTrustedSignerOrigin();
+if (trustedSignerOrigin === apiOrigin || trustedSignerOrigin === rpcOrigin) {
+  fail('trusted signer origin must differ from API and RPC origins');
+}
 const programId =
   process.env.WXT_PUBLIC_PROGRAM_ID || (target === 'localnet' ? PLACEHOLDER_PROGRAM_ID : undefined);
 if (decodeBase58Length(programId) !== 32) {
@@ -156,6 +187,18 @@ for (const path of walkFiles(outputRoot)) {
 
 const manifest = JSON.parse(readFileSync(resolve(outputRoot, 'manifest.json'), 'utf8'));
 if (manifest.manifest_version !== 3) fail('manifest is not MV3');
+const externalMatches = manifest.externally_connectable?.matches ?? [];
+if (trustedSignerOrigin === null) {
+  if (manifest.externally_connectable !== undefined || externalMatches.length !== 0) {
+    fail('default packages must omit externally_connectable entirely');
+  }
+} else if (
+  Object.keys(manifest.externally_connectable ?? {}).length !== 1 ||
+  externalMatches.length !== 1 ||
+  externalMatches[0] !== `${trustedSignerOrigin}/*`
+) {
+  fail('externally_connectable must name only the configured trusted signer origin');
+}
 if (JSON.stringify(manifest.web_accessible_resources ?? []).includes('wallet-bridge')) {
   fail('persistent page-world wallet bridge must not be web-accessible');
 }

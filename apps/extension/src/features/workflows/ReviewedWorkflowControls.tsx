@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { ReviewedTransactionCommand } from '../../bridge/reviewed-signing';
 import { Badge } from '../../components/ui/Badge';
@@ -33,18 +33,29 @@ export function ReviewedWorkflowControls({
   lastValidBlockHeight,
   economicActionsEnabled,
   altLifecycleState,
+  onViewChange,
 }: {
   workflowId: string;
   reviewedTransaction: ReviewedTransactionCommand;
   lastValidBlockHeight: number;
   economicActionsEnabled: boolean;
   altLifecycleState?: unknown;
+  onViewChange?(view: ReviewedWorkflowView | null): void;
 }) {
   const [view, setView] = useState<ReviewedWorkflowView | null>(null);
   const [loadingExisting, setLoadingExisting] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [requiresFreshReview, setRequiresFreshReview] = useState(false);
+  const onViewChangeRef = useRef(onViewChange);
+
+  useEffect(() => {
+    onViewChangeRef.current = onViewChange;
+  }, [onViewChange]);
+
+  useEffect(() => {
+    onViewChangeRef.current?.(view);
+  }, [view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -241,13 +252,25 @@ export function ReviewedWorkflowControls({
           {busy ? 'Checking finalized status…' : 'Observe finalized confirmation'}
         </Button>
       ) : null}
+      {view?.orchestration.phase === 'finalized' &&
+      view.altLifecycleState !== null &&
+      view.altLifecycleState.status !== 'ready' ? (
+        <Button
+          className="w-full"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => void run('OBSERVE_REVIEWED_TRANSACTION_WORKFLOW')}
+        >
+          {busy ? 'Refreshing finalized ALT…' : 'Refresh finalized ALT reconciliation'}
+        </Button>
+      ) : null}
       {action === 'rebuild_and_review' ? (
         <p className="rounded-lg border border-amber-300/15 bg-amber-300/8 p-2 text-amber-100">
           Blockhash expired. Fresh bytes must be rebuilt, re-simulated, and reviewed; this workflow
           will never silently retry or re-prompt.
         </p>
       ) : null}
-      {action === 'stop' ? (
+      {action === 'stop' && view?.orchestration.phase === 'failed' ? (
         <p className="rounded-lg border border-red-300/15 bg-red-300/8 p-2 text-red-100">
           Workflow stopped: {view?.orchestration.failure?.code ?? 'unknown error'}.
         </p>

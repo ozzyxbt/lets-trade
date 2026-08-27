@@ -9,7 +9,10 @@ import {
   type ComposerAmountError,
 } from '../../src/features/compose/amount';
 import { prepareOfferDraft } from '../../src/features/compose/offer-draft';
-import { prepareMakerWorkflowReview } from '../../src/features/compose/maker-workflow-review';
+import {
+  prepareMakerWorkflowReview,
+  prepareNextMakerAltStepReview,
+} from '../../src/features/compose/maker-workflow-review';
 import { assertMvpZeroPriorityFee } from '../../src/features/offers/fill-review';
 
 const key = (byte: number) => new PublicKey(new Uint8Array(32).fill(byte)).toBase58();
@@ -161,5 +164,101 @@ describe('canonical maker offer preparation', () => {
         recentFinalizedSlot: 120,
       }),
     ).rejects.toThrow(/at least one allowlisted maker NFT/);
+  });
+
+  it('derives each later ALT step only from a fresh finalized table observation', async () => {
+    const prepared = await prepareOfferDraft({
+      clusterGenesisHash: key(1),
+      programId: key(2),
+      maker: key(3),
+      targetMint: key(4),
+      targetAllowlist: { kind: AllowlistKind.Mint, key: key(4) },
+      makerStateExists: false,
+      nonce: '7',
+      saltHex: 'ef'.repeat(32),
+      expiryUnix: '2147483647',
+      giveNfts: [
+        {
+          mint: key(6),
+          source: key(21),
+          allowlist: { kind: AllowlistKind.Mint, key: key(6) },
+        },
+      ],
+      recentFinalizedSlot: 120,
+    });
+    const config = {
+      chain: 'solana' as const,
+      cluster: 'localnet' as const,
+      clusterGenesisHash: key(1),
+      programId: key(2),
+      usdcMint: key(10),
+      allowedTokenPrograms: [CLASSIC_TOKEN_PROGRAM_ID.toBase58()],
+      maxGiveNfts: 2,
+      maxOfferTtlSeconds: 604_800,
+      feeBps: 0 as const,
+      commitment: 'finalized' as const,
+      finality: 'finalized' as const,
+    };
+    const wallet = {
+      tabId: 5,
+      origin: 'https://collectorcrypt.com',
+      routeKey: 'https://collectorcrypt.com/assets/solana/test',
+      targetMint: key(4),
+      address: key(3),
+      chain: 'solana:localnet' as const,
+    };
+    const next = await prepareNextMakerAltStepReview({
+      prepared,
+      config,
+      wallet,
+      lifecycleState: prepared.lookupTableLifecycle,
+      rpcUrl: 'http://127.0.0.1:8899',
+      getAltObservation: async () => ({
+        kind: 'present',
+        observedSlot: 121,
+        tableAddress: prepared.lookupTablePlan.tableAddress,
+        addresses: [],
+        authority: key(3),
+        active: true,
+        lastExtendedSlot: 120,
+        lastExtendedSlotStartIndex: 0,
+      }),
+      getLatestBlockhash: async () => ({
+        context: { slot: 121 },
+        value: { blockhash: key(50), lastValidBlockHeight: 900 },
+      }),
+    });
+    expect(next.kind).toBe('step');
+    if (next.kind !== 'step') throw new Error('Expected a reviewed ALT step.');
+    expect(next.stepIndex).toBe(1);
+    expect(next.reviewedTransaction.review).toMatchObject({
+      action: 'alt_lifecycle',
+      stepIndex: 1,
+      plan: prepared.lookupTablePlan,
+    });
+    expect(next.lifecycleState.status).toBe('extend_required');
+
+    const ready = await prepareNextMakerAltStepReview({
+      prepared,
+      config,
+      wallet,
+      lifecycleState: next.lifecycleState,
+      rpcUrl: 'http://127.0.0.1:8899',
+      getAltObservation: async () => ({
+        kind: 'present',
+        observedSlot: 123,
+        tableAddress: prepared.lookupTablePlan.tableAddress,
+        addresses: [...prepared.lookupTablePlan.addresses],
+        authority: null,
+        active: true,
+        lastExtendedSlot: 122,
+        lastExtendedSlotStartIndex: 0,
+      }),
+    });
+    expect(ready).toMatchObject({
+      kind: 'ready',
+      snapshot: prepared.lookupTableSnapshot,
+      lifecycleState: { status: 'ready' },
+    });
   });
 });

@@ -4,6 +4,8 @@ import {
   buildReviewedDeskWorkflowTransaction,
   CLASSIC_TOKEN_PROGRAM_ID,
   deserializeFrozenAddressLookupTableLifecyclePlan,
+  parseAddressLookupTableLifecycleState,
+  reconcileAddressLookupTableLifecycle,
   SolanaClientError,
   type AddressLookupTableLifecycleState,
 } from '@desk/solana-client';
@@ -15,6 +17,7 @@ import {
   type ReviewedTransactionCommand,
 } from '../../bridge/reviewed-signing';
 import type { ProtocolConfigResponse } from '../../lib/api';
+import { getFinalizedAddressLookupTableObservation } from '../../lib/transaction-rpc';
 import type { PreparedOfferDraft } from './offer-draft';
 
 const BlockhashResultSchema = z
@@ -60,6 +63,27 @@ export type PreparedMakerWorkflowReview = Readonly<{
     wireSize: number;
   }>;
 }>;
+
+export type PreparedNextAltStepReview =
+  | Readonly<{
+      kind: 'step';
+      reviewedTransaction: ReviewedTransactionCommand;
+      lifecycleState: AddressLookupTableLifecycleState;
+      stepIndex: number;
+      totalSteps: number;
+      lastValidBlockHeight: number;
+      wireSize: number;
+    }>
+  | Readonly<{
+      kind: 'wait';
+      lifecycleState: AddressLookupTableLifecycleState;
+      reason: 'finalization' | 'activation';
+    }>
+  | Readonly<{
+      kind: 'ready';
+      lifecycleState: AddressLookupTableLifecycleState;
+      snapshot: { address: string; addresses: readonly string[] };
+    }>;
 
 async function latestBlockhash(input: {
   rpcUrl: string;
@@ -237,5 +261,134 @@ export async function prepareMakerWorkflowReview(input: {
       totalSteps: plan.steps.length,
       wireSize: alt.wireSize,
     },
+  };
+}
+
+/**
+ * Reconciles the exact persisted ALT plan against finalized RPC before
+ * producing one—and only one—fresh next-step transaction. No lifecycle step
+ * is advanced from a send response or local UI state.
+ */
+export async function prepareNextMakerAltStepReview(input: {
+  prepared: PreparedOfferDraft;
+  config: ProtocolConfigResponse;
+  wallet: MakerWalletBinding;
+  lifecycleState: AddressLookupTableLifecycleState;
+  rpcUrl: string;
+  signal?: AbortSignal;
+  fetch?: typeof globalThis.fetch;
+  getAltObservation?: typeof getFinalizedAddressLookupTableObservation;
+  getLatestBlockhash?: typeof latestBlockhash;
+}): Promise<PreparedNextAltStepReview> {
+  if (
+    input.wallet.address !== input.prepared.canonical.maker ||
+    input.wallet.targetMint !== input.prepared.canonical.get[0].mint ||
+    input.config.programId !== input.prepared.canonical.programId ||
+    input.config.clusterGenesisHash !== input.prepared.canonical.clusterGenesisHash
+  ) {
+    throw new Error('Maker workflow wallet, page, program, or cluster binding changed.');
+  }
+  const lifecycle = parseAddressLookupTableLifecycleState(input.lifecycleState);
+  if (
+    lifecycle.plan.tableAddress !== input.prepared.lookupTablePlan.tableAddress ||
+    lifecycle.plan.authority !== input.prepared.lookupTablePlan.authority ||
+    lifecycle.plan.payer !== input.prepared.lookupTablePlan.payer ||
+    JSON.stringify(lifecycle.plan.addresses) !==
+      JSON.stringify(input.prepared.lookupTablePlan.addresses)
+  ) {
+    throw new Error('Persisted ALT lifecycle differs from the canonical offer plan.');
+  }
+  const observation = await (input.getAltObservation ?? getFinalizedAddressLookupTableObservation)({
+    rpcUrl: input.rpcUrl,
+    tableAddress: lifecycle.plan.tableAddress,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+  });
+  const reconciliation = reconcileAddressLookupTableLifecycle(lifecycle, observation);
+  if (reconciliation.action.kind === 'ready') {
+    return {
+      kind: 'ready',
+      lifecycleState: reconciliation.state,
+      snapshot: {
+        address: new PublicKey(reconciliation.action.snapshot.address).toBase58(),
+        addresses: reconciliation.action.snapshot.addresses.map((address) =>
+          new PublicKey(address).toBase58(),
+        ),
+      },
+    };
+  }
+  if (reconciliation.action.kind === 'wait_for_activation') {
+    return {
+      kind: 'wait',
+      lifecycleState: reconciliation.state,
+      reason: 'activation',
+    };
+  }
+  if (reconciliation.action.kind === 'wait_for_finalization') {
+    return {
+      kind: 'wait',
+      lifecycleState: reconciliation.state,
+      reason: 'finalization',
+    };
+  }
+
+  const blockhash = await (input.getLatestBlockhash ?? latestBlockhash)({
+    rpcUrl: input.rpcUrl,
+    minContextSlot: observation.observedSlot,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+  });
+  const plan = deserializeFrozenAddressLookupTableLifecyclePlan(lifecycle.plan);
+  const step = plan.steps[reconciliation.action.stepIndex];
+  if (
+    step === undefined ||
+    step.kind !== reconciliation.action.step.kind ||
+    step.expectedAddressCount !== reconciliation.action.step.expectedAddressCount
+  ) {
+    throw new Error('Finalized ALT reconciliation returned an unexpected plan step.');
+  }
+  const built = buildDeterministicLegacyTransaction({
+    payer: plan.payer,
+    recentBlockhash: blockhash.value.blockhash,
+    instructions: step.instructions,
+  });
+  const common = {
+    type: 'SIGN_REVIEWED_TRANSACTION' as const,
+    ...input.wallet,
+    walletId: 'standard:phantom' as const,
+    transactionKind: 'legacy' as const,
+    timeoutMs: 60_000,
+  };
+  const reviewedTransaction = ReviewedTransactionCommandSchema.parse({
+    ...common,
+    transactionBase64: bytesToBase64(built.serializedTransaction),
+    review: {
+      action: 'alt_lifecycle',
+      payer: input.wallet.address,
+      recentBlockhash: blockhash.value.blockhash,
+      expectedClusterGenesisHash: input.config.clusterGenesisHash,
+      programId: input.config.programId,
+      canonicalOfferBase64: input.prepared.canonicalBytesBase64,
+      targetNftAllowlist: input.prepared.targetAllowlist,
+      giveNfts: input.prepared.giveNfts.map(({ source, mint, allowlist }) => ({
+        source,
+        mint,
+        allowlist,
+      })),
+      ...(input.prepared.usdc === undefined
+        ? {}
+        : { usdc: { source: input.prepared.usdc.source, mint: input.prepared.usdc.mint } }),
+      plan: input.prepared.lookupTablePlan,
+      stepIndex: reconciliation.action.stepIndex,
+    },
+  });
+  return {
+    kind: 'step',
+    reviewedTransaction,
+    lifecycleState: reconciliation.state,
+    stepIndex: reconciliation.action.stepIndex,
+    totalSteps: plan.steps.length,
+    lastValidBlockHeight: blockhash.value.lastValidBlockHeight,
+    wireSize: built.wireSize,
   };
 }

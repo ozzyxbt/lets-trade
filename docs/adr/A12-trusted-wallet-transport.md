@@ -1,7 +1,7 @@
 # A12: Require a trusted wallet transport outside marketplace page world
 
-- Status: Accepted; blocks economic activation
-- Date: 2026-08-26
+- Status: Accepted; channel scaffold selected, blocks economic activation
+- Date: 2026-08-27
 
 ## Context
 
@@ -65,8 +65,100 @@ properties:
 
 A hosted Desk signer origin, an authenticated official protocol that supports the
 required desktop/raw-signing semantics, or another independently audited design
-may satisfy this decision. This ADR does not select or invent one without its
-deployment origin, credentials, and real-wallet evidence.
+may satisfy this decision. The repository now selects the hosted-origin channel
+shape below, but does not claim that the transport exists without its deployment
+origin, reviewed wallet adapter, and real-wallet evidence.
+
+## Selected channel architecture (fail-closed scaffold)
+
+The candidate desktop design uses a dedicated Desk HTTPS origin and Chrome
+external messaging. It does not use `window.postMessage`, a marketplace content
+script bridge, an externally reachable extension page, or a transaction in a
+URL.
+
+1. A build may name one exact `WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN`. A blank value,
+   including every default package, omits `externally_connectable` entirely. A
+   configured value must be a separate exact HTTPS origin and produces one
+   `externally_connectable.matches` entry. It cannot equal a marketplace, API,
+   or RPC origin.
+2. The background creates a 256-bit one-shot capability, binds the complete
+   request digest, account (except non-authorizing discovery), chain, operation,
+   active marketplace `documentId`, target mint, issued time, and expiry, and
+   opens the preselected signer tab with `noopener`. Only the public extension
+   ID and capability appear in the URL fragment; payload bytes never enter a
+   URL, referrer, log, or backend request.
+3. The signer calls `chrome.runtime.sendMessage(extensionId, ...)`. Before
+   releasing any request bytes, the background must verify Chrome's
+   `sender.origin`, URL origin and exact `/extension-wallet/v1/` path, top-level
+   `frameId`, active document lifecycle, the pre-opened tab ID, and a nonempty
+   `documentId`. That exact document is captured on the first and only claim and
+   required for every later transition.
+4. The signer must receive an acknowledged, revisioned `prompt_started`
+   transition before invoking a wallet. After that transition, reload, worker
+   restart, response loss, timeout, or any duplicate message can never produce
+   another prompt. A completion must echo the capability, claim, request ID, and
+   full request digest from the same signer document. Its strict parsed result
+   remains in the bounded session record until exact downstream handoff, so a
+   worker crash cannot make a consumed capability lose the signed bytes. Request
+   expiry forbids every new claim or prompt. A prompt started before that
+   deadline may persist only its same-claim result until the earlier of the exact
+   reviewed resource expiry and the 24-hour privacy cap; this covers a slow
+   wallet prompt or sleeping MV3 worker without authorizing a second prompt. An
+   already completed result has the same recovery bound. Recovery itself never
+   authorizes a provider call or send; downstream post-prompt validators still
+   reject an expired resource or blockhash.
+   `prompt_started` evidence is not purged at request expiry, and a late
+   same-claim completion or user rejection remains recordable. The surrounding
+   reviewed workflow must still require its existing explicit interrupted-prompt
+   acknowledgement before any fresh capability can be created.
+5. Wallet discovery is non-authorizing. The returned address must complete the
+   existing short-lived Desk confirmation challenge before it can become an
+   expected account. Every message or transaction signing request is then bound
+   to that exact address. Returned bytes and Ed25519 signatures remain subject
+   to the existing pre-prompt, post-prompt, and pre-send validation.
+
+`@desk/wallet-transport` implements strict protocol schemas, exact origin and
+sender normalization, canonical payload/request digests, and the one-shot state
+transitions. Its exported coordinator serializes each capability's complete
+read-transition-write sequence and acknowledges only after persistence; race
+tests prove two simultaneous claim or prompt-start messages cannot both succeed.
+It deliberately contains no provider invocation. The extension manifest has
+only the default-off and exact-origin configuration seam; there is no production
+`onMessageExternal` signing listener, wallet SDK, or enabled economic flag yet.
+
+### Wallet adapter constraint
+
+Phantom's hosted/embedded Browser SDK path is domain-bound, but its documented
+embedded-wallet interface does not support raw `signTransaction`; it supports
+`signAndSendTransaction` instead. That would bypass Desk's invariant that exact
+signed bytes are authenticated and persisted before the first send attempt, so
+it is not an acceptable substitution.
+
+The remaining candidate is Phantom's raw-signing injected provider on the
+dedicated Desk origin, never on a marketplace origin. Accepting it requires a
+pinned SDK/provider review, proof of the exact origin shown in the wallet,
+confirmation-challenge evidence for the selected key, hostile-marketplace tests,
+and real Chrome/Brave wallet E2E. The injected adapter is intentionally absent
+until those items and the deployment controls below exist.
+
+### Inputs still required before implementation can be activated
+
+- choose and control a dedicated production HTTPS signer origin, including DNS,
+  certificate, deployment ownership, and a staging origin;
+- serve a minimal first-party-only signer application with a
+  `frame-ancestors 'none'` policy, no service worker, analytics, third-party
+  script, or request logging,
+  a restrictive CSP, `Referrer-Policy: no-referrer`, and opener isolation;
+- pin and review the exact Phantom Browser SDK/provider path and any Phantom
+  Portal origin/app registration required by that version;
+- implement a revisioned `chrome.storage.session` capability store and the
+  exact external-listener integration, including inclusive-expiry housekeeping,
+  without changing either immutable false activation flag;
+- retain malicious marketplace, signer navigation/reload, worker restart,
+  replay, timeout, payload substitution, wrong account/chain, user rejection,
+  and real-wallet local-validator/devnet evidence; and
+- perform a new security review before `TRUSTED_WALLET_TRANSPORT_AVAILABLE` or
+  `ECONOMIC_ACTIONS_ENABLED` can change.
 
 ## Consequences
 
@@ -86,5 +178,7 @@ deployment origin, credentials, and real-wallet evidence.
 ## References
 
 - [Phantom Browser SDK](https://docs.phantom.com/sdks/browser-sdk)
+- [Phantom allowed origins](https://docs.phantom.com/phantom-portal/configure-urls)
+- [Phantom Browser SDK transaction limitations](https://docs.phantom.com/sdks/browser-sdk/sign-and-send-transaction)
 - [Phantom encrypted deeplink transport](https://docs.phantom.com/phantom-deeplinks/encryption)
 - [Phantom deeplink `signTransaction`](https://docs.phantom.com/phantom-deeplinks/provider-methods/signtransaction)

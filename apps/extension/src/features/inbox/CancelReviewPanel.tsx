@@ -8,6 +8,8 @@ import { getOffer, getProtocolConfig, type InboxItem } from '../../lib/api';
 import type { ComposerPageContext } from '../compose/OfferComposer';
 import { verifyOfferForReview } from '../offers/offer-review';
 import { ReviewedWorkflowControls } from '../workflows/ReviewedWorkflowControls';
+import { ReviewedLifecyclePublicationControl } from '../workflows/ReviewedLifecyclePublicationControl';
+import type { ReviewedWorkflowView } from '../workflows/reviewed-workflow';
 import { prepareCancelReview, type PreparedCancelReview } from './cancel-review';
 
 export function CancelReviewPanel({
@@ -24,6 +26,7 @@ export function CancelReviewPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [prepared, setPrepared] = useState<PreparedCancelReview | null>(null);
+  const [workflowView, setWorkflowView] = useState<ReviewedWorkflowView | null>(null);
   const reviewQuery = useQuery({
     queryKey: ['cancel-authenticity', item.offerHash],
     queryFn: async ({ signal }) => {
@@ -57,6 +60,7 @@ export function CancelReviewPanel({
     setBusy(true);
     setError(null);
     setPrepared(null);
+    setWorkflowView(null);
     try {
       setPrepared(
         await prepareCancelReview({
@@ -148,7 +152,32 @@ export function CancelReviewPanel({
                 reviewedTransaction={prepared.reviewedTransaction}
                 lastValidBlockHeight={prepared.lastValidBlockHeight}
                 economicActionsEnabled={context?.economicActionsEnabled ?? false}
+                onViewChange={setWorkflowView}
               />
+              {workflowView?.orchestration.phase === 'finalized' &&
+              workflowView.orchestration.signature &&
+              context ? (
+                <ReviewedLifecyclePublicationControl
+                  action="cancel_observation"
+                  wallet={{
+                    tabId: prepared.reviewedTransaction.tabId,
+                    origin: prepared.reviewedTransaction.origin,
+                    routeKey: prepared.reviewedTransaction.routeKey,
+                    targetMint: prepared.reviewedTransaction.targetMint,
+                    address,
+                    chain: prepared.reviewedTransaction.chain,
+                  }}
+                  programId={prepared.reviewedTransaction.review.programId}
+                  expectedClusterGenesisHash={
+                    prepared.reviewedTransaction.review.expectedClusterGenesisHash
+                  }
+                  canonicalOfferBase64={reviewQuery.data.verified.detail.canonicalBytesBase64}
+                  offerHash={item.offerHash}
+                  workflowId={`cancel:${item.offerHash}:${prepared.reviewedTransaction.review.recentBlockhash}`}
+                  txSignature={workflowView.orchestration.signature}
+                  economicActionsEnabled={context.economicActionsEnabled}
+                />
+              ) : null}
             </div>
           ) : null}
         </div>

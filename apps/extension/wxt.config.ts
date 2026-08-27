@@ -1,6 +1,11 @@
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'wxt';
 
+import {
+  assertTrustedSignerOriginIsolated,
+  trustedSignerExternallyConnectableMatch,
+} from './src/bridge/trusted-signer-origin';
+
 const MARKETPLACE_MATCHES = [
   'https://collectorcrypt.com/*',
   'https://www.collectorcrypt.com/*',
@@ -31,6 +36,10 @@ export default defineConfig({
     ].filter((value): value is string => value !== null);
 
     const connectOrigins = publicOrigins.map((pattern) => pattern.slice(0, -2));
+    const trustedSignerMatch = trustedSignerExternallyConnectableMatch(
+      process.env.WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN,
+    );
+    assertTrustedSignerOriginIsolated(trustedSignerMatch, publicOrigins);
     return {
       name: process.env.WXT_PUBLIC_PRODUCT_NAME || 'Desk Swap',
       description: 'Atomic Solana swaps for allowlisted vaulted collectibles.',
@@ -49,7 +58,8 @@ export default defineConfig({
       content_security_policy: {
         extension_pages: `script-src 'self'; object-src 'none'; connect-src 'self' ${connectOrigins.join(' ')}`,
       },
-      externally_connectable: undefined,
+      externally_connectable:
+        trustedSignerMatch === null ? undefined : { matches: [trustedSignerMatch] },
     };
   },
 });
