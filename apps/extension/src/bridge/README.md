@@ -25,10 +25,25 @@ provider callback and separately model the hostile proxy/exfiltration attack.
 
 `trusted-signer-origin.ts` is a configuration seam, not a wallet adapter. A
 blank value keeps `externally_connectable` absent. A configured value must be one
-separate exact HTTPS origin and adds only that match; it does not add a listener,
-provider call, wallet session, or enabled flag. Shared strict request/capability
-schemas and one-shot prompt transitions live in `@desk/wallet-transport` for the
-future hosted signer implementation described by ADR A12.
+separate exact HTTPS origin and adds only that match. Configured builds install a
+strict, inert external-message router backed by extension-private
+`chrome.storage.session`; default builds register no external listener. The
+router can claim an already-issued capability, durably acknowledge one prompt
+start, and retain an unverified completion for downstream recovery. It cannot
+issue a capability through external messages, discover or invoke a provider,
+validate a wallet signature, send a transaction, or enable an economic flag.
+Shared request/capability schemas and one-shot transitions live in
+`@desk/wallet-transport` for the future hosted signer implementation described
+by ADR A12.
+
+Session records are restricted to Chrome `TRUSTED_CONTEXTS`, validated as
+hostile input on every read, and bounded by inclusive request/recovery expiry.
+They survive an MV3 worker suspension, but Chrome clears `storage.session` on a
+browser restart, extension reload/update, or disable. A completion ACK means
+only that exact transport bytes were durably received. The existing
+extension-world cryptographic, semantic, page, chain, and workflow validators
+must accept and persist those bytes before the downstream-only handoff may
+remove the session record.
 
 ## Required replacement before enablement
 

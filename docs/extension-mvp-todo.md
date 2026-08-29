@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-08-27. A checked item means the
+Status: current working-tree checkpoint, 2026-08-29. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -41,13 +41,20 @@ the extension is release-ready or deployed.
       external-connect origin, one-shot capability/request digest, exact Chrome
       tab/document/top-frame binding, and a persist-before-prompt transition
       contract. It contains no provider call and does not activate signing.
+- [x] Add the configured-build-only external-message runtime and revisioned
+      `chrome.storage.session` adapter: trusted-context-only storage, strict
+      sender/document binding, serialized persist-before-ACK transitions,
+      malformed/expired cleanup, and worker-suspension recovery. Blank builds
+      register no external listener; completions remain unverified transport
+      input and no capability issuance or provider call is externally exposed.
 - [x] Wire default-off UI adapters for finalized ALT step continuation, exact
       offer-envelope signing plus v4-shaped idempotent publication, and
       workflow-bound cancel/fill lifecycle-intent recording. Their buttons
       remain unreachable while the independent economic and trusted-transport
       gates are false.
 - [ ] Deploy and review the dedicated Desk signer origin, add its pinned raw-sign
-      wallet adapter and revisioned session store, then satisfy the remaining
+      wallet adapter, wire reviewed-workflow capability issuance plus the
+      cryptographically validated downstream handoff, then satisfy the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) evidence before enabling any
       wallet call.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,

@@ -24,6 +24,7 @@ export function trustedSignerExternallyConnectableMatch(
     url.origin !== rawOrigin ||
     url.username !== '' ||
     url.password !== '' ||
+    url.hostname.includes('*') ||
     url.pathname !== '/' ||
     url.search !== '' ||
     url.hash !== '' ||

@@ -16,7 +16,9 @@ const MARKETPLACE_MATCHES = [
 function originPattern(raw: string | undefined): string | null {
   if (!raw) return null;
   try {
-    const origin = new URL(raw).origin;
+    const url = new URL(raw);
+    if (url.hostname.includes('*')) throw new Error('Wildcard public origins are forbidden');
+    const origin = url.origin;
     return `${origin}/*`;
   } catch {
     throw new Error(`Invalid public extension URL: ${raw}`);
@@ -44,6 +46,9 @@ export default defineConfig({
       name: process.env.WXT_PUBLIC_PRODUCT_NAME || 'Desk Swap',
       description: 'Atomic Solana swaps for allowlisted vaulted collectibles.',
       version: '0.1.0',
+      // Trusted signer sender binding relies on runtime.MessageSender
+      // documentId/documentLifecycle, available from Chromium 106 onward.
+      minimum_chrome_version: '106',
       permissions: [
         'sidePanel',
         'storage',

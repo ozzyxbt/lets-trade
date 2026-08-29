@@ -35,7 +35,7 @@ const Base64Schema = z
 const DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
 export const TrustedSignerCapabilitySchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const SecretTokenSchema = TrustedSignerCapabilitySchema;
-const ExtensionIdSchema = z.string().regex(/^[a-p]{32}$/);
+export const TrustedSignerExtensionIdSchema = z.string().regex(/^[a-p]{32}$/);
 const DocumentIdSchema = z.string().min(1).max(256);
 const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveSafeIntegerSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -51,6 +51,7 @@ function exactOriginSchema(options: { allowDevelopmentLoopback: boolean }): z.Zo
         url.origin !== value ||
         url.username !== '' ||
         url.password !== '' ||
+        url.hostname.includes('*') ||
         url.pathname !== '/' ||
         url.search !== '' ||
         url.hash !== ''
@@ -86,7 +87,7 @@ const MarketplaceOriginSchema = z
 
 export const TrustedSignerContextSchema = z
   .object({
-    extensionId: ExtensionIdSchema,
+    extensionId: TrustedSignerExtensionIdSchema,
     signerOrigin: z.string().url().max(256),
     signerPath: z.literal(TRUSTED_SIGNER_PATH),
     marketplaceOrigin: MarketplaceOriginSchema,
@@ -259,7 +260,7 @@ export async function validateTrustedSignerRequest(
   );
   if (
     request.body.context.signerOrigin !== expectedOrigin ||
-    request.body.context.extensionId !== ExtensionIdSchema.parse(expected.extensionId)
+    request.body.context.extensionId !== TrustedSignerExtensionIdSchema.parse(expected.extensionId)
   ) {
     throw new Error('Trusted signer request targets a different origin or extension');
   }
@@ -274,6 +275,39 @@ export async function validateTrustedSignerRequest(
   const canonical = await createTrustedSignerRequest(request.body);
   if (canonical.requestDigestHex !== request.requestDigestHex) {
     throw new Error('Trusted signer request digest differs from its complete command');
+  }
+  return canonical;
+}
+
+/**
+ * Validates a hostile persisted request without reapplying the short request
+ * TTL. Phase transitions and completed-result recovery enforce their own
+ * inclusive expiry boundaries after this canonical integrity check.
+ */
+export async function validatePersistedTrustedSignerRequest(
+  raw: unknown,
+  expected: {
+    signerOrigin: string;
+    extensionId: string;
+    allowDevelopmentLoopback?: boolean;
+  },
+): Promise<TrustedSignerRequest> {
+  const request = TrustedSignerRequestSchema.parse(raw);
+  const signerOrigin = parseTrustedSignerOrigin(
+    expected.signerOrigin,
+    expected.allowDevelopmentLoopback === undefined
+      ? {}
+      : { allowDevelopmentLoopback: expected.allowDevelopmentLoopback },
+  );
+  if (
+    request.body.context.signerOrigin !== signerOrigin ||
+    request.body.context.extensionId !== TrustedSignerExtensionIdSchema.parse(expected.extensionId)
+  ) {
+    throw new Error('Persisted trusted signer request has a different configured binding');
+  }
+  const canonical = await createTrustedSignerRequest(request.body);
+  if (canonical.requestDigestHex !== request.requestDigestHex) {
+    throw new Error('Persisted trusted signer request digest differs from its complete command');
   }
   return canonical;
 }
@@ -319,7 +353,7 @@ export function normalizeTrustedSignerSender(
   const url = new URL(raw.url);
   const fragment = new URLSearchParams(url.hash.slice(1));
   const fragmentEntries = [...fragment.entries()];
-  const extensionId = ExtensionIdSchema.parse(expected.extensionId);
+  const extensionId = TrustedSignerExtensionIdSchema.parse(expected.extensionId);
   const capability = SecretTokenSchema.parse(expected.capability);
   if (
     raw.origin !== signerOrigin ||
@@ -429,6 +463,117 @@ export const TrustedSignerExternalMessageSchema = z.discriminatedUnion('type', [
 
 export type TrustedSignerExternalMessage = z.infer<typeof TrustedSignerExternalMessageSchema>;
 
+const ExternalSuccessCommonShape = {
+  ...ExternalCommonShape,
+  ok: z.literal(true),
+  claimId: SecretTokenSchema,
+  revision: NonnegativeSafeIntegerSchema,
+} as const;
+
+const ExternalClaimedCommonShape = {
+  ...ExternalSuccessCommonShape,
+  request: TrustedSignerRequestSchema,
+} as const;
+
+const TrustedSignerClaimedResponseObjectSchema = z
+  .object({
+    ...ExternalClaimedCommonShape,
+    type: z.literal('TRUSTED_SIGNER_CLAIMED'),
+  })
+  .strict();
+
+export const TrustedSignerClaimedResponseSchema =
+  TrustedSignerClaimedResponseObjectSchema.superRefine((value, context) => {
+    if (value.capability !== value.request.body.capability) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['capability'],
+        message: 'Claimed response capability differs from its exact request',
+      });
+    }
+  });
+
+export type TrustedSignerClaimedResponse = z.infer<typeof TrustedSignerClaimedResponseSchema>;
+
+const ExternalTransitionAckCommonShape = {
+  ...ExternalSuccessCommonShape,
+  requestId: z.string().uuid(),
+  requestDigestHex: DigestSchema,
+} as const;
+
+export const TrustedSignerPromptStartedAckSchema = z
+  .object({
+    ...ExternalTransitionAckCommonShape,
+    type: z.literal('TRUSTED_SIGNER_PROMPT_STARTED_ACK'),
+  })
+  .strict();
+
+export type TrustedSignerPromptStartedAck = z.infer<typeof TrustedSignerPromptStartedAckSchema>;
+
+export const TrustedSignerCompleteAckSchema = z
+  .object({
+    ...ExternalTransitionAckCommonShape,
+    type: z.literal('TRUSTED_SIGNER_COMPLETE_ACK'),
+  })
+  .strict();
+
+export type TrustedSignerCompleteAck = z.infer<typeof TrustedSignerCompleteAckSchema>;
+
+export const TrustedSignerCancelAckSchema = z
+  .object({
+    ...ExternalTransitionAckCommonShape,
+    type: z.literal('TRUSTED_SIGNER_CANCEL_ACK'),
+  })
+  .strict();
+
+export type TrustedSignerCancelAck = z.infer<typeof TrustedSignerCancelAckSchema>;
+
+export const TrustedSignerExternalErrorCodeSchema = z.enum([
+  'INVALID_MESSAGE',
+  'UNTRUSTED_SENDER',
+  'CAPABILITY_UNAVAILABLE',
+  'TRANSITION_REJECTED',
+  'PERSISTENCE_FAILED',
+  'INTERNAL_ERROR',
+]);
+
+export type TrustedSignerExternalErrorCode = z.infer<typeof TrustedSignerExternalErrorCodeSchema>;
+
+export const TrustedSignerErrorResponseSchema = z
+  .object({
+    protocol: z.literal(TRUSTED_SIGNER_PROTOCOL),
+    version: z.literal(TRUSTED_SIGNER_PROTOCOL_VERSION),
+    type: z.literal('TRUSTED_SIGNER_ERROR'),
+    ok: z.literal(false),
+    code: TrustedSignerExternalErrorCodeSchema,
+  })
+  .strict();
+
+export type TrustedSignerErrorResponse = z.infer<typeof TrustedSignerErrorResponseSchema>;
+
+export const TrustedSignerExternalResponseSchema = z
+  .discriminatedUnion('type', [
+    TrustedSignerClaimedResponseObjectSchema,
+    TrustedSignerPromptStartedAckSchema,
+    TrustedSignerCompleteAckSchema,
+    TrustedSignerCancelAckSchema,
+    TrustedSignerErrorResponseSchema,
+  ])
+  .superRefine((value, context) => {
+    if (
+      value.type === 'TRUSTED_SIGNER_CLAIMED' &&
+      value.capability !== value.request.body.capability
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['capability'],
+        message: 'Claimed response capability differs from its exact request',
+      });
+    }
+  });
+
+export type TrustedSignerExternalResponse = z.infer<typeof TrustedSignerExternalResponseSchema>;
+
 export function createSecretToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return bytesToBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
@@ -446,7 +591,7 @@ export function trustedSignerLaunchUrl(input: {
       ? {}
       : { allowDevelopmentLoopback: input.allowDevelopmentLoopback },
   );
-  const extensionId = ExtensionIdSchema.parse(input.extensionId);
+  const extensionId = TrustedSignerExtensionIdSchema.parse(input.extensionId);
   const capability = SecretTokenSchema.parse(input.capability);
   const fragment = new URLSearchParams({ extension: extensionId, capability });
   return `${origin}${TRUSTED_SIGNER_PATH}#${fragment.toString()}`;

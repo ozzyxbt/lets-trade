@@ -5,6 +5,8 @@ import {
   createTrustedSignerRequest,
   normalizeTrustedSignerSender,
   parseTrustedSignerOrigin,
+  TrustedSignerClaimedResponseSchema,
+  TrustedSignerExternalResponseSchema,
   trustedSignerLaunchUrl,
   validateTrustedSignerRequest,
   type TrustedSignerRequestBody,
@@ -50,9 +52,17 @@ async function signMessageBody(
 describe('trusted signer origin and sender', () => {
   it('allows exact HTTPS origins and explicit 127.0.0.1 development origins only', () => {
     expect(parseTrustedSignerOrigin(signerOrigin)).toBe(signerOrigin);
-    expect(() => parseTrustedSignerOrigin('http://signer.desk.example')).toThrow();
-    expect(() => parseTrustedSignerOrigin('https://signer.desk.example/path')).toThrow();
-    expect(() => parseTrustedSignerOrigin('https://collectorcrypt.com')).toThrow();
+    for (const hostileOrigin of [
+      'http://signer.desk.example',
+      'https://signer.desk.example/path',
+      'https://collectorcrypt.com',
+      'https://*',
+      'https://*.desk.example',
+      'https://foo*bar.desk.example',
+      'https://%2A',
+    ]) {
+      expect(() => parseTrustedSignerOrigin(hostileOrigin)).toThrow();
+    }
     expect(() =>
       parseTrustedSignerOrigin('http://127.0.0.1:4173', { allowDevelopmentLoopback: true }),
     ).not.toThrow();
@@ -163,5 +173,70 @@ describe('trusted signer request binding', () => {
       messageBase64: bytesToBase64(new TextEncoder().encode('substituted-message')),
     });
     await expect(createTrustedSignerRequest(body)).rejects.toThrow(/payload digest/u);
+  });
+});
+
+describe('trusted signer external response envelopes', () => {
+  it('strictly binds a claimed request and transition acknowledgements', async () => {
+    const request = await createTrustedSignerRequest(await signMessageBody());
+    const claimed = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      type: 'TRUSTED_SIGNER_CLAIMED' as const,
+      ok: true as const,
+      capability,
+      claimId: 'B'.repeat(43),
+      revision: 1,
+      request,
+    };
+    expect(TrustedSignerClaimedResponseSchema.parse(claimed)).toEqual(claimed);
+    expect(TrustedSignerExternalResponseSchema.parse(claimed)).toEqual(claimed);
+    expect(() =>
+      TrustedSignerExternalResponseSchema.parse({
+        ...claimed,
+        capability: 'C'.repeat(43),
+      }),
+    ).toThrow(/differs from its exact request/u);
+    expect(() =>
+      TrustedSignerExternalResponseSchema.parse({ ...claimed, leakedDetail: 'never echo errors' }),
+    ).toThrow();
+
+    const correlation = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      ok: true as const,
+      capability,
+      claimId: claimed.claimId,
+      requestId: request.body.requestId,
+      requestDigestHex: request.requestDigestHex,
+      revision: 2,
+    };
+    for (const type of [
+      'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
+      'TRUSTED_SIGNER_COMPLETE_ACK',
+      'TRUSTED_SIGNER_CANCEL_ACK',
+    ] as const) {
+      expect(TrustedSignerExternalResponseSchema.parse({ ...correlation, type })).toEqual({
+        ...correlation,
+        type,
+      });
+    }
+  });
+
+  it('exposes only a closed generic error code set', () => {
+    const error = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      type: 'TRUSTED_SIGNER_ERROR' as const,
+      ok: false as const,
+      code: 'PERSISTENCE_FAILED' as const,
+    };
+    expect(TrustedSignerExternalResponseSchema.parse(error)).toEqual(error);
+    expect(() =>
+      TrustedSignerExternalResponseSchema.parse({ ...error, message: 'storage internals' }),
+    ).toThrow();
+    expect(() =>
+      TrustedSignerExternalResponseSchema.parse({ ...error, code: 'RETRY_WALLET_PROMPT' }),
+    ).toThrow();
   });
 });
