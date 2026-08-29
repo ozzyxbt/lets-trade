@@ -183,6 +183,14 @@ jobs:
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit
 
+      # Clippy/tests with all features leave a large host-mounted target tree.
+      # Reclaim it before the two clean Anchor builds so runner disk pressure
+      # cannot turn deterministic artifact verification into an OS error 28.
+      - name: Reclaim Rust target space
+        run: |
+          cargo clean
+          df -h .
+
       - name: Build deterministic IDL
         run: |
           anchor build
