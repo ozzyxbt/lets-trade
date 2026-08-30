@@ -18,7 +18,18 @@ const WorkflowRecordSchema = z
     workflowId: z.string(),
     reviewedTransaction: z.unknown(),
     orchestration: z.unknown(),
-    walletPromptClaim: z.unknown().nullable().optional(),
+    walletPromptClaim: z
+      .object({
+        phase: z.literal('prelaunch'),
+        requestedAtMs: z.number().int().nonnegative(),
+      })
+      .strict()
+      .nullable()
+      .optional(),
+    trustedSignerHandoffPhase: z
+      .enum(['issued', 'launch_attempted', 'consumed_pending_ack', 'cancelled_pending_ack'])
+      .nullable()
+      .optional(),
     sendClaim: z.unknown().nullable().optional(),
     altLifecycleState: z.unknown().nullable().optional(),
     expiresAtMs: z.number().int().positive().optional(),
@@ -26,7 +37,7 @@ const WorkflowRecordSchema = z
     observationOnly: z.boolean().optional(),
     canAbandon: z.boolean().optional(),
   })
-  .passthrough();
+  .strict();
 
 const WorkflowErrorSchema = z
   .object({
@@ -71,6 +82,12 @@ export type ReviewedWorkflowView = Readonly<{
   orchestration: TransactionOrchestrationState;
   action: TransactionOrchestrationAction;
   walletPromptInterrupted: boolean;
+  trustedSignerHandoffPhase:
+    | 'issued'
+    | 'launch_attempted'
+    | 'consumed_pending_ack'
+    | 'cancelled_pending_ack'
+    | null;
   postSendObservationOnly: boolean;
   documentMatches: boolean;
   canAbandon: boolean;
@@ -124,6 +141,7 @@ export function parseReviewedWorkflowResponse(
     action: getTransactionOrchestrationAction(orchestration),
     walletPromptInterrupted:
       record.walletPromptClaim !== null && record.walletPromptClaim !== undefined,
+    trustedSignerHandoffPhase: record.trustedSignerHandoffPhase ?? null,
     postSendObservationOnly:
       (record.sendClaim !== null && record.sendClaim !== undefined) ||
       orchestration.sendAttempts > 0 ||

@@ -161,10 +161,10 @@ describe('reviewed workflow UI boundary', () => {
             reviewedTransaction: expected.reviewedTransaction,
             orchestration: expected.orchestration,
             walletPromptClaim: {
-              generation: 0,
-              requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
+              phase: 'prelaunch',
               requestedAtMs: 1_800_000_000_000,
             },
+            trustedSignerHandoffPhase: 'launch_attempted',
           },
           action: null,
         },
@@ -172,6 +172,7 @@ describe('reviewed workflow UI boundary', () => {
       expected,
     );
     expect(view?.walletPromptInterrupted).toBe(true);
+    expect(view?.trustedSignerHandoffPhase).toBe('launch_attempted');
     expect(view?.action.kind).toBe('simulate_exact_unsigned_transaction');
   });
 

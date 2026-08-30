@@ -2,7 +2,7 @@
 
 Status: **Provisional; partial native-local candidate evidence, economic activation blocked**
 
-Last reviewed: 2026-08-27
+Last reviewed: 2026-08-31
 
 ## Source and assurance notice
 
@@ -22,7 +22,8 @@ In scope:
 
 - Collector Crypt and Phygitals pages, their untrusted DOM/data, and page navigation;
 - MV3 content script, route watcher, background worker, and side panel;
-- the reviewed transaction gate, fail-closed wallet policy, and future separately authenticated signer transport;
+- the reviewed transaction/message gates, fail-closed wallet policy, dormant
+  trusted-signer handoff, and future separately authenticated signer deployment;
 - canonical offer encoder/decoder and transaction builders;
 - Fastify API, PostgreSQL, outbox/jobs, indexer, RPC/WebSocket/provider adapters;
 - the `desk_settlement` Anchor program, PDAs, token/metadata CPI boundaries, allowlist, pause, and upgrade authority;
@@ -73,11 +74,13 @@ Untrusted marketplace page / DOM / page JS
               | chain observations, not settlement authority
        indexer/reconciler
 
+Reviewed transaction/message workflows <-> dormant handoff controller
+              | session-only capability/claim; nonsecret outer correlation
 Configured-build-only inert Desk signer router <-> exact-origin session protocol state
-              | [no provider, signature authority, send, or activation]
+              | [no provider, authenticated wallet session, send, or activation]
 
-Future separately activated trusted signer [not implemented]
-              | exact reviewed signed transaction
+Undeployed Desk signer app + raw-sign wallet adapter [activation blockers]
+              | provider-time live outer authorization also absent
               +-----------------------------------------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
@@ -131,13 +134,13 @@ case; it is not browser-wallet, devnet, deployment, audit, or release evidence.
 | P-12 | Expired offer accepted due to client/server clock                                |     High | Enforce `Clock.unix_timestamp < expiry`; UI only advisory                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Equality/boundary program tests                                              | Program                    | Native-local expired rejection passed; full boundary matrix unverified                                              |
 | P-13 | Stale/replaced delegate drains or misrepresents maker sources                    |     High | Exact source owner/delegate/allowance/balance checks; stale projection; warning on replacement                                                                                                                                                                                                                                                                                                                                                                                                                                                | Revoke/replace/insufficient tests                                            | Program + Client + Indexer | Native-local revoked delegate passed; replace/insufficient matrix unverified                                        |
 | P-14 | Compute/account/transaction limits cause denial or unsafe hard-coded basket size |   Medium | Measure `1..N`; configure bounded max; simulate; no guessed benchmark                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Retained compute/size/account measurements                                   | Program + Client           | Native-local N=1..4 measured; candidate max 2; deployed bound unverified                                            |
-| E-01 | Hostile page invokes, spoofs, or proxies an extension wallet method              | Critical | No production wallet operation crosses marketplace page world; economic and trusted-transport policy is fail-closed; configured builds accept only the exact Chrome-authenticated Desk origin/tab/document/top-frame plus a one-shot capability and complete request digest; blank builds expose no listener                                                                                                                                                                                                                                  | Correct-channel/proxy malicious-page tests with zero provider calls          | Extension                  | Inert external router/session transitions unit tested; signer deployment/provider/E2E and activation remain blocked |
+| E-01 | Hostile page invokes, spoofs, or proxies an extension wallet method              | Critical | No production wallet operation crosses marketplace page world; both activation flags are immutable literal `false`; configured builds accept only the exact Chrome-authenticated Desk origin/tab/document/top-frame plus a session-only one-shot capability and complete request digest; provider-time `PROMPT_STARTED` must also re-authorize the live outer marketplace tab/document, route/domain, and action; blank builds expose no listener                                                                                             | Correct-channel/proxy malicious-page tests with zero provider calls          | Extension                  | Handoff unit tested/dormant; the outer hook, signer/provider and Chrome/Brave wallet E2E remain activation blockers |
 | E-02 | Stale tab/SPA context signs for a previous asset                                 | Critical | Scope by tab/route/mint; abort on route change and after wallet prompt; clear unresolved context                                                                                                                                                                                                                                                                                                                                                                                                                                              | Navigation/tab-switch/race tests                                             | Extension                  | Required, unverified                                                                                                |
 | E-03 | Ambiguous or drifted DOM resolves wrong mint                                     | Critical | Adapter-specific evidence; all candidates agree; RPC/capability validation; safe failure                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Conflict/missing/drift fixtures and dated smoke                              | Extension                  | Required, unverified                                                                                                |
 | E-04 | Backend/page substitutes a serialized transaction                                | Critical | Client deterministic builder or semantic decode; expected program/instruction/account/amount comparison; simulation                                                                                                                                                                                                                                                                                                                                                                                                                           | Mutation tests for every economic field/instruction                          | Client + Extension         | Required, unverified                                                                                                |
 | E-05 | XSS/phishing through note, label, URL, or image                                  |     High | Plain-text rendering; URL allow rules; no raw HTML; CSP; sanitize/limit note                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | XSS fixture suite and CSP inspection                                         | Extension + API            | Required, unverified                                                                                                |
 | E-06 | Broad permissions or remote code expands compromise blast radius                 |     High | Exact host/connect origins; no `<all_urls>`, remote code, `eval`, inline executable script; minimal resources                                                                                                                                                                                                                                                                                                                                                                                                                                 | Manifest/bundle policy checks                                                | Extension + Release        | Required, unverified                                                                                                |
-| E-07 | Secret or signed material persists beyond bounded private recovery scope         |     High | Never store secrets; exact-bound reviewed/signed recovery bytes live only in extension-private local storage; resource expiry permanently forbids prompts/new sends/re-sends, while an already-attempted exact signature may only be polled/terminalized without an economic side effect until the 24-hour privacy cap; strict schema, size, digest, signer and operation binding; startup/housekeeping physical purge; explicit interrupted-prompt acknowledgement; never log, sync, upload as recovery data, or retain provider/DOM objects | Expiry/purge and tamper tests; storage/telemetry audit and secret scan       | Extension                  | P0 logical expiry, observation-only recovery, startup purge, and tamper paths unit tested; release audit required   |
+| E-07 | Secret or signed material persists beyond bounded private recovery scope         |     High | Capability/claim secrets only in trusted-context `chrome.storage.session`; the outer local workflow keeps digest-bound nonsecret correlation and exact recovery bytes; expiry forbids prompts/new sends/re-sends; an attempted exact signature only polls/terminalizes through the 24-hour cap; strict schema/size/digest/signer/operation binding, startup purge, pull-only terminal recovery, durable receipt before exact session ACK, and explicit ambiguous-launch abandonment; never log, sync, upload, or retain provider/DOM objects. | Expiry/purge, cancellation/ACK-crash, replay, and tamper tests               | Extension                  | Handoff/ACK recovery and expiry/tamper paths unit tested; release audit required                                    |
 | A-01 | Forged/malformed/spam offer enters discovery                                     |     High | Decode/re-encode equality, maker signature/domain checks, current validity, idempotency, rate/body limits                                                                                                                                                                                                                                                                                                                                                                                                                                     | API integration and abuse tests                                              | API                        | Required, unverified                                                                                                |
 | A-02 | API marks fake settlement/cancel status                                          |     High | Chain-derived state only; receipt/event/nonce evidence; monotonic rules with slot/finality                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Direct-status rejection and reconciliation tests                             | API + Indexer              | Required, unverified                                                                                                |
 | A-03 | Indexer misses, duplicates, or reorgs an event                                   |     High | Unique event key, durable cursor, finalized backfill/reconcile, rollback policy                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Disconnect/restart/gap/reorg tests                                           | Indexer                    | Required, unverified                                                                                                |
@@ -202,9 +205,21 @@ wallet-shaped provider can proxy different bytes into a real wallet, retain the
 malicious signature, and return a value that Desk later rejects. Post-return
 byte and signature verification cannot revoke that exfiltrated signature.
 Consequently, no production wallet operation crosses the marketplace page world.
-Any future economic build requires the separately authenticated,
-extension-controlled or Desk-controlled signer transport and the pre-prompt,
-post-prompt, and pre-send checks specified by [ADR A12](adr/A12-trusted-wallet-transport.md).
+The dormant handoff controller now binds reviewed transaction and message
+workflows to session-only capabilities and nonsecret outer correlation, and
+recovers completion or cancellation only by explicit pull. It persists a
+durable outer completion/cancellation receipt before exact session ACK and
+requires explicit abandonment instead of automatically re-prompting after an
+ambiguous launch. These controls do not authenticate or invoke a wallet.
+
+Any economic build still requires the separately authenticated,
+extension-controlled or Desk-controlled signer application and wallet adapter,
+plus the pre-prompt, post-prompt, and pre-send checks specified by
+[ADR A12](adr/A12-trusted-wallet-transport.md). In particular, the current
+provider-time `PROMPT_STARTED` path lacks the required live authorization of the
+outer marketplace tab/document, route/domain, and reviewed action. Both
+immutable activation flags must remain literal `false` until that hook, the real
+signer/provider deployment, and real Chrome/Brave wallet E2E exist.
 
 ### Chain projection
 
@@ -220,6 +235,15 @@ not promote a server assertion directly to settled.
 
 - Do not request or store a seed phrase or private key under any circumstance.
 - Do not place admin keys, RPC webhook secrets, database credentials, or extension signing keys in client-prefixed environment variables.
+- A trusted-signer capability and signer-document claim may exist only in
+  trusted-context `chrome.storage.session` (and the capability in the signer URL
+  fragment). They must never enter `chrome.storage.local`, a public workflow
+  projection, a log, analytics, or a backend request. The outer workflow may
+  retain only separately digest-bound, nonsecret lifecycle correlation.
+- The future signer app must consume the capability from `location.hash` and
+  immediately scrub the fragment with `history.replaceState` before provider or
+  third-party code loads. Back/forward, browser history, and session restore must
+  not resurrect usable authority; this remains real-browser activation evidence.
 - To prevent duplicate prompts or ambiguous resubmission after an MV3 worker interruption, extension-private `chrome.storage.local` may temporarily hold the exact reviewed command, canonical/message bytes, signed transaction bytes, and public signature needed for recovery. Every record is operation- and signer-bound, size-limited, and validated before use. Resource expiry permanently forbids any wallet prompt, new send, re-send, or other economic authorization. If the exact signature was already attempted, the record may only poll and terminalize that signature without another side effect until all use ends at 24 hours. It is physically removed by the next successful background startup/housekeeping purge. A closed or continuously dormant browser can defer physical deletion; no expired record may authorize or resume an economic operation. It must not contain a private key, seed phrase, wallet provider object, raw DOM, or unrelated browsing data.
 - Recovery material is local browser-profile data, not a secret vault. Do not sync it, upload it as a recovery record, send it to analytics, or write it to logs. Intentional publication of the public canonical offer and maker signature to the offer API is a separate protocol action, not recovery synchronization. A browser-profile/extension compromise remains capable of reading public signed material before physical purge; exact intent binding, short usability, and startup purge limit the blast radius but do not make the profile trusted.
 - Pseudonymize wallet addresses in telemetry by default; salt/rotation and retention need an operational policy before collection.
@@ -253,11 +277,20 @@ Native-local P0 candidate (narrow harness scope only):
       late-leg rollback, and competing-fill cases produced the expected state.
 - [ ] An authenticated browser-wallet transport and extension
       simulate/sign/send/finalized E2E exist. Economic actions remain disabled.
-- [x] The future hosted signer channel has strict origin/sender/request schemas
-      and one-shot prompt transitions. Configured builds persist them in
-      trusted-context-only session storage; default builds expose neither an
-      external web messaging match nor a listener, and all builds contain no
-      provider call.
+- [x] The dormant hosted signer channel has strict origin/sender/request schemas
+      and one-shot prompt transitions. Configured builds persist capability and
+      claim secrets in trusted-context-only session storage; default builds
+      expose neither an external web messaging match nor a listener, and all
+      builds contain no provider call.
+- [x] Reviewed transaction and message workflows implement session-only internal
+      issuance, digest-bound nonsecret outer correlation, pull-only completion
+      and cancellation recovery, explicit ambiguous-launch abandonment, and
+      crash-safe durable receipt before exact session ACK. Both immutable flags
+      remain literal `false`.
+- [ ] The provider-time `PROMPT_STARTED` transition re-authorizes the live outer
+      marketplace tab/document, route/domain, and reviewed action, and the
+      deployed signer plus authenticated raw-sign wallet adapter pass real
+      Chrome/Brave wallet E2E. Activation is forbidden until this passes.
 
 Before any devnet demo is represented as complete:
 

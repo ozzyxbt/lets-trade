@@ -415,6 +415,19 @@ describe('trusted signer serialized coordinator', () => {
       reason: 'USER_REJECTED' as const,
       nowMs: nowMs + 2,
     };
+    await expect(
+      afterWorkerRestart.acknowledgeCancelledHandoff({
+        capability: cancellationCapability,
+        claimId,
+        requestId: cancellationRequest.body.requestId,
+        requestDigestHex: cancellationRequest.requestDigestHex,
+        reason: 'USER_REJECTED',
+        cancelledAtMs: nowMs + 2,
+        promptStartedAtMs: null,
+        nowMs: nowMs + 3,
+      }),
+    ).rejects.toThrow(/exact cancelled/u);
+    expect(persistence.records.get(cancellationCapability)).toMatchObject({ phase: 'claimed' });
     persistence.failNextWrite = true;
     await expect(afterWorkerRestart.cancel(cancellationInput)).rejects.toThrow(
       /simulated write failure/u,
@@ -423,6 +436,33 @@ describe('trusted signer serialized coordinator', () => {
     await expect(afterWorkerRestart.cancel(cancellationInput)).resolves.toMatchObject({
       phase: 'cancelled',
     });
+    const cancellationHandoff = {
+      capability: cancellationCapability,
+      claimId,
+      requestId: cancellationRequest.body.requestId,
+      requestDigestHex: cancellationRequest.requestDigestHex,
+      reason: 'USER_REJECTED' as const,
+      cancelledAtMs: nowMs + 2,
+      promptStartedAtMs: null,
+      nowMs: nowMs + 3,
+    };
+    await expect(
+      afterWorkerRestart.acknowledgeCancelledHandoff({
+        ...cancellationHandoff,
+        reason: 'WALLET_ERROR',
+      }),
+    ).rejects.toThrow(/exact cancelled/u);
+    persistence.failNextRemove = true;
+    await expect(
+      afterWorkerRestart.acknowledgeCancelledHandoff(cancellationHandoff),
+    ).rejects.toThrow(/simulated remove failure/u);
+    expect(persistence.records.get(cancellationCapability)).toMatchObject({
+      phase: 'cancelled',
+    });
+    await expect(
+      afterWorkerRestart.acknowledgeCancelledHandoff(cancellationHandoff),
+    ).resolves.toBeUndefined();
+    expect(persistence.records.has(cancellationCapability)).toBe(false);
   });
 
   it('removes only one exact downstream handoff under an acknowledgement race', async () => {

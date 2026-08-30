@@ -1,7 +1,8 @@
 # A12: Require a trusted wallet transport outside marketplace page world
 
-- Status: Accepted; channel scaffold selected, blocks economic activation
+- Status: Accepted; dormant channel handoff implemented, blocks economic activation
 - Date: 2026-08-27
+- Last updated: 2026-08-31
 
 ## Context
 
@@ -32,10 +33,11 @@ including `connect`, `signMessage`, `signTransaction`, or
 `signAndSendTransaction`.
 
 The current extension keeps both economic actions and trusted wallet transport
-behind immutable fail-closed policy. Transaction construction, exact-byte
-simulation, persisted orchestration, signature verification, send recovery, and
-finalized observation may be implemented and tested independently, but no
-marketplace wallet prompt is reachable.
+behind immutable fail-closed policy. `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and
+`ECONOMIC_ACTIONS_ENABLED` are both literal `false`. Transaction construction,
+exact-byte simulation, persisted orchestration, signature verification, send
+recovery, and finalized observation may be implemented and tested
+independently, but no wallet prompt is reachable.
 
 Economic activation requires a separately reviewed transport with all of these
 properties:
@@ -84,9 +86,13 @@ URL.
 2. The background creates a 256-bit one-shot capability, binds the complete
    request digest, account (except non-authorizing discovery), chain, operation,
    active marketplace `documentId`, target mint, issued time, and expiry, and
-   opens the preselected signer tab with `noopener`. Only the public extension
-   ID and capability appear in the URL fragment; payload bytes never enter a
-   URL, referrer, log, or backend request.
+   persists that secret only in `chrome.storage.session`. The outer reviewed
+   workflow retains only a separately digest-bound, nonsecret lifecycle
+   correlation; it never contains the capability or signer-document claim ID.
+   The controller pre-creates an inactive blank signer tab, persists issuance
+   and launch-attempt state, then navigates that exact tab once. Only the public
+   extension ID and capability appear in the URL fragment; payload bytes never
+   enter a URL, referrer, log, or backend request.
 3. The signer calls `chrome.runtime.sendMessage(extensionId, ...)`. Before
    releasing any request bytes, the background must verify Chrome's
    `sender.origin`, URL origin and exact `/extension-wallet/v1/` path, top-level
@@ -108,9 +114,11 @@ URL.
    authorizes a provider call or send; downstream post-prompt validators still
    reject an expired resource or blockhash.
    `prompt_started` evidence is not purged at request expiry, and a late
-   same-claim completion or user rejection remains recordable. The surrounding
-   reviewed workflow must still require its existing explicit interrupted-prompt
-   acknowledgement before any fresh capability can be created.
+   same-claim completion or user rejection remains recordable. Transaction and
+   message workflows recover completion or cancellation by explicit pull; they
+   never receive a pushed result or automatically launch another prompt. A
+   session-missing ambiguous launch requires explicit abandonment and a fresh
+   review before any new capability can be created.
 5. Wallet discovery is non-authorizing. The returned address must complete the
    existing short-lived Desk confirmation challenge before it can become an
    expected account. Every message or transaction signing request is then bound
@@ -122,16 +130,26 @@ sender normalization, canonical payload/request digests, and the one-shot state
 transitions. Its exported coordinator serializes each capability's complete
 read-transition-write sequence and acknowledges only after persistence; race
 tests prove two simultaneous claim or prompt-start messages cannot both succeed.
-It deliberately contains no provider invocation. The extension now supplies a
+It deliberately contains no provider invocation. The extension supplies a
 revisioned `chrome.storage.session` adapter and an exact-sender
 `onMessageExternal` router only when the build names the trusted origin. Blank
 default builds register no listener and omit `externally_connectable`. The
-configured router can transition only previously issued capabilities; external
-messages cannot issue, recover, hand off, prompt a provider, send, or change an
-activation flag. Returned completion bytes remain unverified transport input
-until the existing extension cryptographic and semantic gates accept and
-durably consume them. There is still no deployed signer application, wallet
-adapter, provider invocation, or enabled economic flag.
+configured router can transition only capabilities issued internally by an
+exact reviewed transaction or message workflow; external messages cannot issue,
+recover, hand off, prompt a provider, send, or change an activation flag.
+
+The extension-side handoff controller and both reviewed workflow types now
+implement and unit-test session-only issuance, nonsecret outer correlation,
+pull-only completion/cancellation recovery, and explicit abandonment of an
+unresolved launch. A completed result passes the existing cryptographic,
+semantic, and live-state gates before the outer workflow atomically persists
+the signed result with a `consumed_pending_ack` receipt; cancellation similarly
+persists `cancelled_pending_ack`. Only then does the controller exact-ACK and
+delete the matching session record, so a worker crash can retry cleanup without
+another prompt or losing a durably accepted result. These paths are dormant
+because both immutable activation flags remain false. There is still no deployed
+signer application or domain, authenticated wallet session, wallet adapter,
+provider invocation, or real-wallet evidence.
 
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:
@@ -167,12 +185,20 @@ until those items and the deployment controls below exist.
   a restrictive CSP, `Referrer-Policy: no-referrer`, and opener isolation;
 - pin and review the exact Phantom Browser SDK/provider path and any Phantom
   Portal origin/app registration required by that version;
-- integrate capability issuance and the downstream cryptographic handoff with
-  the existing reviewed-workflow prompt claims, without changing either
-  immutable false activation flag;
+- add a provider-time `PROMPT_STARTED` authorization hook that re-reads and
+  authenticates the live outer marketplace tab/document, route/domain, and
+  reviewed action immediately before any signer adapter may invoke a wallet;
+  the current runtime authenticates its signer document and protocol transition
+  but does not perform this outer live authorization. Its last pre-ACK check
+  must also prove the exact signer tab/document remains the active visible
+  top-level tab, so activation is forbidden until both checks exist;
+- make signer startup consume the one-shot capability only from `location.hash`
+  and immediately scrub that fragment with `history.replaceState` before any
+  provider, analytics, or third-party code loads; prove back/forward, history,
+  and session restore cannot resurrect a usable capability;
 - retain malicious marketplace, signer navigation/reload, worker restart,
   replay, timeout, payload substitution, wrong account/chain, user rejection,
-  and real-wallet local-validator/devnet evidence; and
+  and real Chrome and Brave wallet/local-validator or devnet evidence; and
 - perform a new security review before `TRUSTED_WALLET_TRANSPORT_AVAILABLE` or
   `ECONOMIC_ACTIONS_ENABLED` can change.
 

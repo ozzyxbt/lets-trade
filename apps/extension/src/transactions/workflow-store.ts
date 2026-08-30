@@ -19,12 +19,16 @@ import {
   AuthenticatedDocumentBindingSchema,
   type AuthenticatedDocumentBinding,
 } from '../bridge/authenticated-document';
+import {
+  TrustedSignerOuterCorrelationSchema,
+  type TrustedSignerOuterCorrelation,
+} from '../bridge/trusted-signer-handoff';
 
-export const TRANSACTION_WORKFLOW_RECORD_VERSION = 2 as const;
+export const TRANSACTION_WORKFLOW_RECORD_VERSION = 3 as const;
 export const MAX_TRANSACTION_WORKFLOW_TTL_MS = 24 * 60 * 60_000;
 export const MAX_TRANSACTION_WORKFLOW_RECOVERY_MS = 24 * 60 * 60_000;
 export const TERMINAL_TRANSACTION_WORKFLOW_RETENTION_MS = 24 * 60 * 60_000;
-const STORAGE_PREFIX = 'desk:transaction-workflow:v2:';
+const STORAGE_PREFIX = 'desk:transaction-workflow:v3:';
 const STORAGE_FAMILY_PREFIX = 'desk:transaction-workflow:';
 
 const WorkflowIdSchema = z
@@ -33,6 +37,7 @@ const WorkflowIdSchema = z
   .max(128)
   .regex(/^[A-Za-z0-9._:-]+$/);
 const HexDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Base64Schema = z
   .string()
   .min(4)
@@ -47,9 +52,10 @@ const Base64Schema = z
 
 const WalletPromptClaimSchema = z
   .object({
-    generation: z.number().int().nonnegative(),
+    phase: z.literal('prelaunch'),
+    generation: NonnegativeSafeIntegerSchema,
     requestId: z.string().uuid(),
-    requestedAtMs: z.number().int().nonnegative(),
+    requestedAtMs: NonnegativeSafeIntegerSchema,
   })
   .strict();
 
@@ -76,6 +82,9 @@ const RawWorkflowRecordSchema = z
     orchestration: z.unknown(),
     signedTransactionBase64: Base64Schema.nullable(),
     walletPromptClaim: WalletPromptClaimSchema.nullable(),
+    walletPromptClaimBindingDigest: HexDigestSchema.nullable(),
+    trustedSignerHandoff: TrustedSignerOuterCorrelationSchema.nullable(),
+    trustedSignerHandoffBindingDigest: HexDigestSchema.nullable(),
     sendClaim: SendClaimSchema.nullable(),
     altLifecycleState: z.unknown().nullable(),
   })
@@ -97,6 +106,9 @@ export type TransactionWorkflowRecord = Readonly<{
   orchestration: TransactionOrchestrationState;
   signedTransactionBase64: string | null;
   walletPromptClaim: WalletPromptClaim | null;
+  walletPromptClaimBindingDigest: string | null;
+  trustedSignerHandoff: TrustedSignerOuterCorrelation | null;
+  trustedSignerHandoffBindingDigest: string | null;
   sendClaim: SendClaim | null;
   altLifecycleState: AddressLookupTableLifecycleState | null;
 }>;
@@ -123,6 +135,19 @@ export function transactionOperationForAction(
   }
 }
 
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  return `{${Object.entries(value as Record<string, unknown>)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, nested]) => `${JSON.stringify(key)}:${stableJson(nested)}`)
+    .join(',')}}`;
+}
+
+async function digestStableJson(value: unknown): Promise<string> {
+  return bytesToHex(await sha256(new TextEncoder().encode(stableJson(value))));
+}
+
 async function computeBindingDigest(input: {
   workflowId: string;
   reviewedTransaction: ReviewedTransactionCommand;
@@ -130,15 +155,7 @@ async function computeBindingDigest(input: {
   unsignedTransactionDigest: string;
   expiresAtMs: number;
 }): Promise<string> {
-  const stableJson = (value: unknown): string => {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
-    if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-    return `{${Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, nested]) => `${JSON.stringify(key)}:${stableJson(nested)}`)
-      .join(',')}}`;
-  };
-  const binding = stableJson([
+  return digestStableJson([
     TRANSACTION_WORKFLOW_RECORD_VERSION,
     input.workflowId,
     input.authenticatedDocument,
@@ -146,7 +163,58 @@ async function computeBindingDigest(input: {
     input.unsignedTransactionDigest,
     input.expiresAtMs,
   ]);
-  return bytesToHex(await sha256(new TextEncoder().encode(binding)));
+}
+
+async function computeTrustedSignerHandoffBindingDigest(
+  workflowBindingDigest: string,
+  handoff: TrustedSignerOuterCorrelation,
+): Promise<string> {
+  return digestStableJson([
+    'desk:transaction-trusted-signer-handoff:v1',
+    workflowBindingDigest,
+    handoff,
+  ]);
+}
+
+async function computeWalletPromptClaimBindingDigest(
+  workflowBindingDigest: string,
+  claim: WalletPromptClaim,
+): Promise<string> {
+  return digestStableJson([
+    'desk:transaction-wallet-prompt-claim:v1',
+    workflowBindingDigest,
+    claim,
+  ]);
+}
+
+export function createTransactionWalletPromptPrelaunchClaim(input: {
+  record: TransactionWorkflowRecord;
+  requestId: string;
+  requestedAtMs: number;
+}): WalletPromptClaim {
+  return WalletPromptClaimSchema.parse({
+    phase: 'prelaunch',
+    generation: input.record.orchestration.generation,
+    requestId: input.requestId,
+    requestedAtMs: input.requestedAtMs,
+  });
+}
+
+export async function bindTransactionTrustedSignerHandoff(input: {
+  record: TransactionWorkflowRecord;
+  handoff: TrustedSignerOuterCorrelation | null;
+}): Promise<
+  Pick<TransactionWorkflowRecord, 'trustedSignerHandoff' | 'trustedSignerHandoffBindingDigest'>
+> {
+  const handoff =
+    input.handoff === null ? null : TrustedSignerOuterCorrelationSchema.parse(input.handoff);
+  return {
+    trustedSignerHandoff: handoff,
+    trustedSignerHandoffBindingDigest:
+      handoff === null
+        ? null
+        : await computeTrustedSignerHandoffBindingDigest(input.record.bindingDigest, handoff),
+  };
 }
 
 export function extractReviewedTransactionSignature(
@@ -301,9 +369,78 @@ export async function parseTransactionWorkflowRecord(
   if (
     record.walletPromptClaim !== null &&
     (record.walletPromptClaim.generation !== orchestration.generation ||
-      orchestration.phase !== 'awaiting_signature')
+      orchestration.phase !== 'awaiting_signature' ||
+      record.signedTransactionBase64 !== null ||
+      record.walletPromptClaim.requestedAtMs < record.createdAtMs ||
+      record.walletPromptClaim.requestedAtMs > record.updatedAtMs)
   ) {
     throw new SolanaClientError('INTENT_MISMATCH', 'Persisted wallet prompt claim is invalid.');
+  }
+  if (
+    (record.walletPromptClaim === null) !== (record.walletPromptClaimBindingDigest === null) ||
+    (record.walletPromptClaim !== null &&
+      record.walletPromptClaimBindingDigest !==
+        (await computeWalletPromptClaimBindingDigest(
+          record.bindingDigest,
+          record.walletPromptClaim,
+        )))
+  ) {
+    throw new SolanaClientError('INTENT_MISMATCH', 'Persisted wallet prompt binding was tampered.');
+  }
+  if (
+    (record.trustedSignerHandoff === null) !==
+    (record.trustedSignerHandoffBindingDigest === null)
+  ) {
+    throw new SolanaClientError('INTENT_MISMATCH', 'Trusted signer handoff binding is incomplete.');
+  }
+  if (record.trustedSignerHandoff !== null) {
+    const handoff = record.trustedSignerHandoff;
+    const expectedHandoffBinding = await computeTrustedSignerHandoffBindingDigest(
+      record.bindingDigest,
+      handoff,
+    );
+    if (
+      expectedHandoffBinding !== record.trustedSignerHandoffBindingDigest ||
+      handoff.operation !== 'signTransaction' ||
+      handoff.expectedAddress !== reviewedTransaction.address ||
+      handoff.payloadDigestHex !== orchestration.unsignedTransactionDigest ||
+      handoff.issuedAtMs > record.updatedAtMs ||
+      (handoff.phase !== 'issued' && handoff.launchAttemptedAtMs > record.updatedAtMs) ||
+      (handoff.phase === 'consumed_pending_ack' && handoff.consumedAtMs > record.updatedAtMs) ||
+      (handoff.phase === 'cancelled_pending_ack' && handoff.cancelledAtMs > record.updatedAtMs) ||
+      handoff.recoveryExpiresAtMs > record.expiresAtMs ||
+      nowMs >= handoff.recoveryExpiresAtMs
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Persisted trusted signer handoff is invalid.',
+      );
+    }
+    if (handoff.phase === 'consumed_pending_ack') {
+      if (record.walletPromptClaim !== null || record.signedTransactionBase64 === null) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Consumed trusted signer handoff lacks an atomic persisted signed result.',
+        );
+      }
+    } else if (handoff.phase === 'cancelled_pending_ack') {
+      if (record.walletPromptClaim !== null || record.signedTransactionBase64 !== null) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Cancelled trusted signer handoff must atomically abandon its prompt claim.',
+        );
+      }
+    } else if (
+      record.walletPromptClaim === null ||
+      record.walletPromptClaim.requestId !== handoff.requestId ||
+      handoff.issuedAtMs < record.walletPromptClaim.requestedAtMs ||
+      record.signedTransactionBase64 !== null
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Live trusted signer handoff lacks its exact prelaunch prompt claim.',
+      );
+    }
   }
   if (
     record.sendClaim !== null &&
@@ -375,6 +512,9 @@ export async function createTransactionWorkflowRecord(input: {
       orchestration,
       signedTransactionBase64: null,
       walletPromptClaim: null,
+      walletPromptClaimBindingDigest: null,
+      trustedSignerHandoff: null,
+      trustedSignerHandoffBindingDigest: null,
       sendClaim: null,
       altLifecycleState: input.altLifecycleState ?? null,
     },
@@ -382,29 +522,116 @@ export async function createTransactionWorkflowRecord(input: {
   );
 }
 
+type LegacyTransactionWalletPromptClaim = Readonly<{
+  generation: number;
+  requestId: string;
+  requestedAtMs: number;
+}>;
+
 export async function updateTransactionWorkflowRecord(
   current: TransactionWorkflowRecord,
   changes: Partial<
     Pick<
       TransactionWorkflowRecord,
-      | 'orchestration'
-      | 'signedTransactionBase64'
-      | 'walletPromptClaim'
-      | 'sendClaim'
-      | 'altLifecycleState'
+      'orchestration' | 'signedTransactionBase64' | 'sendClaim' | 'altLifecycleState'
     >
-  >,
+  > & {
+    walletPromptClaim?: WalletPromptClaim | LegacyTransactionWalletPromptClaim | null;
+    trustedSignerHandoff?: TrustedSignerOuterCorrelation | null;
+  },
   nowMs = Date.now(),
 ): Promise<TransactionWorkflowRecord> {
+  const { walletPromptClaim, trustedSignerHandoff, ...otherChanges } = changes;
+  const normalizedPromptClaim =
+    walletPromptClaim === undefined
+      ? current.walletPromptClaim
+      : walletPromptClaim === null
+        ? null
+        : WalletPromptClaimSchema.parse({
+            phase: 'prelaunch',
+            ...walletPromptClaim,
+          });
+  const walletPromptClaimBindingDigest =
+    normalizedPromptClaim === null
+      ? null
+      : await computeWalletPromptClaimBindingDigest(current.bindingDigest, normalizedPromptClaim);
+  const handoffChanges =
+    trustedSignerHandoff === undefined
+      ? {
+          trustedSignerHandoff: current.trustedSignerHandoff,
+          trustedSignerHandoffBindingDigest: current.trustedSignerHandoffBindingDigest,
+        }
+      : await bindTransactionTrustedSignerHandoff({
+          record: current,
+          handoff: trustedSignerHandoff,
+        });
   return parseTransactionWorkflowRecord(
     {
       ...current,
-      ...changes,
+      ...otherChanges,
+      walletPromptClaim: normalizedPromptClaim,
+      walletPromptClaimBindingDigest,
+      ...handoffChanges,
       revision: current.revision + 1,
       updatedAtMs: nowMs,
     },
     nowMs,
   );
+}
+
+function handoffIdentity(handoff: TrustedSignerOuterCorrelation): string {
+  const common = {
+    version: handoff.version,
+    requestId: handoff.requestId,
+    requestDigestHex: handoff.requestDigestHex,
+    operation: handoff.operation,
+    expectedAddress: handoff.expectedAddress,
+    payloadDigestHex: handoff.payloadDigestHex,
+    expectedSignerTabId: handoff.expectedSignerTabId,
+    issuedAtMs: handoff.issuedAtMs,
+    expiresAtMs: handoff.expiresAtMs,
+    recoveryExpiresAtMs: handoff.recoveryExpiresAtMs,
+  };
+  return stableJson(common);
+}
+
+function assertTrustedSignerHandoffTransition(
+  current: TransactionWorkflowRecord,
+  next: TransactionWorkflowRecord,
+): void {
+  if (
+    current.walletPromptClaim !== null &&
+    next.walletPromptClaim !== null &&
+    stableJson(current.walletPromptClaim) !== stableJson(next.walletPromptClaim)
+  ) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Transaction wallet prelaunch claim identity cannot be replaced in place.',
+    );
+  }
+  const before = current.trustedSignerHandoff;
+  const after = next.trustedSignerHandoff;
+  if (stableJson(before) === stableJson(after)) return;
+  const sameIdentity =
+    before !== null && after !== null && handoffIdentity(before) === handoffIdentity(after);
+  const allowed =
+    (before === null && after?.phase === 'issued') ||
+    (before?.phase === 'issued' && after === null) ||
+    (sameIdentity && before?.phase === 'issued' && after?.phase === 'launch_attempted') ||
+    (sameIdentity &&
+      before?.phase === 'launch_attempted' &&
+      after?.phase === 'consumed_pending_ack') ||
+    (sameIdentity &&
+      before?.phase === 'launch_attempted' &&
+      after?.phase === 'cancelled_pending_ack') ||
+    ((before?.phase === 'consumed_pending_ack' || before?.phase === 'cancelled_pending_ack') &&
+      after === null);
+  if (!allowed) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Trusted signer handoff changed outside its fail-closed transition order.',
+    );
+  }
 }
 
 export class ChromeTransactionWorkflowStorage implements TransactionWorkflowStorage {
@@ -454,6 +681,19 @@ export class TransactionWorkflowStore {
       throw new SolanaClientError('INTENT_MISMATCH', 'Transaction workflow already exists.');
     }
     const parsed = await parseTransactionWorkflowRecord(record, this.#now());
+    if (
+      parsed.revision !== 0 ||
+      parsed.walletPromptClaim !== null ||
+      parsed.walletPromptClaimBindingDigest !== null ||
+      parsed.trustedSignerHandoff !== null ||
+      parsed.signedTransactionBase64 !== null ||
+      parsed.sendClaim !== null
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Transaction workflow creation must start without side-effect state.',
+      );
+    }
     await this.#storage.set({ [this.#key(record.workflowId)]: parsed });
   }
 
@@ -470,6 +710,9 @@ export class TransactionWorkflowStore {
         expected.orchestration.unsignedTransactionDigest ||
       current.orchestration.signedTransactionDigest !==
         expected.orchestration.signedTransactionDigest ||
+      current.trustedSignerHandoffBindingDigest !== expected.trustedSignerHandoffBindingDigest ||
+      current.walletPromptClaimBindingDigest !== expected.walletPromptClaimBindingDigest ||
+      stableJson(current.walletPromptClaim) !== stableJson(expected.walletPromptClaim) ||
       next.workflowId !== expected.workflowId ||
       next.revision !== expected.revision + 1 ||
       next.bindingDigest !== expected.bindingDigest
@@ -480,6 +723,7 @@ export class TransactionWorkflowStore {
       );
     }
     const parsed = await parseTransactionWorkflowRecord(next, this.#now());
+    assertTrustedSignerHandoffTransition(current, parsed);
     await this.#storage.set({ [this.#key(next.workflowId)]: parsed });
   }
 
@@ -494,7 +738,10 @@ export class TransactionWorkflowStore {
         expected.orchestration.unsignedTransactionDigest ||
       current.orchestration.signedTransactionDigest !==
         expected.orchestration.signedTransactionDigest ||
-      current.orchestration.signature !== expected.orchestration.signature
+      current.orchestration.signature !== expected.orchestration.signature ||
+      current.trustedSignerHandoffBindingDigest !== expected.trustedSignerHandoffBindingDigest ||
+      current.walletPromptClaimBindingDigest !== expected.walletPromptClaimBindingDigest ||
+      stableJson(current.walletPromptClaim) !== stableJson(expected.walletPromptClaim)
     ) {
       throw new SolanaClientError(
         'INTENT_MISMATCH',
@@ -505,7 +752,65 @@ export class TransactionWorkflowStore {
   }
 
   async remove(workflowId: string): Promise<void> {
+    const current = await this.get(workflowId);
+    if (current !== null && current.trustedSignerHandoff !== null) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Live trusted signer handoff must be terminalized before workflow removal.',
+      );
+    }
     await this.#storage.remove(this.#key(workflowId));
+  }
+
+  /**
+   * Exact whole-record abandonment for an issued request that never launched,
+   * or after the caller has independently proved an ambiguous launched session
+   * has no terminal outcome. This never creates a prompt-eligible empty record.
+   */
+  async removeAfterTrustedSignerAbandonment(expected: TransactionWorkflowRecord): Promise<void> {
+    const phase = expected.trustedSignerHandoff?.phase;
+    const current = await this.get(expected.workflowId);
+    if (
+      (phase !== 'issued' && phase !== 'launch_attempted') ||
+      current === null ||
+      current.revision !== expected.revision ||
+      current.bindingDigest !== expected.bindingDigest ||
+      current.trustedSignerHandoffBindingDigest !== expected.trustedSignerHandoffBindingDigest ||
+      current.walletPromptClaimBindingDigest !== expected.walletPromptClaimBindingDigest ||
+      stableJson(current.trustedSignerHandoff) !== stableJson(expected.trustedSignerHandoff) ||
+      stableJson(current.walletPromptClaim) !== stableJson(expected.walletPromptClaim) ||
+      current.walletPromptClaim === null ||
+      current.signedTransactionBase64 !== null
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer workflow changed before exact abandonment.',
+      );
+    }
+    await this.#storage.remove(this.#key(expected.workflowId));
+  }
+
+  /** Exact removal only after a durable cancellation has been ACKed. */
+  async removeAfterTrustedSignerCancellation(expected: TransactionWorkflowRecord): Promise<void> {
+    const current = await this.get(expected.workflowId);
+    if (
+      expected.trustedSignerHandoff?.phase !== 'cancelled_pending_ack' ||
+      current === null ||
+      current.revision !== expected.revision ||
+      current.bindingDigest !== expected.bindingDigest ||
+      current.trustedSignerHandoffBindingDigest !== expected.trustedSignerHandoffBindingDigest ||
+      current.walletPromptClaimBindingDigest !== expected.walletPromptClaimBindingDigest ||
+      stableJson(current.trustedSignerHandoff) !== stableJson(expected.trustedSignerHandoff) ||
+      stableJson(current.walletPromptClaim) !== stableJson(expected.walletPromptClaim) ||
+      current.walletPromptClaim !== null ||
+      current.signedTransactionBase64 !== null
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Cancelled trusted signer workflow changed before exact removal.',
+      );
+    }
+    await this.#storage.remove(this.#key(expected.workflowId));
   }
 
   async list(): Promise<readonly TransactionWorkflowRecord[]> {
@@ -535,8 +840,8 @@ export class TransactionWorkflowStore {
     for (const [key, raw] of Object.entries(values)) {
       if (!key.startsWith(STORAGE_FAMILY_PREFIX)) continue;
       if (!key.startsWith(STORAGE_PREFIX)) {
-        // Obsolete exact-family records may contain signed transaction bytes.
-        // They cannot be migrated without the v2 authenticated-document bind.
+        // Obsolete exact-family records may contain signed bytes or old signer
+        // claims. They cannot be migrated into the v3 nonsecret handoff model.
         await this.#storage.remove(key);
         removed += 1;
         continue;
