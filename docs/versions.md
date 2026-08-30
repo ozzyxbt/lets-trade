@@ -1,6 +1,7 @@
 # Toolchain versions
 
-Recorded on 2026-08-27 (Asia/Seoul) from the current build host. A tool is
+Recorded on 2026-08-27 and verifier contract updated on 2026-08-30
+(Asia/Seoul) from the current build host. A tool is
 described as verified only when its command ran or when the build-session evidence
 listed in [release-evidence.md](./release-evidence.md) records a successful run.
 
@@ -9,7 +10,7 @@ listed in [release-evidence.md](./release-evidence.md) records a successful run.
 | Component         | Repository pin                                      | Observed state                                                                                                                                            |
 | ----------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Node.js           | `22.23.1` in `.nvmrc`; `>=22 <23` in `package.json` | `node --version` returned `v22.23.1`                                                                                                                      |
-| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 12 child projects                                  |
+| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 13 child projects                                  |
 | Turborepo         | `2.10.10`                                           | Repo-local executable returned `2.10.10`                                                                                                                  |
 | TypeScript        | `5.9.3`                                             | Repo-local executable returned `Version 5.9.3`                                                                                                            |
 | ESLint            | `9.39.4`                                            | Repo-local executable returned `v9.39.4`                                                                                                                  |
@@ -39,14 +40,16 @@ separate compatibility bound for Solana 2.3's embedded SBF compiler:
 Both deterministic dependency inputs exist:
 
 - `pnpm-lock.yaml` uses lockfile format `9.0`. The workspace now contains the
-  root plus 12 child projects, including `@desk/localnet-p0` and
-  `@desk/wallet-transport`. All 13 projects are installed, and the pinned pnpm executable completed a frozen installation
+  root plus 13 child projects, including `@desk/deployment-verifier`,
+  `@desk/localnet-p0`, and `@desk/wallet-transport`. All 14 projects are
+  installed, and the pinned pnpm executable completed a frozen installation
   with lockfile integrity enforced and WXT postinstall preparation successful.
-  [Pull-request run 33053674502](https://github.com/ozzyxbt/desk-swap/actions/runs/33053674502)
-  passed the complete code/config checkpoint. The current-tree production audit
-  passed the configured high threshold with one moderate transitive UUID
-  advisory retained and documented in the release evidence. The documentation
-  follow-up must remain green before merge, followed by a green `main` run.
+  [Main run 33105952179](https://github.com/ozzyxbt/desk-swap/actions/runs/33105952179)
+  passed the base code/config checkpoint. The current local production-audit
+  request timed out, and the prior moderate transitive UUID advisory remains
+  documented in the release evidence. This verifier source/manifest/lock change
+  needs its own green pull-request run before merge, followed by a green `main`
+  run.
 - `Cargo.lock` is present. Workspace-local Cargo successfully parsed it with
   `cargo metadata --locked --no-deps --format-version 1`.
 
@@ -103,6 +106,19 @@ host PATH. Other platforms must provide the same versions and set
 
 - The program ID in `Anchor.toml` is a generated scaffold identifier. It has not
   been deployed to devnet or mainnet and must not be represented as a deployment.
+- The read-only deployment verifier runs under the repository's pinned Node
+  22/pnpm 9.0.5 environment and uses the locked `@solana/web3.js` 1.98.4 and
+  Zod 3.25.76 dependencies. `verify:localnet` and `verify:devnet` fix the
+  selected cluster and reject mainnet; they do not install or invoke a Solana or
+  Anchor CLI, access an authority keypair, or mutate chain state.
+- Verifier output records repeated, byte-stable finalized RPC observations over
+  a non-regressing slot window, not an atomic single-slot snapshot. ProgramData's
+  serialized slot is the loader's latest deployment/upgrade slot, not proof of
+  the initial deployment transaction. Local `.so` and raw IDL inputs are
+  mandatory for passing evidence and add executable-byte plus narrow
+  address/name/discriminator correlation only; they do not establish a reproducible
+  source-to-deployment chain, a deployed IDL, issuer provenance, explorer
+  evidence, or economic E2E.
 - Two clean official Anchor-container builds produced byte-identical checkpoint
   outputs. Their exact hashes and sizes are recorded in
   [release-evidence.md](./release-evidence.md); they are not deployment-backed or

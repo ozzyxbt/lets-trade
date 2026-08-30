@@ -71,6 +71,7 @@ function passingReport(): LocalnetReportForSummary {
       frozen: true,
       commitment: 'finalized',
     })),
+    localDeploymentVerification: { passed: true },
     negativeCases: {
       allExpectedFailuresSubmittedAndFinalized: true,
       replay: { economicStateUnchanged: true },
@@ -99,6 +100,12 @@ describe('sanitized local-validator evidence', () => {
       fullReportSha256: '2'.repeat(64),
     });
     expect(summary.localCandidate.safeMaxRecommendation).toBe(2);
+    expect(summary.localDeploymentVerification).toEqual({
+      passed: true,
+      scope: 'disposable_native_localnet_only',
+      deploymentProof: false,
+      releaseEvidence: false,
+    });
     expect(summary.benchmarkOutcomes).toHaveLength(4);
     expect(summary.benchmarkOutcomes[1]).toMatchObject({
       nftCount: 2,
@@ -137,8 +144,14 @@ describe('sanitized local-validator evidence', () => {
       },
     };
     expect(() => createSanitizedLocalnetSummary(failedNegative, '2'.repeat(64))).toThrow(
-      'negative-case or restart evidence is incomplete',
+      'negative-case, local verifier, or restart evidence is incomplete',
     );
+    expect(() =>
+      createSanitizedLocalnetSummary(
+        { ...passingReport(), localDeploymentVerification: { passed: false } },
+        '2'.repeat(64),
+      ),
+    ).toThrow('negative-case, local verifier, or restart evidence is incomplete');
     expect(() => createSanitizedLocalnetSummary(passingReport(), 'not-a-hash')).toThrow(
       'Full report hash',
     );

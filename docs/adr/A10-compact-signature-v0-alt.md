@@ -74,7 +74,7 @@ results and the older serialization model are separately identified in
 - With an isolated disposable taker and every destination ATA absent before
   each submission, the native taker-bound N=1 transaction is 1028 bytes across
   28 accounts. Its three simulations and finalized execution each consumed
-  139,872 CU. N=2 is 1143 bytes across 33 accounts; its three simulations and
+  138,372 CU. N=2 is 1143 bytes across 33 accounts; its three simulations and
   finalized execution each consumed 188,640 CU.
 - N=3 is 1258 bytes and N=4 is 1373 bytes. Both exceed Solana's 1232-byte
   packet limit, so the harness rejects them before simulation and before the

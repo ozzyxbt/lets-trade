@@ -174,7 +174,7 @@ repeatedly successful transaction for finalized execution.
 
 | Give NFTs | Wire bytes | Accounts | Native simulation CU | Finalized CU | Outcome                                                                    |
 | --------: | ---------: | -------: | -------------------- | -----------: | -------------------------------------------------------------------------- |
-|         1 |       1028 |       28 | 139,872 × 3          |      139,872 | Success                                                                    |
+|         1 |       1028 |       28 | 138,372 × 3          |      138,372 | Success                                                                    |
 |         2 |       1143 |       33 | 188,640 × 3          |      188,640 | Success                                                                    |
 |         3 |       1258 |       38 | Not run              |      Not run | Rejected by the 1232-byte transport limit before simulation/program/config |
 |         4 |       1373 |       43 | Not run              |      Not run | Rejected by the 1232-byte transport limit before simulation/program/config |

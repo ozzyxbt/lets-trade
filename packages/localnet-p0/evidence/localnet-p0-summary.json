@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "evidenceKind": "sanitized_native_local_validator_candidate",
-  "generatedAt": "2026-08-26T13:58:01.031Z",
+  "generatedAt": "2026-08-30T07:15:08.394Z",
   "deploymentProof": false,
   "releaseEvidence": false,
   "notes": [
@@ -11,7 +11,7 @@
   ],
   "source": {
     "programArtifactSha256": "11c3be69cf63d16826ea5fa95f006150276ae09ffe787a3d1be348a78c872c4d",
-    "fullReportSha256": "2812ce3e483be6403445ff2a2517395cce0adf83c5da27335f4ce74973189010"
+    "fullReportSha256": "f003f2eda6f4b708508feb3c92d77bb6aef56f15bca3f57b8474be3397c02b3a"
   },
   "toolchain": {
     "validator": "solana-test-validator 2.3.0 (src:a2e21dda; feat:3640012085, client:Agave)",
@@ -46,10 +46,10 @@
       "staticAccountCount": 8,
       "lookupWritableCount": 4,
       "lookupReadonlyCount": 16,
-      "simulationUnitsConsumed": [139872, 139872, 139872],
+      "simulationUnitsConsumed": [138372, 138372, 138372],
       "finalizedExecution": {
         "passed": true,
-        "computeUnitsConsumed": 139872,
+        "computeUnitsConsumed": 138372,
         "allDestinationAtasAbsentBeforeSubmission": true
       }
     },
@@ -98,6 +98,12 @@
     "count": 9,
     "sharedUnionTableUsed": false,
     "allSnapshotsExactFrozenAndFinalized": true
+  },
+  "localDeploymentVerification": {
+    "passed": true,
+    "scope": "disposable_native_localnet_only",
+    "deploymentProof": false,
+    "releaseEvidence": false
   },
   "negativeCases": {
     "allExpectedFailuresSubmittedAndFinalized": true,

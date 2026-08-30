@@ -23,6 +23,7 @@ import {
   type Signer,
 } from '@solana/web3.js';
 
+import { HttpFinalizedRpcClient } from '@desk/deployment-verifier';
 import { encodeCanonicalOffer, hashCanonicalOffer, type CanonicalOfferInput } from '@desk/domain';
 import {
   ALLOWLIST_CAPABILITIES,
@@ -61,6 +62,7 @@ import {
   writeKeypairFile,
   writeMetadataFixture,
 } from './fixtures.js';
+import { verifyLocalnetDeployment } from './deployment-verification.js';
 import { createSanitizedLocalnetSummary } from './evidence.js';
 
 const execFile = promisify(execFileCallback);
@@ -257,6 +259,7 @@ const sanitizedSummaryPath = path.join(
   'localnet-p0-summary.json',
 );
 const programArtifact = path.join(repositoryRoot, 'target', 'deploy', 'desk_settlement.so');
+const idlArtifact = path.join(repositoryRoot, 'target', 'idl', 'desk_settlement.json');
 
 function appendBounded(current: string, next: Uint8Array): string {
   const combined = current + Buffer.from(next).toString('utf8');
@@ -2232,6 +2235,19 @@ async function runP0(): Promise<void> {
         nft.keypair.publicKey,
       ).address.toBase58(),
     );
+    console.info('Running read-only verification against the restarted finalized deployment.');
+    const localDeploymentVerification = await verifyLocalnetDeployment({
+      rpc: new HttpFinalizedRpcClient(rpcUrl),
+      genesisHash,
+      programId: PROGRAM_ID.toBase58(),
+      admin: fixtures.admin.publicKey.toBase58(),
+      usdcMint: fixtures.usdc.keypair.publicKey.toBase58(),
+      usdcDecimals: USDC_DECIMALS,
+      maxGiveNfts: 2,
+      allowlistedMints: fixtures.allNfts.map((nft) => nft.keypair.publicKey.toBase58()),
+      programArtifactPath: programArtifact,
+      idlPath: idlArtifact,
+    });
     const report = {
       schemaVersion: 3,
       generatedAt: new Date().toISOString(),
@@ -2356,6 +2372,7 @@ async function runP0(): Promise<void> {
           exactlyOneEconomicSettlement: true,
         },
       },
+      localDeploymentVerification,
       restart: { preserved: true },
     };
     const serializedReport = `${JSON.stringify(report, null, 2)}\n`;
