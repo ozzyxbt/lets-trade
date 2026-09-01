@@ -501,6 +501,19 @@ export class TransactionWorkflowExecutor {
       });
       const chain = await this.#assertLiveDomain(current.reviewedTransaction);
       await this.#assertFinalizedActionState(current, 'wallet_prompt', chain.observedSlot);
+      const blockHeight = await (this.#dependencies.getBlockHeight ?? getFinalizedBlockHeight)({
+        rpcUrl: this.#dependencies.rpcUrl,
+      });
+      const orchestration = reduceTransactionOrchestration(current.orchestration, {
+        type: 'block_height_observed',
+        blockHeight,
+      });
+      if (getTransactionOrchestrationAction(orchestration).kind !== 'request_wallet_signature') {
+        throw new SolanaClientError(
+          'BLOCKHASH_EXPIRED',
+          'Transaction expired before provider-time wallet authorization.',
+        );
+      }
       await this.#dependencies.store.assertUnchanged(current);
       assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
       await input.assertFinalBrowserContext({

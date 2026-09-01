@@ -902,10 +902,12 @@ describe('persisted transaction workflow execution', () => {
   it('authorizes provider-time transaction prompts only after fresh exact workflow checks', async () => {
     let economicActionsEnabled = true;
     let disableDuringActionCheck = false;
+    let blockHeight = '10';
     const actionChecks: string[] = [];
     const value = await harness({
       trustedSigner: true,
       economicActionsEnabled: () => economicActionsEnabled,
+      blockHeight: () => blockHeight,
       actionState: async (phase, minContextSlot) => {
         actionChecks.push(phase);
         if (disableDuringActionCheck) economicActionsEnabled = false;
@@ -963,6 +965,22 @@ describe('persisted transaction workflow execution', () => {
     expect(finalBrowserContext).not.toHaveBeenCalled();
     disableDuringActionCheck = false;
 
+    economicActionsEnabled = true;
+    blockHeight = '51';
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/expired before provider-time wallet authorization/i);
+    expect(finalBrowserContext).not.toHaveBeenCalled();
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      orchestration: { phase: 'awaiting_signature' },
+    });
+
     const connectRequest = await createTrustedSignerRequest({
       protocol: request.body.protocol,
       version: request.body.version,
@@ -977,6 +995,7 @@ describe('persisted transaction workflow execution', () => {
       reviewAction: 'wallet_discovery',
     });
     economicActionsEnabled = true;
+    blockHeight = '10';
     await expect(
       value.executor.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
