@@ -320,6 +320,32 @@ export function recoverTrustedSignerCompletedResult(input: {
   return result;
 }
 
+export function verifyTrustedSignerCompletedHandoff(input: {
+  record: TrustedSignerCapabilityRecord;
+  capability: string;
+  claimId: string;
+  requestId: string;
+  requestDigestHex: string;
+  result: TrustedSignerResult;
+  nowMs: number;
+}): TrustedSignerResult {
+  const recovered = recoverTrustedSignerCompletedResult(input);
+  const handedOff = TrustedSignerResultSchema.parse(input.result);
+  if (!sameTrustedSignerResult(recovered, handedOff)) {
+    throw new Error('Trusted signer handoff differs from the exact completed result bytes');
+  }
+  return recovered;
+}
+
+export function trustedSignerCapabilityPurgeAtMs(rawRecord: TrustedSignerCapabilityRecord): number {
+  const record = TrustedSignerCapabilityRecordSchema.parse(rawRecord);
+  return record.phase === 'completed' ||
+    record.phase === 'prompt_started' ||
+    (record.phase === 'cancelled' && record.promptStartedAtMs !== null)
+    ? record.request.body.recoveryExpiresAtMs
+    : record.request.body.expiresAtMs;
+}
+
 export function cancelTrustedSignerCapability(input: {
   record: TrustedSignerCapabilityRecord;
   claimId: string;

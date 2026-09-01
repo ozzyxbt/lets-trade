@@ -17,6 +17,7 @@ import {
   invokeTrustedWalletTransport,
   TRUSTED_WALLET_TRANSPORT_AVAILABLE,
 } from '../src/bridge/wallet-transport-policy';
+import { installTrustedSignerRuntime } from '../src/bridge/trusted-signer-runtime';
 import {
   reviewedMessageAllowsPausedProtocol,
   validateReviewedApiIntentSigningCommand,
@@ -1400,6 +1401,17 @@ async function workflowResult(
 export default defineBackground({
   type: 'module',
   main() {
+    const trustedSignerRuntime = installTrustedSignerRuntime({
+      configuredSignerOrigin: import.meta.env.WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN,
+      extensionId: chrome.runtime.id,
+      storageSession: chrome.storage.session,
+      onMessageExternal: chrome.runtime.onMessageExternal,
+    });
+    void trustedSignerRuntime?.ready().catch(() => {
+      // The listener remains installed so configured senders receive a generic
+      // fail-closed persistence error. No capability bytes are released until
+      // trusted-context storage restriction and startup cleanup both succeed.
+    });
     void Promise.all([
       transactionWorkflowStore.purgeInvalidExpiredOrRetainedTerminal(),
       reviewedMessageWorkflowStore.purgeInvalidOrExpired(),

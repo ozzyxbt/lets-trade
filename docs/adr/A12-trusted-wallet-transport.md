@@ -122,9 +122,25 @@ sender normalization, canonical payload/request digests, and the one-shot state
 transitions. Its exported coordinator serializes each capability's complete
 read-transition-write sequence and acknowledges only after persistence; race
 tests prove two simultaneous claim or prompt-start messages cannot both succeed.
-It deliberately contains no provider invocation. The extension manifest has
-only the default-off and exact-origin configuration seam; there is no production
-`onMessageExternal` signing listener, wallet SDK, or enabled economic flag yet.
+It deliberately contains no provider invocation. The extension now supplies a
+revisioned `chrome.storage.session` adapter and an exact-sender
+`onMessageExternal` router only when the build names the trusted origin. Blank
+default builds register no listener and omit `externally_connectable`. The
+configured router can transition only previously issued capabilities; external
+messages cannot issue, recover, hand off, prompt a provider, send, or change an
+activation flag. Returned completion bytes remain unverified transport input
+until the existing extension cryptographic and semantic gates accept and
+durably consume them. There is still no deployed signer application, wallet
+adapter, provider invocation, or enabled economic flag.
+
+The capability store is explicitly restricted to Chrome trusted extension
+contexts. It supports worker-suspension recovery, not browser-restart recovery:
+Chrome clears session storage on browser restart, extension reload/update, or
+disable. Every operation enforces logical expiry, while startup and
+opportunistic housekeeping remove malformed or expired records. A completion
+record is deleted only after a downstream workflow has persisted the exact,
+cryptographically validated result; schema/equality checks at the transport
+layer are not signature authentication.
 
 ### Wallet adapter constraint
 
@@ -151,9 +167,9 @@ until those items and the deployment controls below exist.
   a restrictive CSP, `Referrer-Policy: no-referrer`, and opener isolation;
 - pin and review the exact Phantom Browser SDK/provider path and any Phantom
   Portal origin/app registration required by that version;
-- implement a revisioned `chrome.storage.session` capability store and the
-  exact external-listener integration, including inclusive-expiry housekeeping,
-  without changing either immutable false activation flag;
+- integrate capability issuance and the downstream cryptographic handoff with
+  the existing reviewed-workflow prompt claims, without changing either
+  immutable false activation flag;
 - retain malicious marketplace, signer navigation/reload, worker restart,
   replay, timeout, payload substitution, wrong account/chain, user rejection,
   and real-wallet local-validator/devnet evidence; and
