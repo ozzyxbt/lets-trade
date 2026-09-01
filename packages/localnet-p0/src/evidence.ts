@@ -51,6 +51,7 @@ export type LocalnetReportForSummary = Readonly<{
     frozen: boolean;
     commitment: string;
   }>[];
+  localDeploymentVerification: Readonly<{ passed: boolean }>;
   negativeCases: Readonly<{
     allExpectedFailuresSubmittedAndFinalized: boolean;
     replay: Readonly<{ economicStateUnchanged: boolean }>;
@@ -113,9 +114,10 @@ function assertPassingCandidate(report: LocalnetReportForSummary): void {
     !report.negativeCases.cancellation.economicStateUnchanged ||
     !report.negativeCases.competingDoubleFill.exactlyOneFillReceipt ||
     !report.negativeCases.competingDoubleFill.exactlyOneEconomicSettlement ||
+    !report.localDeploymentVerification.passed ||
     !report.restart.preserved
   ) {
-    throw new Error('Report negative-case or restart evidence is incomplete.');
+    throw new Error('Report negative-case, local verifier, or restart evidence is incomplete.');
   }
 }
 
@@ -174,7 +176,7 @@ export function createSanitizedLocalnetSummary(
   });
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     evidenceKind: 'sanitized_native_local_validator_candidate',
     generatedAt: report.generatedAt,
     deploymentProof: false,
@@ -218,6 +220,12 @@ export function createSanitizedLocalnetSummary(
       count: report.lookupTables.length,
       sharedUnionTableUsed: false,
       allSnapshotsExactFrozenAndFinalized: true,
+    },
+    localDeploymentVerification: {
+      passed: true,
+      scope: 'disposable_native_localnet_only',
+      deploymentProof: false,
+      releaseEvidence: false,
     },
     negativeCases: {
       allExpectedFailuresSubmittedAndFinalized:

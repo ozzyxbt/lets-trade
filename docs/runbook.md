@@ -2,7 +2,7 @@
 
 Status: **Provisional; not deployment evidence**
 
-Last reviewed: 2026-08-27
+Last reviewed: 2026-08-30
 
 ## Source and use notice
 
@@ -51,21 +51,21 @@ Do not store private contact details or keys in this public repository.
 
 For each non-local environment, record verified values in an environment-specific evidence artifact, not as guessed examples here:
 
-| Field                               | Localnet                                             | Devnet                                                                                                                               |
-| ----------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| RPC HTTP / WebSocket origin         | Local validator defaults from configured environment | **Unrecorded**                                                                                                                       |
-| Genesis hash                        | Observe after validator start                        | **Unrecorded**                                                                                                                       |
-| Program ID / deploy slot            | Observe after deploy                                 | **Unrecorded**                                                                                                                       |
-| Program-data and upgrade authority  | Observe after deploy                                 | **Unrecorded**                                                                                                                       |
-| Config PDA / pause / fee            | Derive and read                                      | **Unrecorded**                                                                                                                       |
-| USDC mint and label                 | Provisional default: clearly labeled test token      | **Provisional default: “Test USDC”; confirm whether the user/source spec instead selects independently verified Circle devnet USDC** |
-| Allowlist entries / review evidence | Seed fixture                                         | **Unrecorded**                                                                                                                       |
-| API / extension origins             | Local configuration                                  | **Unrecorded**                                                                                                                       |
-| Commitment / finality policy        | Configuration                                        | **Unrecorded**                                                                                                                       |
-| Release commit / package checksum   | Local artifact                                       | **Unrecorded**                                                                                                                       |
+| Field                                    | Localnet                                             | Devnet                                                                                                                               |
+| ---------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| RPC HTTP / WebSocket origin              | Local validator defaults from configured environment | **Unrecorded**                                                                                                                       |
+| Genesis hash                             | Observe after validator start                        | **Unrecorded**                                                                                                                       |
+| Program ID / deployment transaction slot | Observe after deploy                                 | **Unrecorded**                                                                                                                       |
+| Program-data and upgrade authority       | Observe after deploy                                 | **Unrecorded**                                                                                                                       |
+| Config PDA / pause / fee                 | Derive and read                                      | **Unrecorded**                                                                                                                       |
+| USDC mint and label                      | Provisional default: clearly labeled test token      | **Provisional default: “Test USDC”; confirm whether the user/source spec instead selects independently verified Circle devnet USDC** |
+| Allowlist entries / review evidence      | Seed fixture                                         | **Unrecorded**                                                                                                                       |
+| API / extension origins                  | Local configuration                                  | **Unrecorded**                                                                                                                       |
+| Commitment / finality policy             | Configuration                                        | **Unrecorded**                                                                                                                       |
+| Release commit / package checksum        | Local artifact                                       | **Unrecorded**                                                                                                                       |
 
 The brief's suggested `MAX_GIVE_NFTS=4` is not a benchmark. One exact disposable
-native-local run found N=1 at 1028 bytes/28 accounts/139,872 CU and N=2 at 1143
+native-local run found N=1 at 1028 bytes/28 accounts/138,372 CU and N=2 at 1143
 bytes/33 accounts/188,640 CU, with three matching simulations and one finalized
 execution for each. N=3 was 1258 bytes and failed the 1232-byte transport limit
 before simulation or program/config evaluation. The repository therefore uses
@@ -146,7 +146,7 @@ evidence.
 
 The tracked candidate currently records:
 
-- N=1: 1028 bytes, 28 accounts, 139,872 CU in three simulations and finalized execution;
+- N=1: 1028 bytes, 28 accounts, 138,372 CU in three simulations and finalized execution;
 - N=2: 1143 bytes, 33 accounts, 188,640 CU in three simulations and finalized execution;
 - N=3/N=4: 1258/1373 bytes, rejected by transport before simulation/program/config;
 - nine exact, frozen, finalized per-offer ALTs without a shared union table;
@@ -214,7 +214,9 @@ The actual scripts must fail closed when required values are absent or inconsist
 Capture, from actual commands/RPC:
 
 - source commit, toolchain versions, build artifact/IDL hashes, and deploy command exit code;
-- genesis hash, program ID, deploy slot, program-data address, executable flag, upgrade authority, and binary correlation;
+- genesis hash, program ID, actual deploy/upgrade transaction signature and
+  slot, program-data address, executable flag, loader-reported last-change
+  slot, upgrade authority, and binary correlation;
 - config PDA fields including `fee_bps = 0`, `paused = false`, configured USDC mint, token programs, and basket limit;
 - each allowlist entry and its off-chain reviewer/provenance link;
 - whether the fungible token is actual devnet Circle USDC or a test mint; the UI must say “Test USDC” for the latter;
@@ -225,6 +227,129 @@ Capture, from actual commands/RPC:
 - transaction signature, explorer URL, fill receipt/event, exact balance/owner deltas, finality, and indexer convergence for any claimed demo.
 
 Until those values are recorded, devnet deployment and demo success are **not verified**.
+
+### Read-only deployment verifier
+
+The repository's `verify:localnet` and `verify:devnet` commands are read-only,
+fail-closed RPC observers. They do not deploy or upgrade a program, initialize
+configuration, seed an allowlist, change an authority, submit a transaction, or
+read a keypair. The root command fixes `DESK_VERIFY_CLUSTER`; every other
+`DESK_VERIFY_*` value must be supplied deliberately for the exact environment.
+Unknown verifier-prefixed variables, missing expectations, a credential-bearing
+RPC URL, non-HTTPS devnet RPC, malformed accounts, partial RPC responses, or a
+mismatch cause a nonzero exit.
+
+Set these required values in the invoking process, then run the command from the
+repository root:
+
+```text
+DESK_VERIFY_RPC_URL
+DESK_VERIFY_GENESIS_HASH
+DESK_VERIFY_PROGRAM_ID
+DESK_VERIFY_ADMIN
+DESK_VERIFY_UPGRADE_AUTHORITY
+DESK_VERIFY_USDC_MINT
+DESK_VERIFY_USDC_DECIMALS
+DESK_VERIFY_USDC_CLASSIFICATION
+DESK_VERIFY_MAX_GIVE_NFTS
+DESK_VERIFY_ALLOWED_TOKEN_PROGRAMS
+DESK_VERIFY_ALLOWLIST_JSON
+```
+
+`DESK_VERIFY_UPGRADE_AUTHORITY` is either one exact base58 address or the
+literal `none`. V1 requires
+`DESK_VERIFY_ALLOWED_TOKEN_PROGRAMS=TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
+The allowlist value is a JSON array of reviewed `{kind,key,capabilities,active}`
+expectations; it must be nonempty, and duplicate identities or unknown
+capability bits are rejected. Do not put private RPC credentials in the URL or
+copy secrets into the evidence record.
+
+`DESK_VERIFY_USDC_CLASSIFICATION` is either `test` or `circle_devnet`.
+`circle_devnet` is accepted only for devnet and requires
+`DESK_VERIFY_USDC_PROVENANCE_JSON` with the exact mint and a pinned Circle
+developer-documentation URL. The verifier records that operator-supplied
+declaration but does not fetch the URL or independently attest the issuer.
+
+The artifact paths may be omitted to obtain explicit failing diagnostic output,
+but both are mandatory for `passed = true`:
+
+- `DESK_VERIFY_PROGRAM_ARTIFACT` supplies the exact local `.so` candidate;
+- `DESK_VERIFY_IDL` supplies the exact raw local Anchor IDL candidate.
+
+`DESK_VERIFY_EVIDENCE_OUT` is optional. Standard output always receives the
+JSON result; when this path is set, the CLI creates one new file with
+no-overwrite semantics. It does not inspect Git tracking or ignore rules, so the
+operator must choose `.local/` or another ignored destination and must never
+stage the observation accidentally. An existing path, including an existing
+symlink, is refused.
+
+For the four optional variables above, an exported empty string is normalized
+to omitted so the shared `.env` template can leave them blank. Required
+`DESK_VERIFY_*` variables still reject empty values.
+
+Run the cluster-specific command:
+
+```bash
+pnpm verify:localnet
+pnpm verify:devnet
+```
+
+Across a bounded, stable finalized read window the verifier checks:
+
+- the expected genesis hash and a non-regressing finalized context slot;
+- the exact executable program account, upgradeable-loader ownership, loader
+  `Program` state, and link to the derived ProgramData address;
+- the ProgramData loader state, current upgrade authority, and loader-reported
+  last deployment/upgrade slot;
+- when a `.so` is supplied, exact on-chain program-byte correlation, allowing
+  only loader account-capacity zero padding after the local artifact;
+- the derived config PDA, program ownership, Anchor discriminator, exact
+  175-byte Borsh layout, derived bump, admin, `paused = false`, `fee_bps = 0`,
+  genesis hash, USDC mint, one classic SPL Token program, and configured basket
+  limit;
+- the configured classic SPL mint's owner, exact 82-byte mint layout,
+  initialized state, expected decimals, and non-NFT-like supply/decimal shape;
+- exhaustive discriminator-matched allowlist enumeration, rejection of every
+  wrong-sized/trailing-data row, and exact-set equality (active and inactive)
+  against the expected PDAs, owners, 77-byte layouts, bumps, identities,
+  capabilities, and `added_by` admin; and
+- the raw IDL hash, exact program address/name, exact audited V1 instruction-name
+  set and derived discriminators, and the declared `ProtocolConfig`
+  discriminator. `AllowlistEntry` is manually serialized by the current program
+  and is therefore checked from Rust's fixed layout, not assumed to be present
+  in the generated IDL account declarations.
+
+The verifier repeats the allowlist enumeration and core-account read, requires
+non-regressing context slots, and accepts only byte-identical first/last views.
+This rejects a deployment that changes during verification; it does not claim
+Solana supplied every RPC method in one atomic single-slot snapshot.
+
+Treat one passing JSON record as evidence only of those stable observations in
+its recorded finalized-slot window. In particular, it is **not** evidence of
+any of the following:
+
+- an initial deployment transaction, deploy command, transaction signature,
+  explorer record, or uninterrupted history; the ProgramData slot can be the
+  most recent upgrade rather than the initial deployment slot;
+- source-to-binary reproducibility, authorship, review, or a signed release;
+  local `.so` equality binds bytes only, and still needs the clean-build/source
+  evidence chain;
+- a deployed/on-chain IDL or full IDL semantic equivalence; instruction account
+  metas/arguments and IDL field schemas are outside the deliberately narrow
+  local IDL correlation;
+- Circle issuance or the label “USDC”; SPL owner/layout/decimals do not prove
+  issuer identity, so mint provenance remains a separately retained review;
+- successful initialize/allowlist/deploy transactions, wallet behavior,
+  economic settlement, rollback, browser E2E, indexer convergence, RPC
+  independence, or mainnet readiness.
+
+For devnet, a passing verifier remains only one deployment-read gate. Keep the
+P1 milestone blocked until the environment register also contains the actual
+deploy/upgrade transaction and explorer reference, independently reviewed mint
+and allowlist provenance plus the retained exact-set verifier observation,
+reproducible source/artifact/IDL linkage, decoded simulations, real-wallet
+create/accept/cancel receipts and balance deltas, finalized indexer convergence,
+package provenance, and the remaining security/operations approvals.
 
 ## Routine health checks
 
