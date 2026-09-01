@@ -151,6 +151,18 @@ because both immutable activation flags remain false. There is still no deployed
 signer application or domain, authenticated wallet session, wallet adapter,
 provider invocation, or real-wallet evidence.
 
+The dormant configured runtime also installs a serialized provider-time
+`PROMPT_STARTED` authorizer. It resolves one exact launched outer workflow,
+reconstructs the complete request, re-runs current semantic/domain/action,
+ownership, and ALT checks, exact-CASes the workflow, then uses configured-only
+`webNavigation` access to prove the original inactive marketplace document still
+exists and the exact signer document is the active visible top-level tab. The
+capability queue is released while the workflow lock is held and exact-CASed
+again afterward, avoiding lock inversion with pull recovery. A fresh inclusive
+request-expiry check runs before persistence/ACK. This hook does not authenticate
+a wallet account; its wallet-session gate deliberately rejects and both
+activation flags remain false.
+
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:
 Chrome clears session storage on browser restart, extension reload/update, or
@@ -185,13 +197,11 @@ until those items and the deployment controls below exist.
   a restrictive CSP, `Referrer-Policy: no-referrer`, and opener isolation;
 - pin and review the exact Phantom Browser SDK/provider path and any Phantom
   Portal origin/app registration required by that version;
-- add a provider-time `PROMPT_STARTED` authorization hook that re-reads and
-  authenticates the live outer marketplace tab/document, route/domain, and
-  reviewed action immediately before any signer adapter may invoke a wallet;
-  the current runtime authenticates its signer document and protocol transition
-  but does not perform this outer live authorization. Its last pre-ACK check
-  must also prove the exact signer tab/document remains the active visible
-  top-level tab, so activation is forbidden until both checks exist;
+- retain and independently review the provider-time `PROMPT_STARTED` hook that
+  re-reads the live outer marketplace tab/document, route/domain, reviewed
+  action and finalized state, then proves the exact signer tab/document remains
+  the active visible top-level tab. Activation still requires binding this hook
+  to the future authenticated wallet-account session and deployed adapter;
 - make signer startup consume the one-shot capability only from `location.hash`
   and immediately scrub that fragment with `history.replaceState` before any
   provider, analytics, or third-party code loads; prove back/forward, history,

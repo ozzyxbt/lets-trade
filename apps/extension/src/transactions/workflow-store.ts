@@ -675,6 +675,67 @@ export class TransactionWorkflowStore {
     return parseTransactionWorkflowRecord(values[key], this.#now());
   }
 
+  /**
+   * Resolves a provider-time prompt authorization to one and only one durable
+   * launched workflow. A request-id-only or digest-only match is an identity
+   * collision, not a fallback lookup.
+   */
+  async findExactTrustedSignerLaunch(
+    rawRequestId: string,
+    rawRequestDigestHex: string,
+  ): Promise<TransactionWorkflowRecord> {
+    const requestId = z.string().uuid().parse(rawRequestId);
+    const requestDigestHex = HexDigestSchema.parse(rawRequestDigestHex);
+    if (!this.#storage.getAll) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Transaction workflow storage cannot resolve an exact trusted signer launch.',
+      );
+    }
+    const values = await this.#storage.getAll();
+    const exact: TransactionWorkflowRecord[] = [];
+    let partialCollision = false;
+    for (const [key, raw] of Object.entries(values)) {
+      if (!key.startsWith(STORAGE_PREFIX)) continue;
+      let record: TransactionWorkflowRecord;
+      try {
+        record = await parseTransactionWorkflowRecord(raw, this.#now());
+        if (key !== this.#key(record.workflowId)) throw new Error('Aliased workflow storage key');
+      } catch {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Transaction workflow storage is malformed during trusted signer authorization.',
+        );
+      }
+      const handoff = record.trustedSignerHandoff;
+      if (handoff === null) continue;
+      const requestIdMatches = handoff.requestId === requestId;
+      const digestMatches = handoff.requestDigestHex === requestDigestHex;
+      if (requestIdMatches !== digestMatches) partialCollision = true;
+      if (requestIdMatches && digestMatches) exact.push(record);
+    }
+    if (partialCollision) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer request ID and digest partially collide with another transaction workflow.',
+      );
+    }
+    if (exact.length !== 1) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer request does not identify exactly one transaction workflow.',
+      );
+    }
+    const record = exact[0]!;
+    if (record.trustedSignerHandoff?.phase !== 'launch_attempted') {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer request is not bound to an exact launched transaction workflow.',
+      );
+    }
+    return record;
+  }
+
   async create(record: TransactionWorkflowRecord): Promise<void> {
     const current = await this.get(record.workflowId);
     if (current !== null) {

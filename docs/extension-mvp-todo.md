@@ -54,6 +54,12 @@ the extension is release-ready or deployed.
       crash-safe durable-result/cancellation persistence before exact session
       ACK. Unit tests exercise these paths; both immutable activation flags
       remain literal `false`, so they cannot reach a wallet provider.
+- [x] Add the dormant serialized provider-time `PROMPT_STARTED` authorizer:
+      exact outer request/workflow reconstruction, fresh semantic/domain/action,
+      ownership and ALT checks, exact workflow/capability CAS, inclusive TTL,
+      exact inactive marketplace document, and active-visible signer document.
+      Configured builds alone add `webNavigation`; blank builds remain unchanged.
+      The authenticated wallet-session gate still deliberately rejects.
 - [x] Wire default-off UI adapters for finalized ALT step continuation, exact
       offer-envelope signing plus v4-shaped idempotent publication, and
       workflow-bound cancel/fill lifecycle-intent recording. Their buttons
@@ -61,9 +67,8 @@ the extension is release-ready or deployed.
       gates are false.
 - [ ] Deploy and review the dedicated Desk signer origin, establish an
       authenticated wallet session, and add its pinned raw-sign wallet adapter.
-      At provider-time `PROMPT_STARTED`, re-read and authorize the live outer
-      marketplace tab/document, route/domain, and reviewed action; that hook is
-      currently absent, so activation is forbidden. Then pass the remaining
+      Bind that account session and adapter to the existing provider-time hook,
+      then pass the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,

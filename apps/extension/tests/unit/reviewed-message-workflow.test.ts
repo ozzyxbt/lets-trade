@@ -4,6 +4,7 @@ import {
   TRUSTED_SIGNER_PATH,
   TRUSTED_SIGNER_PROTOCOL,
   TRUSTED_SIGNER_PROTOCOL_VERSION,
+  type TrustedSignerRequest,
   type TrustedSignerResult,
 } from '@desk/wallet-transport';
 import { PublicKey } from '@solana/web3.js';
@@ -106,6 +107,7 @@ class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrust
   recoverCalls = 0;
   consumedAckCalls = 0;
   cancelledAckCalls = 0;
+  lastRequest: TrustedSignerRequest | null = null;
 
   constructor(terminal: FakeReviewedMessageTrustedSignerController['terminal']) {
     this.terminal = terminal;
@@ -135,6 +137,7 @@ class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrust
       messageBase64: input.operation.messageBase64,
       payloadDigestHex: bytesToHex(await sha256(base64ToBytes(input.operation.messageBase64))),
     });
+    this.lastRequest = request;
     if (request.body.operation !== 'signMessage') throw new Error('Expected message request');
     const issued = {
       version: 1 as const,
@@ -272,6 +275,70 @@ function setup(
         },
   );
   return { storage, store, coordinator };
+}
+
+async function persistReviewedMessageTrustedSignerHandoff(input: {
+  value: ReturnType<typeof setup>;
+  data: Awaited<ReturnType<typeof fixture>>;
+  signingId: string;
+  requestId: string;
+  requestDigestHex: string;
+  phase: 'issued' | 'launch_attempted';
+}) {
+  const created = await createReviewedMessageWorkflowRecord({
+    signingId: input.signingId,
+    command: input.data.command,
+    authenticatedDocument: DOCUMENT_A,
+    validated: input.data.validated,
+    expiresAtMs: NOW_MS + 300_000,
+    nowMs: NOW_MS,
+  });
+  await input.value.store.create(created);
+  const claimed = await updateReviewedMessageWorkflowRecord(
+    created,
+    {
+      promptClaim: createReviewedMessagePromptPrelaunchClaim({
+        requestId: input.requestId,
+        requestedAtMs: NOW_MS,
+      }),
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(created, claimed);
+  const issued = await updateReviewedMessageWorkflowRecord(
+    claimed,
+    {
+      trustedSignerHandoff: {
+        version: 1,
+        phase: 'issued',
+        requestId: input.requestId,
+        requestDigestHex: input.requestDigestHex,
+        operation: 'signMessage',
+        expectedAddress: input.data.address,
+        payloadDigestHex: claimed.messageDigest,
+        expectedSignerTabId: 19,
+        issuedAtMs: NOW_MS,
+        expiresAtMs: NOW_MS + 60_000,
+        recoveryExpiresAtMs: claimed.expiresAtMs,
+      },
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(claimed, issued);
+  if (input.phase === 'issued') return issued;
+  const launched = await updateReviewedMessageWorkflowRecord(
+    issued,
+    {
+      trustedSignerHandoff: {
+        ...issued.trustedSignerHandoff!,
+        phase: 'launch_attempted',
+        launchAttemptedAtMs: NOW_MS,
+      },
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(issued, launched);
+  return launched;
 }
 
 describe('persisted reviewed-message prompt workflow', () => {
@@ -552,6 +619,201 @@ describe('persisted reviewed-message prompt workflow', () => {
       completion: first.status === 'completed' ? first.completion : null,
     });
     await expect(value.store.listInterrupted()).resolves.toEqual([]);
+  });
+
+  it('authorizes provider-time message prompts after semantic, live, CAS, and final browser checks', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+    const order: string[] = [];
+    const assertCurrentWorkflowContext = vi.fn(async (context) => {
+      order.push('current-workflow');
+      expect(context).toMatchObject({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: {
+          expectedAddress: data.address,
+          messageBase64: data.validated.messageBase64,
+        },
+        expectedSignerTabId: 19,
+      });
+    });
+    const assertFinalBrowserContext = vi.fn(async () => {
+      order.push('final-browser');
+    });
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertCurrentWorkflowContext,
+        assertFinalBrowserContext,
+      }),
+    ).resolves.toBeUndefined();
+    expect(order).toEqual(['current-workflow', 'final-browser']);
+
+    assertCurrentWorkflowContext.mockRejectedValueOnce(new Error('LIVE_DOMAIN_CHANGED'));
+    assertFinalBrowserContext.mockClear();
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertCurrentWorkflowContext,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/LIVE_DOMAIN_CHANGED/);
+    expect(assertFinalBrowserContext).not.toHaveBeenCalled();
+
+    const connectRequest = await createTrustedSignerRequest({
+      protocol: request.body.protocol,
+      version: request.body.version,
+      requestId: request.body.requestId,
+      capability: request.body.capability,
+      issuedAtMs: request.body.issuedAtMs,
+      expiresAtMs: request.body.expiresAtMs,
+      recoveryExpiresAtMs: request.body.expiresAtMs,
+      context: request.body.context,
+      operation: 'connect',
+      expectedAddress: null,
+      reviewAction: 'wallet_discovery',
+    });
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request: connectRequest,
+        assertCurrentWorkflowContext,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/differs/i);
+    expect(assertFinalBrowserContext).not.toHaveBeenCalled();
+  });
+
+  it('rejects zero, wrong-phase, partial, and multiple message launch identities', async () => {
+    const data = await fixture();
+    const zero = setup();
+    await expect(
+      zero.store.findExactTrustedSignerLaunch(
+        '2be8069c-6a1d-42b8-bc5d-03c02cdff076',
+        '00'.repeat(32),
+      ),
+    ).rejects.toThrow(/exactly one/i);
+
+    const wrongPhase = setup();
+    const issued = await persistReviewedMessageTrustedSignerHandoff({
+      value: wrongPhase,
+      data,
+      signingId: data.signingId,
+      requestId: '12e6069c-6a1d-42b8-bc5d-03c02cdff076',
+      requestDigestHex: '11'.repeat(32),
+      phase: 'issued',
+    });
+    await expect(
+      wrongPhase.store.findExactTrustedSignerLaunch(
+        issued.trustedSignerHandoff!.requestId,
+        issued.trustedSignerHandoff!.requestDigestHex,
+      ),
+    ).rejects.toThrow(/not bound to an exact launched/i);
+
+    const partial = setup();
+    const partialExact = await persistReviewedMessageTrustedSignerHandoff({
+      value: partial,
+      data,
+      signingId: data.signingId,
+      requestId: '22e6069c-6a1d-42b8-bc5d-03c02cdff076',
+      requestDigestHex: '22'.repeat(32),
+      phase: 'launch_attempted',
+    });
+    await persistReviewedMessageTrustedSignerHandoff({
+      value: partial,
+      data,
+      signingId: 'api:asset_preference:partial-collision',
+      requestId: '32e6069c-6a1d-42b8-bc5d-03c02cdff076',
+      requestDigestHex: partialExact.trustedSignerHandoff!.requestDigestHex,
+      phase: 'launch_attempted',
+    });
+    await expect(
+      partial.store.findExactTrustedSignerLaunch(
+        partialExact.trustedSignerHandoff!.requestId,
+        partialExact.trustedSignerHandoff!.requestDigestHex,
+      ),
+    ).rejects.toThrow(/partially collide/i);
+
+    const multiple = setup();
+    const multipleExact = await persistReviewedMessageTrustedSignerHandoff({
+      value: multiple,
+      data,
+      signingId: data.signingId,
+      requestId: '42e6069c-6a1d-42b8-bc5d-03c02cdff076',
+      requestDigestHex: '44'.repeat(32),
+      phase: 'launch_attempted',
+    });
+    await persistReviewedMessageTrustedSignerHandoff({
+      value: multiple,
+      data,
+      signingId: 'api:asset_preference:multiple-collision',
+      requestId: multipleExact.trustedSignerHandoff!.requestId,
+      requestDigestHex: multipleExact.trustedSignerHandoff!.requestDigestHex,
+      phase: 'launch_attempted',
+    });
+    await expect(
+      multiple.store.findExactTrustedSignerLaunch(
+        multipleExact.trustedSignerHandoff!.requestId,
+        multipleExact.trustedSignerHandoff!.requestDigestHex,
+      ),
+    ).rejects.toThrow(/exactly one/i);
+  });
+
+  it('rechecks the exact message outer CAS before the final browser callback', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+    const assertFinalBrowserContext = vi.fn(async () => undefined);
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertCurrentWorkflowContext: async () => {
+          const [keyName, raw] = value.storage.onlyEntry();
+          await value.storage.set({
+            [keyName]: { ...raw, revision: Number(raw.revision) + 1 },
+          });
+        },
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_CHANGED' });
+    expect(assertFinalBrowserContext).not.toHaveBeenCalled();
   });
 
   it('cleans only known prelaunch failures and retains durable launch ambiguity', async () => {

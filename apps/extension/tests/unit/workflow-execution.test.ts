@@ -8,6 +8,7 @@ import {
   reduceTransactionOrchestration,
 } from '@desk/solana-client';
 import {
+  createTrustedSignerRequest,
   TrustedSignerCapabilityRecordSchema,
   type TrustedSignerCapabilityRecord,
   type TrustedSignerResult,
@@ -583,6 +584,71 @@ async function persistIssuedTrustedSignerHandoff(
   return issued;
 }
 
+async function cloneTransactionTrustedSignerLaunch(input: {
+  value: Awaited<ReturnType<typeof harness>>;
+  source: TransactionWorkflowRecord;
+  workflowId: string;
+  requestId: string;
+  requestDigestHex: string;
+}): Promise<TransactionWorkflowRecord> {
+  const created = await createTransactionWorkflowRecord({
+    workflowId: input.workflowId,
+    reviewedTransaction: input.source.reviewedTransaction,
+    authenticatedDocument: input.source.authenticatedDocument,
+    orchestration: { ...input.source.orchestration, operationId: input.workflowId },
+    expiresAtMs: input.source.expiresAtMs,
+    nowMs: NOW_MS,
+  });
+  await input.value.store.create(created);
+  const claimed = await updateTransactionWorkflowRecord(
+    created,
+    {
+      walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+        record: created,
+        requestId: input.requestId,
+        requestedAtMs: NOW_MS,
+      }),
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(created, claimed);
+  const sourceHandoff = input.source.trustedSignerHandoff;
+  if (sourceHandoff?.phase !== 'launch_attempted') throw new Error('source launch missing');
+  const issued = await updateTransactionWorkflowRecord(
+    claimed,
+    {
+      trustedSignerHandoff: {
+        version: sourceHandoff.version,
+        phase: 'issued',
+        requestId: input.requestId,
+        requestDigestHex: input.requestDigestHex,
+        operation: sourceHandoff.operation,
+        expectedAddress: sourceHandoff.expectedAddress,
+        payloadDigestHex: sourceHandoff.payloadDigestHex,
+        expectedSignerTabId: sourceHandoff.expectedSignerTabId,
+        issuedAtMs: sourceHandoff.issuedAtMs,
+        expiresAtMs: sourceHandoff.expiresAtMs,
+        recoveryExpiresAtMs: sourceHandoff.recoveryExpiresAtMs,
+      },
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(claimed, issued);
+  const launched = await updateTransactionWorkflowRecord(
+    issued,
+    {
+      trustedSignerHandoff: {
+        ...sourceHandoff,
+        requestId: input.requestId,
+        requestDigestHex: input.requestDigestHex,
+      },
+    },
+    NOW_MS,
+  );
+  await input.value.store.replace(issued, launched);
+  return launched;
+}
+
 describe('persisted transaction workflow execution', () => {
   it('accepts an admin-lowered matching max=1 and rejects review data above the safe max=2', async () => {
     const lowered = await harness({ maxGiveNfts: 1 });
@@ -831,6 +897,188 @@ describe('persisted transaction workflow execution', () => {
     expect(value.trustedSignerTabs.updates).toHaveLength(1);
     expect(value.wallet).not.toHaveBeenCalled();
     expect(phases.filter((phase) => phase === 'trusted_signer_recovery')).toHaveLength(2);
+  });
+
+  it('authorizes provider-time transaction prompts only after fresh exact workflow checks', async () => {
+    let economicActionsEnabled = true;
+    let disableDuringActionCheck = false;
+    const actionChecks: string[] = [];
+    const value = await harness({
+      trustedSigner: true,
+      economicActionsEnabled: () => economicActionsEnabled,
+      actionState: async (phase, minContextSlot) => {
+        actionChecks.push(phase);
+        if (disableDuringActionCheck) economicActionsEnabled = false;
+        return { observedSlot: minContextSlot };
+      },
+    });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId);
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    const correlation = launched.trustedSignerHandoff;
+    if (request === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new Error('trusted signer launch fixture missing');
+    }
+    const beforeActionChecks = actionChecks.length;
+    const finalBrowserContext = vi.fn(async () => undefined);
+
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).resolves.toBeUndefined();
+    expect(actionChecks.slice(beforeActionChecks)).toEqual(['wallet_prompt']);
+    expect(finalBrowserContext).toHaveBeenCalledWith({
+      workflowId: value.workflowId,
+      reviewedTransaction: value.command,
+      authenticatedDocument: DOCUMENT_A,
+      expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+    });
+
+    economicActionsEnabled = false;
+    finalBrowserContext.mockClear();
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/economic actions remain disabled/i);
+    expect(finalBrowserContext).not.toHaveBeenCalled();
+
+    economicActionsEnabled = true;
+    disableDuringActionCheck = true;
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/economic actions remain disabled/i);
+    expect(finalBrowserContext).not.toHaveBeenCalled();
+    disableDuringActionCheck = false;
+
+    const connectRequest = await createTrustedSignerRequest({
+      protocol: request.body.protocol,
+      version: request.body.version,
+      requestId: request.body.requestId,
+      capability: request.body.capability,
+      issuedAtMs: request.body.issuedAtMs,
+      expiresAtMs: request.body.expiresAtMs,
+      recoveryExpiresAtMs: request.body.expiresAtMs,
+      context: request.body.context,
+      operation: 'connect',
+      expectedAddress: null,
+      reviewAction: 'wallet_discovery',
+    });
+    economicActionsEnabled = true;
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request: connectRequest,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/differs/i);
+    expect(finalBrowserContext).not.toHaveBeenCalled();
+  });
+
+  it('rejects zero, wrong-phase, partial, and multiple transaction launch identities', async () => {
+    const zero = await harness();
+    await expect(
+      zero.store.findExactTrustedSignerLaunch(
+        '2be8069c-6a1d-42b8-bc5d-03c02cdff076',
+        '00'.repeat(32),
+      ),
+    ).rejects.toThrow(/exactly one/);
+
+    const wrongPhase = await harness();
+    const issued = await persistIssuedTrustedSignerHandoff(wrongPhase);
+    await expect(
+      wrongPhase.store.findExactTrustedSignerLaunch(
+        issued.trustedSignerHandoff!.requestId,
+        issued.trustedSignerHandoff!.requestDigestHex,
+      ),
+    ).rejects.toThrow(/not bound to an exact launched/i);
+
+    const partial = await harness({ trustedSigner: true });
+    await prepareAndSimulate(partial);
+    const partialLaunch = await partial.executor.sign(partial.workflowId);
+    const partialCorrelation = partialLaunch.trustedSignerHandoff;
+    if (partialCorrelation?.phase !== 'launch_attempted') throw new Error('launch missing');
+    await cloneTransactionTrustedSignerLaunch({
+      value: partial,
+      source: partialLaunch,
+      workflowId: 'create:partial-collision',
+      requestId: 'fbb4c6e1-2791-4ebd-9f1e-5154114d20a9',
+      requestDigestHex: partialCorrelation.requestDigestHex,
+    });
+    await expect(
+      partial.store.findExactTrustedSignerLaunch(
+        partialCorrelation.requestId,
+        partialCorrelation.requestDigestHex,
+      ),
+    ).rejects.toThrow(/partially collide/i);
+
+    const multiple = await harness({ trustedSigner: true });
+    await prepareAndSimulate(multiple);
+    const multipleLaunch = await multiple.executor.sign(multiple.workflowId);
+    const multipleCorrelation = multipleLaunch.trustedSignerHandoff;
+    if (multipleCorrelation?.phase !== 'launch_attempted') throw new Error('launch missing');
+    await cloneTransactionTrustedSignerLaunch({
+      value: multiple,
+      source: multipleLaunch,
+      workflowId: 'create:multiple-collision',
+      requestId: multipleCorrelation.requestId,
+      requestDigestHex: multipleCorrelation.requestDigestHex,
+    });
+    await expect(
+      multiple.store.findExactTrustedSignerLaunch(
+        multipleCorrelation.requestId,
+        multipleCorrelation.requestDigestHex,
+      ),
+    ).rejects.toThrow(/exactly one/i);
+  });
+
+  it('rechecks the exact outer transaction CAS before the final browser callback', async () => {
+    let mutateDuringAuthorization = false;
+    let authorizationStorage: MemoryStorage | null = null;
+    const value = await harness({
+      trustedSigner: true,
+      actionState: async (_phase, minContextSlot) => {
+        if (mutateDuringAuthorization && authorizationStorage !== null) {
+          const entry = authorizationStorage.onlyRecord();
+          await authorizationStorage.set({
+            [entry.key]: { ...entry.value, revision: Number(entry.value.revision) + 1 },
+          });
+        }
+        return { observedSlot: minContextSlot };
+      },
+    });
+    authorizationStorage = value.storage;
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId);
+    const correlation = launched.trustedSignerHandoff;
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    if (correlation?.phase !== 'launch_attempted' || request === undefined) {
+      throw new Error('launch missing');
+    }
+    mutateDuringAuthorization = true;
+    const finalBrowserContext = vi.fn(async () => undefined);
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/changed before an external side effect/i);
+    expect(finalBrowserContext).not.toHaveBeenCalled();
   });
 
   it('cleans known pre-navigation failures but preserves an ambiguous launch marker', async () => {

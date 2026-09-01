@@ -61,13 +61,17 @@ uses the corresponding `cancelled_pending_ack` receipt. This makes ACK cleanup
 crash-retryable. An unresolved session-missing launch can only be explicitly
 abandoned and freshly reviewed; it cannot silently re-prompt.
 
-This integration remains unusable for economic signing. There is no deployed
-signer application or domain, authenticated wallet session, wallet adapter, or
-provider invocation. More importantly, the runtime's provider-time
-`PROMPT_STARTED` transition does not yet re-read and authorize the live outer
-marketplace tab/document, route/domain, and reviewed action. No adapter may call
-a provider, and neither immutable flag may change, until that hook and real
-Chrome/Brave wallet E2E exist.
+This integration remains unusable for economic signing. The runtime now blocks
+`PROMPT_STARTED` on a serialized provider-time authorizer that reconstructs the
+exact outer workflow, rechecks its semantic/domain/action/ownership/ALT state,
+and finally proves the exact inactive marketplace document still exists while
+the exact signer document is the active visible top-level tab. Configured builds
+add `webNavigation` only for this browser-owned document proof; blank builds do
+not. The hook is still dormant: there is no deployed signer application or
+domain, authenticated wallet session, wallet adapter, or provider invocation,
+and the wallet-session assertion deliberately rejects. No adapter may call a
+provider, and neither immutable flag may change, until those remaining controls
+and real Chrome/Brave wallet E2E exist.
 
 ## Required replacement before enablement
 
@@ -80,10 +84,11 @@ the following:
   name or page registration;
 - exact request/response correlation and a user-visible full public-key/domain
   confirmation in trusted UI;
-- a provider-time `PROMPT_STARTED` authorization hook that re-authenticates the
-  live outer marketplace tab/document, route/domain, and reviewed action before
-  invoking the wallet adapter, then confirms the exact signer tab/document is
-  still the active visible top-level tab as its final pre-ACK check;
+- retain and independently review the provider-time `PROMPT_STARTED` hook that
+  re-authenticates the live outer marketplace tab/document, route/domain, and
+  reviewed action before invoking the wallet adapter, then confirms the exact
+  signer tab/document is still the active visible top-level tab as its final
+  pre-ACK check;
 - signer startup that reads the one-shot capability only from `location.hash`,
   immediately removes the fragment with `history.replaceState` before loading
   provider or third-party code, and emits no analytics/error/referrer copy;

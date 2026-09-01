@@ -107,10 +107,11 @@ with scope and reproduction instructions in
   and lifecycle records. Blank builds register no external listener. A
   configured build can install the dormant session-backed router and controller,
   but there is no deployed signer app/domain, authenticated wallet session,
-  wallet adapter, provider call, or enabled flag. The provider-time
-  `PROMPT_STARTED` transition also lacks the required live authorization of the
-  outer marketplace page/domain/action. ADR A12 therefore remains an activation
-  blocker.
+  wallet adapter, provider call, or enabled flag. A serialized provider-time
+  `PROMPT_STARTED` hook now revalidates the exact outer workflow, live finalized
+  state, inactive marketplace document, active-visible signer document, and
+  inclusive TTL, but its authenticated wallet-session gate deliberately rejects.
+  ADR A12 therefore remains an activation blocker.
 - The browser suites are read-only. There is no local-validator wallet or
   economic browser E2E, signed extension transaction, or indexer-convergence
   proof. The native harness evidence above does not substitute for that browser

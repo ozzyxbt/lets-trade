@@ -122,6 +122,25 @@ type PrepareTransactionWorkflowInput = Readonly<{
   altLifecycleState?: AddressLookupTableLifecycleState;
 }>;
 
+export type TransactionTrustedSignerPromptStartContext = Readonly<{
+  workflowId: string;
+  reviewedTransaction: ReviewedTransactionCommand;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+  expectedSignerTabId: number;
+}>;
+
+export type AuthorizeTransactionTrustedSignerPromptStartInput = Readonly<{
+  requestId: string;
+  requestDigestHex: string;
+  request: unknown;
+  /**
+   * The final provider-time browser/session proof. This callback is the last
+   * await in the workflow critical section; it must fail closed if either the
+   * reviewed marketplace document or visible signer document changed.
+   */
+  assertFinalBrowserContext: (context: TransactionTrustedSignerPromptStartContext) => Promise<void>;
+}>;
+
 /** Promise-tail lock: one workflow ID can have only one transition in flight. */
 export class WorkflowSerialExecutor {
   readonly #tails = new Map<string, Promise<void>>();
@@ -429,6 +448,68 @@ export class TransactionWorkflowExecutor {
 
   async get(workflowId: string): Promise<TransactionWorkflowRecord | null> {
     return this.#serial.run(workflowId, () => this.#dependencies.store.get(workflowId));
+  }
+
+  /**
+   * Provider-time authorization immediately before PROMPT_STARTED. It resolves
+   * the non-secret public correlation back to one durable launch, serializes on
+   * that workflow, reconstructs the complete transient request, and re-runs
+   * the current semantic and finalized protocol checks. No await may follow
+   * the caller's final browser/session proof.
+   */
+  async authorizeTrustedSignerPromptStart(
+    input: AuthorizeTransactionTrustedSignerPromptStartInput,
+  ): Promise<void> {
+    const located = await this.#dependencies.store.findExactTrustedSignerLaunch(
+      input.requestId,
+      input.requestDigestHex,
+    );
+    return this.#serial.run(located.workflowId, async () => {
+      const current = await this.#dependencies.store.findExactTrustedSignerLaunch(
+        input.requestId,
+        input.requestDigestHex,
+      );
+      if (current.workflowId !== located.workflowId) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Trusted signer request resolved to a different transaction workflow.',
+        );
+      }
+      const correlation = current.trustedSignerHandoff;
+      const dependency = this.#dependencies.trustedSignerHandoff;
+      if (correlation?.phase !== 'launch_attempted' || dependency === undefined) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Trusted signer prompt authorization lacks its exact launched workflow.',
+        );
+      }
+      await this.#dependencies.store.assertUnchanged(current);
+      await assertTrustedSignerRequestMatchesWorkflow({
+        rawRequest: input.request,
+        rawCorrelation: correlation,
+        expectation: transactionTrustedSignerExpectation(
+          current.reviewedTransaction,
+          current.authenticatedDocument,
+        ),
+        signerOrigin: dependency.signerOrigin,
+        extensionId: dependency.extensionId,
+        resourceExpiresAtMs: current.expiresAtMs,
+      });
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      await validateReviewedTransactionCommand(current.reviewedTransaction, undefined, {
+        rpcUrl: this.#dependencies.rpcUrl,
+      });
+      const chain = await this.#assertLiveDomain(current.reviewedTransaction);
+      await this.#assertFinalizedActionState(current, 'wallet_prompt', chain.observedSlot);
+      await this.#dependencies.store.assertUnchanged(current);
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      await input.assertFinalBrowserContext({
+        workflowId: current.workflowId,
+        reviewedTransaction: current.reviewedTransaction,
+        authenticatedDocument: current.authenticatedDocument,
+        expectedSignerTabId: correlation.expectedSignerTabId,
+      });
+    });
   }
 
   /**
