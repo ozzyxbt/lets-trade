@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-08-31. A checked item means the
+Status: current working-tree checkpoint, 2026-09-01. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -82,9 +82,18 @@ the extension is release-ready or deployed.
 
 ## P1 — verified devnet demo
 
+- [x] Implement a read-only, fail-closed localnet/devnet deployment verifier for
+      finalized genesis, upgradeable Program/ProgramData linkage and authority,
+      exact config/mint/expected-allowlist layouts, and optional local `.so`/IDL
+      correlation. Its output is observation evidence only; it neither deploys
+      nor proves deployment history, issuer provenance, wallet settlement, or
+      release readiness.
 - [ ] Deploy and verify the exact program/config/authority/allowlist build on
-      devnet; record genesis, program data, slots, artifact correlation, and
-      whether the configured fungible mint is Circle devnet USDC or Test USDC.
+      devnet; record genesis, ProgramData's loader-reported last-change slot,
+      actual deployment transaction/explorer evidence, reproducible artifact
+      correlation, retained exhaustive allowlist observation, and whether the
+      configured fungible mint is independently verified Circle devnet USDC or
+      Test USDC.
 - [ ] Run the authenticated real-wallet create/accept/cancel flow against
       devnet with decoded review, simulation, finalized receipts and balance
       deltas, and indexer convergence.

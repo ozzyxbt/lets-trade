@@ -1,6 +1,6 @@
 # Release evidence
 
-Snapshot date: 2026-08-31 (Asia/Seoul).
+Snapshot date: 2026-09-01 (Europe/Istanbul).
 
 This file records the final local verification checkpoint for the current tree.
 The results and digests below are reproducibility evidence for that exact tree;
@@ -8,39 +8,41 @@ they are not deployment evidence and do not make the project release-ready.
 
 ## Verified checkpoint
 
-| Gate                                | Command or scope                                                                        | Recorded result                                                                                                                                                                                                                                                                                  |
-| ----------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Frozen JavaScript install           | Pinned pnpm 9.0.5, frozen install with scripts deferred, then pending lifecycle rebuild | Passed for the root plus all 12 child projects. The final lockfile was current, 441 current-platform packages were linked, native lifecycle scripts completed, and WXT prepare succeeded.                                                                                                        |
-| Formatting                          | Full Prettier check                                                                     | Passed. Rust formatting belongs to the unchanged program checkpoint recorded below.                                                                                                                                                                                                              |
-| Workspace lint                      | All 12 child-project lint gates plus root scripts/config                                | Passed after the frozen relink.                                                                                                                                                                                                                                                                  |
-| Workspace type safety               | All 12 child-project typecheck gates                                                    | Passed after the frozen relink.                                                                                                                                                                                                                                                                  |
-| Workspace build                     | All 12 child-project build gates                                                        | Passed after the frozen relink.                                                                                                                                                                                                                                                                  |
-| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                                | 453 passed and 6 conditional tests skipped, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                             |
-| PostgreSQL migration and repository | Real PostgreSQL 17 migration; gated `@desk/db` suite on fresh and upgrade paths         | The immediately preceding checkpoint passed fresh and populated-upgrade migrations plus 17/17 real-database tests. No database source, schema, migration, or lock dependency changed in this continuation; the real-database command was not rerun after the signer/UI-only changes.             |
-| Browser integration                 | Playwright persistent-context read-only suite                                           | Chrome for Testing 4/4 and Brave 4/4 passed on the exact final MV3 output. Branded stable Chrome 151 ignored command-line unpacked-extension loading and timed out; this is a harness/distribution limitation, not a passing Chrome-stable claim. These tests invoke no wallet or tx.            |
-| Local extension package             | Final `pnpm package:extension:local` policy run                                         | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 330,358 bytes, 1,180,188 bytes uncompressed, SHA-256 `4f0cf1c9aae26ae70a048adc06ac62ee6d76e3f848be560b09f8439bb3609499`.                                      |
-| Secret scan                         | Gitleaks 8.24.3 over the non-ignored working-tree file set                              | Not rerun locally for this exact continuation. The preceding checkpoint passed with no findings; the current package policy scan found no server-secret markers in the generated bundle. A fresh full-history CI secret scan remains required.                                                   |
-| Production dependency audit         | `pnpm audit --prod --audit-level high`                                                  | The exact-tree rerun was attempted but the npm audit endpoint timed out after all retries. No external package version changed in this continuation; the preceding checkpoint had 0 critical, 0 high, and the documented moderate `uuid@8.3.2` advisory. A successful CI audit remains required. |
-| Rust static and unit gates          | Locked Rust formatting, Clippy with warnings denied, workspace tests, and IDL check     | Formatting, Clippy, and IDL check passed; 20/20 Rust tests passed. No Rust/program source changed after those recorded gates.                                                                                                                                                                    |
-| Reproducible Anchor build           | Two clean builds using official `solanafoundation/anchor:v0.32.1`                       | Both builds passed and produced byte-identical program, IDL, and generated TypeScript outputs.                                                                                                                                                                                                   |
+| Gate                                | Command or scope                                                                        | Recorded result                                                                                                                                                                                                                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frozen JavaScript install           | Pinned pnpm 9.0.5, frozen install with scripts deferred, then pending lifecycle rebuild | Passed for the root plus all 13 child projects. The final lockfile was current, 441 current-platform packages were linked, native lifecycle scripts completed, and WXT prepare succeeded.                                                                                                |
+| Formatting                          | Full Prettier check                                                                     | Passed. Rust formatting belongs to the unchanged program checkpoint recorded below.                                                                                                                                                                                                      |
+| Workspace lint                      | All 13 child-project lint gates plus root scripts/config                                | Passed after the frozen relink.                                                                                                                                                                                                                                                          |
+| Workspace type safety               | All 13 child-project typecheck gates                                                    | Passed after the frozen relink.                                                                                                                                                                                                                                                          |
+| Workspace build                     | All 13 child-project build gates                                                        | Passed after the frozen relink.                                                                                                                                                                                                                                                          |
+| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                                | 496 passed and 6 conditional tests skipped, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                     |
+| PostgreSQL migration and repository | Real PostgreSQL 17 migration; gated `@desk/db` suite on fresh and upgrade paths         | The immediately preceding checkpoint passed fresh and populated-upgrade migrations plus 17/17 real-database tests. No database source, schema, migration, or database dependency changed in this combined continuation, so the real-database command was not rerun.                      |
+| Deployment verifier                 | Unit/adversarial tests plus disposable native Agave 2.3.0 integration                   | 41/41 verifier tests and 8/8 localnet-harness tests passed. After validator restart, the live verifier passed all 48 required deployment observations. This is disposable-local candidate evidence, not persistent deployment or release proof.                                          |
+| Browser integration                 | Playwright persistent-context read-only suite                                           | Chrome for Testing 4/4 and Brave 4/4 passed on the exact final MV3 output. Branded stable Chrome 151 ignored command-line unpacked-extension loading and timed out; this is a harness/distribution limitation, not a passing Chrome-stable claim. These tests invoke no wallet or tx.    |
+| Local extension package             | Final `pnpm package:extension:local` policy run                                         | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 330,358 bytes, 1,180,188 bytes uncompressed, SHA-256 `4f0cf1c9aae26ae70a048adc06ac62ee6d76e3f848be560b09f8439bb3609499`.                              |
+| Secret scan                         | Gitleaks 8.24.3 over the non-ignored working-tree file set                              | The predecessor PR runs passed with no findings; a fresh full-history scan for this integrated PR head remains required before merge. Ignored local validator keys, raw evidence, dependencies, and build outputs are not release artifacts.                                             |
+| Production dependency audit         | `pnpm audit --prod --audit-level high`                                                  | The exact-tree local rerun timed out at the registry. The deployment package reuses already-pinned `@solana/web3.js` 1.98.4 and Zod 3.25.76; the preceding checkpoint had 0 critical, 0 high, and the documented moderate `uuid@8.3.2` advisory. A successful CI audit remains required. |
+| Rust static and unit gates          | Locked Rust formatting, Clippy with warnings denied, workspace tests, and IDL check     | Formatting, Clippy, and IDL check passed; 20/20 Rust tests passed. No Rust/program source changed after those recorded gates.                                                                                                                                                            |
+| Reproducible Anchor build           | Two clean builds using official `solanafoundation/anchor:v0.32.1`                       | Both builds passed and produced byte-identical program, IDL, and generated TypeScript outputs.                                                                                                                                                                                           |
 
-The 453 normal-run JavaScript tests break down as follows:
+The 496 normal-run JavaScript tests break down as follows:
 
-| Package                  |  Passed | Skipped in normal run |
-| ------------------------ | ------: | --------------------: |
-| `@desk/domain`           |      44 |                     0 |
-| `@desk/solana-client`    |      54 |                     0 |
-| `@desk/extension`        |     249 |                     0 |
-| `@desk/api`              |      32 |                     1 |
-| `@desk/indexer`          |      26 |                     0 |
-| `@desk/db`               |      12 |                     5 |
-| `@desk/api-client`       |       8 |                     0 |
-| `@desk/config`           |       3 |                     0 |
-| `@desk/localnet-p0`      |       6 |                     0 |
-| `@desk/testkit`          |       0 |                     0 |
-| `@desk/ui`               |       0 |                     0 |
-| `@desk/wallet-transport` |      19 |                     0 |
-| **Total**                | **453** |                 **6** |
+| Package                     |  Passed | Skipped in normal run |
+| --------------------------- | ------: | --------------------: |
+| `@desk/domain`              |      44 |                     0 |
+| `@desk/solana-client`       |      54 |                     0 |
+| `@desk/extension`           |     249 |                     0 |
+| `@desk/api`                 |      32 |                     1 |
+| `@desk/indexer`             |      26 |                     0 |
+| `@desk/db`                  |      12 |                     5 |
+| `@desk/api-client`          |       8 |                     0 |
+| `@desk/config`              |       3 |                     0 |
+| `@desk/deployment-verifier` |      41 |                     0 |
+| `@desk/localnet-p0`         |       8 |                     0 |
+| `@desk/testkit`             |       0 |                     0 |
+| `@desk/ui`                  |       0 |                     0 |
+| `@desk/wallet-transport`    |      19 |                     0 |
+| **Total**                   | **496** |                 **6** |
 
 ## Checkpoint artifact digests
 
@@ -56,12 +58,15 @@ artifacts and not proof that the scaffold program ID was deployed.
 
 ## CI context
 
-[PR base run 33248505466](https://github.com/ozzyxbt/desk-swap/actions/runs/33248505466)
-passed JavaScript/PostgreSQL/package/audit, unpacked Chrome E2E, Anchor/Rust/audit/IDL,
-and full-history secret-scan jobs for base commit
-`1bf23aa1cfe7b35a9d24ac575c509499c1f94ccc`. The reviewed-workflow handoff
-continuation recorded here is not covered by that run. Its pull-request workflow
-and a green `main` workflow after merge remain release gates.
+[PR #4 run 33320680137](https://github.com/ozzyxbt/desk-swap/actions/runs/33320680137)
+passed JavaScript quality, unpacked Chrome E2E, Anchor/Rust/audit/IDL, and
+full-history secret scan for reviewed-workflow handoff commit
+`f61d2d624d5fc454d91e6d01ac05be590354401a`.
+[PR #3 predecessor run 33299995890](https://github.com/ozzyxbt/desk-swap/actions/runs/33299995890)
+passed the same four jobs for deployment-verifier commit
+`deb16a7d388c1db65dd6bdcfaafe37e076368113`. Neither run covers this combined
+integration commit; its pull-request workflow and a green `main` workflow after
+merge remain release gates.
 
 ## Native local-validator P0 candidate
 
@@ -73,7 +78,7 @@ signatures, keypairs, genesis hash, and transaction logs from the tracked file.
 
 | Give NFTs | Wire bytes | Accounts | Native simulation CU | Finalized execution | Boundary/result                                                |
 | --------: | ---------: | -------: | -------------------- | ------------------: | -------------------------------------------------------------- |
-|         1 |       1028 |       28 | 139,872 × 3          |          139,872 CU | Success                                                        |
+|         1 |       1028 |       28 | 138,372 × 3          |          138,372 CU | Success                                                        |
 |         2 |       1143 |       33 | 188,640 × 3          |          188,640 CU | Success                                                        |
 |         3 |       1258 |       38 | Not run              |             Not run | 1232-byte transport rejection before simulation/program/config |
 |         4 |       1373 |       43 | Not run              |             Not run | 1232-byte transport rejection before simulation/program/config |
@@ -86,11 +91,23 @@ cancellation/idempotent cancellation, late-leg atomic rollback, and competing
 fills with exactly one settlement and receipt. A graceful validator restart
 preserved the checked config, receipts, and token balances.
 
+After that restart, the read-only deployment verifier passed 48/48 checks over
+a byte-stable finalized observation window. It bound the exact genesis,
+upgradeable Program/ProgramData and authority, unchanged `.so` and raw IDL,
+ProtocolConfig, classic Test USDC mint, and exhaustive allowlist set. This is a
+real disposable-local integration check, but still not evidence of a persistent
+deployment, deployment transaction, source reproducibility, Circle provenance,
+or release readiness.
+
 The tracked evidence is
 [`packages/localnet-p0/evidence/localnet-p0-summary.json`](../packages/localnet-p0/evidence/localnet-p0-summary.json),
 with scope and reproduction instructions in
 [`packages/localnet-p0/README.md`](../packages/localnet-p0/README.md). It supports
 `max_give_nfts = 2` only as the current native-local P0 candidate.
+The ignored full report SHA-256 is
+`f003f2eda6f4b708508feb3c92d77bb6aef56f15bca3f57b8474be3397c02b3a`;
+the tracked sanitized summary SHA-256 is
+`9078242436e38b2675535a4f67d14906cd503f4727dedd6a4cd88a1185d6d3b0`.
 
 ## Known non-evidence and missing scope
 
@@ -124,12 +141,13 @@ with scope and reproduction instructions in
 - There is no devnet deployment, `verify:devnet` result, explorer transaction,
   or deployment-backed release artifact.
 - The exact local frozen install completed from the current-platform
-  content-addressed store with lockfile integrity enforced. The external package
-  graph is unchanged, but the exact-tree production-audit request timed out; the
-  preceding moderate transitive UUID advisory remains an explicit checkpoint
-  risk until the upstream Solana/Jayson dependency line supplies a compatible
-  patched version or a separately tested override is adopted. A new green CI
-  audit remains a release gate.
+  content-addressed store with lockfile integrity enforced. The deployment
+  verifier adds only workspace importers over already-pinned external packages,
+  but the exact-tree production-audit request timed out; the preceding moderate
+  transitive UUID advisory remains an explicit checkpoint risk until the
+  upstream Solana/Jayson dependency line supplies a compatible patched version
+  or a separately tested override is adopted. A new green CI audit remains a
+  release gate.
 - The Git repository root is `desk-swap`, its private origin is
   `ozzyxbt/desk-swap`, and `.github/workflows/ci.yml` is discoverable from that
   root. Workflow placement is not release evidence.

@@ -43,6 +43,8 @@
     "anchor:test": "anchor test",
     "localnet:toolchain:install": "node scripts/install-localnet-toolchain.mjs",
     "test:p0:localnet": "turbo run build --filter=@desk/localnet-p0... && pnpm --filter @desk/localnet-p0 p0",
+    "verify:localnet": "DESK_VERIFY_CLUSTER=localnet pnpm --filter @desk/deployment-verifier verify",
+    "verify:devnet": "DESK_VERIFY_CLUSTER=devnet pnpm --filter @desk/deployment-verifier verify",
     "package:extension:local": "node scripts/package-extension.mjs --target=localnet",
     "package:extension:devnet": "node scripts/package-extension.mjs --target=devnet",
     "cargo:fmt": "cargo fmt --all -- --check",

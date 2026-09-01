@@ -28,6 +28,11 @@ DESK_SOLANA_BIN_DIR=/absolute/path/to/bin pnpm test:p0:localnet
 - For each packet-safe N: exact serialized wire bytes/account counts, three or more native simulation CU samples, and a finalized executed transaction. Each N has a distinct taker, and the harness fetches finalized pre-state to enforce that every destination ATA (including Test USDC) is absent before submission. Safe max is emitted only when contiguous repeated successes and the immediate first-failure boundary justify it.
 - Finalized real-transaction negatives: replay, wrong/unauthorized taker, expiry, revoked delegation, cancellation/idempotent cancellation, a deliberately invalid maker NFT leg after the atomic fill (all earlier NFT/USDC/receipt effects roll back), and two competing fills with distinct blockhashes (exactly one settlement and receipt).
 - A graceful validator restart followed by finalized config, cancel receipt, fill receipt, and token-balance checks.
+- Before teardown, the restarted validator is independently read through the
+  fail-closed deployment verifier at `finalized`. The verifier checks the exact
+  genesis, executable upgradeable program and authority, local program bytes and
+  IDL, protocol config, Test USDC mint, and exhaustive mint allowlist. A failed
+  required check fails the harness.
 
 ## Evidence and secret handling
 
@@ -37,7 +42,7 @@ The machine-readable report is written to:
 .local/localnet-p0/evidence/report.json
 ```
 
-The harness mechanically derives the tracked `evidence/localnet-p0-summary.json` from the same in-memory passing report, after the terminal safe-max and lifecycle assertions. It writes that summary through a same-directory temporary file and atomic rename, and includes the ignored full report's SHA-256. The summary contains the toolchain, program artifact hash, N=1..4 measurements, pass booleans, and restart result, but no disposable address, signature, log, or key. It is neither deployment proof nor release evidence; rerun the harness whenever the program artifact or settlement client changes.
+The harness mechanically derives the tracked `evidence/localnet-p0-summary.json` from the same in-memory passing report, after the terminal safe-max, lifecycle, restart, and read-only deployment-verification assertions. It writes that summary through a same-directory temporary file and atomic rename, and includes the ignored full report's SHA-256. The summary contains the toolchain, program artifact hash, N=1..4 measurements, pass booleans, restart result, and a non-secret local verifier pass marker, but no disposable address, signature, log, or key. It is neither deployment proof nor release evidence; rerun the harness whenever the program artifact, IDL, settlement client, or verifier changes.
 
 Generated keypairs live only below `.local/localnet-p0/keys`, are written with mode `0600`, and are replaced at the beginning of every run. The complete `.local` tree and compiled `dist` output are gitignored. Never copy a fixture keypair into source control or use it outside the disposable local validator.
 
