@@ -26,6 +26,9 @@ import {
 } from './trusted-signer-session-store';
 
 const EXTENSION_ID_PATTERN = /^[a-p]{32}$/u;
+const REQUEST_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const REQUEST_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
 
 export type TrustedSignerExternalListener = (
   raw: unknown,
@@ -58,6 +61,49 @@ type CoordinatorRecoverInput = Parameters<
 type CoordinatorHandoffInput = Parameters<
   TrustedSignerCapabilityCoordinator['acknowledgeCompletedHandoff']
 >[0];
+type CoordinatorCancelledHandoffInput = Parameters<
+  TrustedSignerCapabilityCoordinator['acknowledgeCancelledHandoff']
+>[0];
+
+type TrustedSignerRuntimeTerminalCommon = Readonly<{
+  capability: string;
+  claimId: string;
+  requestId: string;
+  requestDigestHex: string;
+  expectedSignerTabId: number;
+  request: TrustedSignerCapabilityRecord['request'];
+}>;
+
+export type TrustedSignerRuntimeCompletedRequest = TrustedSignerRuntimeTerminalCommon &
+  Readonly<{
+    phase: 'completed';
+    result: Awaited<ReturnType<TrustedSignerCapabilityCoordinator['recoverCompleted']>>;
+  }>;
+
+export type TrustedSignerRuntimeCancelledRequest = TrustedSignerRuntimeTerminalCommon &
+  Readonly<{
+    phase: 'cancelled';
+    reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR';
+    cancelledAtMs: number;
+    promptStartedAtMs: number | null;
+  }>;
+
+export type TrustedSignerRuntimeTerminalRequest =
+  | TrustedSignerRuntimeCompletedRequest
+  | TrustedSignerRuntimeCancelledRequest;
+
+export type TrustedSignerRuntimeRecoverCompletedForRequestInput = Readonly<{
+  requestId: string;
+  requestDigestHex: string;
+  nowMs: number;
+}>;
+
+export class TrustedSignerTerminalOutcomeUnavailableError extends Error {
+  constructor() {
+    super('No exact terminal trusted signer request is recoverable');
+    this.name = 'TrustedSignerTerminalOutcomeUnavailableError';
+  }
+}
 
 class TrustedSignerRoutingError extends Error {
   readonly code: TrustedSignerExternalErrorCode;
@@ -230,9 +276,146 @@ export class TrustedSignerRuntime {
     return this.#coordinator.recoverCompleted(input);
   }
 
+  /**
+   * Downstream-only recovery for an outer reviewed workflow after MV3 worker
+   * suspension. The outer workflow deliberately never persists either random
+   * session secret (capability or claim ID). Find one and only one strictly
+   * revalidated completed session record by its non-secret public correlation,
+   * then derive both secrets in memory. This method is not reachable through
+   * onMessageExternal.
+   */
+  async recoverCompletedForRequest(
+    input: TrustedSignerRuntimeRecoverCompletedForRequestInput,
+  ): Promise<TrustedSignerRuntimeCompletedRequest> {
+    const recovered = await this.lookupCompletedForRequest(input);
+    if (recovered === null) {
+      throw new Error('No exact completed trusted signer request is recoverable');
+    }
+    return recovered;
+  }
+
+  /**
+   * Read-only ACK lookup. A missing exact session correlation is distinct from
+   * corruption so an already-authenticated durable outer receipt can finish
+   * cleanup after a crash that happened just after session deletion.
+   */
+  async lookupCompletedForRequest(
+    input: TrustedSignerRuntimeRecoverCompletedForRequestInput,
+  ): Promise<TrustedSignerRuntimeCompletedRequest | null> {
+    const terminal = await this.lookupTerminalForRequest(input);
+    if (terminal === null) return null;
+    if (terminal.phase !== 'completed') {
+      throw new Error('Exact trusted signer session record was cancelled, not completed');
+    }
+    return terminal;
+  }
+
+  async recoverOutcomeForRequest(
+    input: TrustedSignerRuntimeRecoverCompletedForRequestInput,
+  ): Promise<TrustedSignerRuntimeTerminalRequest> {
+    const terminal = await this.lookupTerminalForRequest(input);
+    if (terminal === null) {
+      throw new TrustedSignerTerminalOutcomeUnavailableError();
+    }
+    return terminal;
+  }
+
+  /** Strict unique lookup shared by completion and cancellation recovery. */
+  async lookupTerminalForRequest(
+    input: TrustedSignerRuntimeRecoverCompletedForRequestInput,
+  ): Promise<TrustedSignerRuntimeTerminalRequest | null> {
+    await this.#awaitReady();
+    if (
+      !REQUEST_ID_PATTERN.test(input.requestId) ||
+      !REQUEST_DIGEST_PATTERN.test(input.requestDigestHex) ||
+      !Number.isSafeInteger(input.nowMs) ||
+      input.nowMs < 0
+    ) {
+      throw new Error('Trusted signer terminal lookup correlation is invalid');
+    }
+    const inspected = await this.#coordinator.listStored();
+    if (inspected.some((entry) => entry.status === 'malformed')) {
+      throw new Error('Trusted signer session storage contains a malformed record');
+    }
+    const validEntries = inspected.filter((entry) => entry.status === 'valid');
+    const partialCollisions = validEntries.filter((entry) => {
+      const requestIdMatches = entry.record.request.body.requestId === input.requestId;
+      const requestDigestMatches = entry.record.request.requestDigestHex === input.requestDigestHex;
+      return requestIdMatches !== requestDigestMatches;
+    });
+    if (partialCollisions.length > 0) {
+      throw new Error('Trusted signer terminal lookup has a partial correlation collision');
+    }
+    const matches = validEntries.filter(
+      (entry) =>
+        entry.record.request.body.requestId === input.requestId &&
+        entry.record.request.requestDigestHex === input.requestDigestHex,
+    );
+    if (matches.length > 1) {
+      throw new Error('Multiple exact trusted signer session records are recoverable');
+    }
+    if (matches.length === 0) return null;
+    const match = matches[0];
+    if (!match || match.status !== 'valid') {
+      throw new Error('Trusted signer terminal lookup failed closed');
+    }
+    const purgeAtMs =
+      match.record.phase === 'completed' ||
+      match.record.phase === 'prompt_started' ||
+      (match.record.phase === 'cancelled' && match.record.promptStartedAtMs !== null)
+        ? match.record.request.body.recoveryExpiresAtMs
+        : match.record.request.body.expiresAtMs;
+    if (input.nowMs >= purgeAtMs) {
+      // The authenticated outer receipt is now the only authority needed for
+      // cleanup. Remove the inclusively expired session record first; a failed
+      // removal remains an error and is never disguised as absence.
+      await this.#coordinator.purgeMalformedOrExpired(input.nowMs);
+      return null;
+    }
+    if (match.record.phase !== 'completed' && match.record.phase !== 'cancelled') {
+      throw new Error('Exact trusted signer session record is not terminal');
+    }
+    const capability = match.record.request.body.capability;
+    const claimId = match.record.claimId;
+    const common = {
+      capability,
+      claimId,
+      requestId: input.requestId,
+      requestDigestHex: input.requestDigestHex,
+      expectedSignerTabId: match.record.expectedSignerTabId,
+      request: match.record.request,
+    } as const;
+    if (match.record.phase === 'cancelled') {
+      return {
+        ...common,
+        phase: 'cancelled',
+        reason: match.record.reason,
+        cancelledAtMs: match.record.cancelledAtMs,
+        promptStartedAtMs: match.record.promptStartedAtMs,
+      };
+    }
+    const result = await this.#coordinator.recoverCompleted({
+      capability,
+      claimId,
+      requestId: input.requestId,
+      requestDigestHex: input.requestDigestHex,
+      nowMs: input.nowMs,
+    });
+    return {
+      ...common,
+      phase: 'completed',
+      result,
+    };
+  }
+
   async acknowledgeCompletedHandoff(input: CoordinatorHandoffInput) {
     await this.#awaitReady();
     return this.#coordinator.acknowledgeCompletedHandoff(input);
+  }
+
+  async acknowledgeCancelledHandoff(input: CoordinatorCancelledHandoffInput) {
+    await this.#awaitReady();
+    return this.#coordinator.acknowledgeCancelledHandoff(input);
   }
 
   async purgeMalformedOrExpired(nowMs = this.#now()) {

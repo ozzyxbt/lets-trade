@@ -13,6 +13,7 @@ import {
   recoverTrustedSignerCompletedResult,
   trustedSignerCapabilityPurgeAtMs,
   TrustedSignerCapabilityRecordSchema,
+  verifyTrustedSignerCancelledHandoff,
   verifyTrustedSignerCompletedHandoff,
   type TrustedSignerCapabilityRecord,
 } from './state.js';
@@ -78,6 +79,10 @@ export type TrustedSignerCapabilityRecoverInput = Omit<
 >;
 export type TrustedSignerCompletedHandoffAcknowledgementInput = Omit<
   Parameters<typeof verifyTrustedSignerCompletedHandoff>[0],
+  'record'
+>;
+export type TrustedSignerCancelledHandoffAcknowledgementInput = Omit<
+  Parameters<typeof verifyTrustedSignerCancelledHandoff>[0],
   'record'
 >;
 
@@ -288,6 +293,16 @@ export class TrustedSignerCapabilityCoordinator {
       const result = verifyTrustedSignerCompletedHandoff({ ...input, record });
       await this.#persistence.remove(capability);
       return result;
+    });
+  }
+
+  /** Downstream-only exact cancellation acknowledgement and bounded cleanup. */
+  async acknowledgeCancelledHandoff(input: TrustedSignerCancelledHandoffAcknowledgementInput) {
+    const capability = TrustedSignerCapabilitySchema.parse(input.capability);
+    return this.#serialized(capability, async () => {
+      const record = await this.#readRequired(capability);
+      verifyTrustedSignerCancelledHandoff({ ...input, record });
+      await this.#persistence.remove(capability);
     });
   }
 

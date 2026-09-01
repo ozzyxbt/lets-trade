@@ -5,7 +5,13 @@ import {
   buildReviewedDeskCreateOffer,
   createTransactionOrchestrationState,
   digestTransactionBytes,
+  reduceTransactionOrchestration,
 } from '@desk/solana-client';
+import {
+  TrustedSignerCapabilityRecordSchema,
+  type TrustedSignerCapabilityRecord,
+  type TrustedSignerResult,
+} from '@desk/wallet-transport';
 import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -14,9 +20,27 @@ import {
   type ReviewedTransactionCommand,
 } from '../../src/bridge/reviewed-signing';
 import type { AuthenticatedDocumentBinding } from '../../src/bridge/authenticated-document';
-import { TransactionWorkflowExecutor } from '../../src/transactions/workflow-execution';
+import {
+  markTrustedSignerCancelledPendingAck,
+  markTrustedSignerConsumedPendingAck,
+  TrustedSignerHandoffController,
+  type TrustedSignerHandoffRuntime,
+  type TrustedSignerHandoffTabApi,
+} from '../../src/bridge/trusted-signer-handoff';
+import {
+  TrustedSignerTerminalOutcomeUnavailableError,
+  type TrustedSignerRuntimeCompletedRequest,
+  type TrustedSignerRuntimeTerminalRequest,
+} from '../../src/bridge/trusted-signer-runtime';
+import {
+  TransactionWorkflowExecutor,
+  type TransactionWorkflowExecutionDependencies,
+} from '../../src/transactions/workflow-execution';
 import {
   TransactionWorkflowStore,
+  createTransactionWorkflowRecord,
+  createTransactionWalletPromptPrelaunchClaim,
+  parseTransactionWorkflowRecord,
   updateTransactionWorkflowRecord,
   type TransactionWorkflowRecord,
   type TransactionWorkflowStorage,
@@ -25,6 +49,10 @@ import {
 const key = (byte: number) => new PublicKey(new Uint8Array(32).fill(byte));
 const NOW_MS = 1_800_000_000_000;
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+const SIGNER_ORIGIN = 'https://signer.desk.example';
+const EXTENSION_ID = 'a'.repeat(32);
+const TRUSTED_SIGNER_TAB_ID = 23;
+const TRUSTED_SIGNER_CLAIM_ID = 'C'.repeat(43);
 const DOCUMENT_A = {
   documentId: 'document-a',
   documentEpoch: 'document-a',
@@ -39,12 +67,14 @@ type ExecutionPhase =
   | 'simulation'
   | 'wallet_prompt'
   | 'post_wallet'
+  | 'trusted_signer_recovery'
   | 'send'
   | 'observe'
   | 'recovery_observe';
 
 class MemoryStorage implements TransactionWorkflowStorage {
   readonly values = new Map<string, unknown>();
+  removeError: Error | null = null;
 
   async get(key: string): Promise<Record<string, unknown>> {
     return this.values.has(key) ? { [key]: structuredClone(this.values.get(key)) } : {};
@@ -63,6 +93,7 @@ class MemoryStorage implements TransactionWorkflowStorage {
   }
 
   async remove(key: string): Promise<void> {
+    if (this.removeError !== null) throw this.removeError;
     this.values.delete(key);
   }
 
@@ -70,6 +101,148 @@ class MemoryStorage implements TransactionWorkflowStorage {
     const entry = [...this.values.entries()][0];
     if (!entry) throw new Error('missing record');
     return { key: entry[0], value: entry[1] as Record<string, unknown> };
+  }
+}
+
+type TrustedSignerIssueInput = Parameters<TrustedSignerHandoffRuntime['issue']>[0];
+type TrustedSignerCompletedAckInput = Parameters<
+  TrustedSignerHandoffRuntime['acknowledgeCompletedHandoff']
+>[0];
+type TrustedSignerCancelledAckInput = Parameters<
+  TrustedSignerHandoffRuntime['acknowledgeCancelledHandoff']
+>[0];
+
+class ExecutorTrustedSignerRuntime implements TrustedSignerHandoffRuntime {
+  readonly issueInputs: TrustedSignerIssueInput[] = [];
+  readonly completedAckInputs: TrustedSignerCompletedAckInput[] = [];
+  readonly cancelledAckInputs: TrustedSignerCancelledAckInput[] = [];
+  terminal: TrustedSignerRuntimeTerminalRequest | null = null;
+  issueError: Error | null = null;
+  completedAckError: Error | null = null;
+  cancelledAckError: Error | null = null;
+
+  async issue(input: TrustedSignerIssueInput): Promise<TrustedSignerCapabilityRecord> {
+    if (this.issueError !== null) throw this.issueError;
+    this.issueInputs.push(input);
+    return TrustedSignerCapabilityRecordSchema.parse({
+      version: 1,
+      revision: 0,
+      phase: 'pending',
+      expectedSignerTabId: input.expectedSignerTabId,
+      request: input.request,
+    });
+  }
+
+  #matches(input: Readonly<{ requestId: string; requestDigestHex: string }>): boolean {
+    return (
+      this.terminal !== null &&
+      this.terminal.requestId === input.requestId &&
+      this.terminal.requestDigestHex === input.requestDigestHex
+    );
+  }
+
+  async recoverCompletedForRequest(
+    input: Parameters<TrustedSignerHandoffRuntime['recoverCompletedForRequest']>[0],
+  ): Promise<TrustedSignerRuntimeCompletedRequest> {
+    const terminal = await this.lookupCompletedForRequest(input);
+    if (terminal === null) throw new TrustedSignerTerminalOutcomeUnavailableError();
+    return terminal;
+  }
+
+  async lookupCompletedForRequest(
+    input: Parameters<TrustedSignerHandoffRuntime['lookupCompletedForRequest']>[0],
+  ): Promise<TrustedSignerRuntimeCompletedRequest | null> {
+    if (!this.#matches(input)) return null;
+    if (this.terminal?.phase !== 'completed') throw new Error('Terminal request was cancelled');
+    return this.terminal;
+  }
+
+  async recoverOutcomeForRequest(
+    input: Parameters<TrustedSignerHandoffRuntime['recoverOutcomeForRequest']>[0],
+  ): Promise<TrustedSignerRuntimeTerminalRequest> {
+    const terminal = await this.lookupTerminalForRequest(input);
+    if (terminal === null) throw new TrustedSignerTerminalOutcomeUnavailableError();
+    return terminal;
+  }
+
+  async lookupTerminalForRequest(
+    input: Parameters<TrustedSignerHandoffRuntime['lookupTerminalForRequest']>[0],
+  ): Promise<TrustedSignerRuntimeTerminalRequest | null> {
+    return this.#matches(input) ? this.terminal : null;
+  }
+
+  async acknowledgeCompletedHandoff(
+    input: TrustedSignerCompletedAckInput,
+  ): Promise<TrustedSignerResult> {
+    this.completedAckInputs.push(input);
+    if (this.completedAckError !== null) throw this.completedAckError;
+    this.terminal = null;
+    return input.result;
+  }
+
+  async acknowledgeCancelledHandoff(input: TrustedSignerCancelledAckInput): Promise<void> {
+    this.cancelledAckInputs.push(input);
+    if (this.cancelledAckError !== null) throw this.cancelledAckError;
+    this.terminal = null;
+  }
+
+  complete(result: TrustedSignerResult): void {
+    const issued = this.issueInputs.at(-1);
+    if (issued === undefined) throw new Error('No trusted signer request was issued');
+    this.terminal = {
+      capability: issued.request.body.capability,
+      claimId: TRUSTED_SIGNER_CLAIM_ID,
+      requestId: issued.request.body.requestId,
+      requestDigestHex: issued.request.requestDigestHex,
+      expectedSignerTabId: issued.expectedSignerTabId,
+      request: issued.request,
+      phase: 'completed',
+      result,
+    };
+  }
+
+  cancel(reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR' = 'USER_REJECTED'): void {
+    const issued = this.issueInputs.at(-1);
+    if (issued === undefined) throw new Error('No trusted signer request was issued');
+    this.terminal = {
+      capability: issued.request.body.capability,
+      claimId: TRUSTED_SIGNER_CLAIM_ID,
+      requestId: issued.request.body.requestId,
+      requestDigestHex: issued.request.requestDigestHex,
+      expectedSignerTabId: issued.expectedSignerTabId,
+      request: issued.request,
+      phase: 'cancelled',
+      reason,
+      cancelledAtMs: NOW_MS,
+      promptStartedAtMs: NOW_MS,
+    };
+  }
+}
+
+class ExecutorTrustedSignerTabs implements TrustedSignerHandoffTabApi {
+  readonly creates: Array<Readonly<{ url: 'about:blank'; active: false }>> = [];
+  readonly updates: Array<Readonly<{ tabId: number; url: string; active: true }>> = [];
+  readonly removes: number[] = [];
+  failUpdate = false;
+
+  async create(
+    properties: Readonly<{ url: 'about:blank'; active: false }>,
+  ): Promise<{ id?: number }> {
+    this.creates.push(properties);
+    return { id: TRUSTED_SIGNER_TAB_ID };
+  }
+
+  async update(
+    tabId: number,
+    properties: Readonly<{ url: string; active: true }>,
+  ): Promise<unknown> {
+    this.updates.push({ tabId, ...properties });
+    if (this.failUpdate) throw new Error('AMBIGUOUS_SIGNER_NAVIGATION');
+    return { id: tabId };
+  }
+
+  async remove(tabId: number): Promise<void> {
+    this.removes.push(tabId);
   }
 }
 
@@ -179,7 +352,8 @@ async function createCancelCommand(
 type HarnessOptions = {
   action?: 'create_prep' | 'cancel';
   maxGiveNfts?: number;
-  economicActionsEnabled?: boolean;
+  economicActionsEnabled?: boolean | (() => boolean);
+  trustedSigner?: boolean;
   protocolPaused?: boolean | ((observation: number) => boolean);
   apiUsdcMint?: string;
   chainUsdcMint?: string;
@@ -239,6 +413,16 @@ async function harness(options: HarnessOptions = {}) {
       return { signedTransactionBase64: bytesToBase64(transaction.serialize()) };
     });
   const wallet = vi.fn(walletImplementation);
+  const trustedSignerRuntime = new ExecutorTrustedSignerRuntime();
+  const trustedSignerTabs = new ExecutorTrustedSignerTabs();
+  const trustedSignerController = new TrustedSignerHandoffController({
+    runtime: trustedSignerRuntime,
+    tabs: trustedSignerTabs,
+    signerOrigin: SIGNER_ORIGIN,
+    extensionId: EXTENSION_ID,
+    now,
+    createCapability: () => 'A'.repeat(43),
+  });
   let chainDomainObservations = 0;
   const executor = new TransactionWorkflowExecutor({
     store,
@@ -246,7 +430,10 @@ async function harness(options: HarnessOptions = {}) {
     configuredProgramId: fixture.programId,
     configuredChain: 'solana:localnet',
     now,
-    economicActionsEnabled: () => options.economicActionsEnabled ?? true,
+    economicActionsEnabled: () =>
+      typeof options.economicActionsEnabled === 'function'
+        ? options.economicActionsEnabled()
+        : (options.economicActionsEnabled ?? true),
     assertExecutionContext: async (_command, phase, authenticatedDocument) =>
       options.context?.(phase, authenticatedDocument),
     assertFinalizedActionState: async (_command, phase, minContextSlot) =>
@@ -289,6 +476,15 @@ async function harness(options: HarnessOptions = {}) {
         onWalletInvocationStarted();
         return wallet(command, authenticatedDocument);
       }),
+    ...(options.trustedSigner
+      ? {
+          trustedSignerHandoff: {
+            controller: trustedSignerController,
+            signerOrigin: SIGNER_ORIGIN,
+            extensionId: EXTENSION_ID,
+          } satisfies NonNullable<TransactionWorkflowExecutionDependencies['trustedSignerHandoff']>,
+        }
+      : {}),
     simulate: async (input) =>
       options.simulate?.(
         input.minContextSlot === undefined ? {} : { minContextSlot: input.minContextSlot },
@@ -316,7 +512,19 @@ async function harness(options: HarnessOptions = {}) {
       lastValidBlockHeight: '50',
       expiresAtMs: now() + 60 * 60_000,
     });
-  return { ...fixture, executor, storage, store, wallet, workflowId, prepare };
+  return {
+    ...fixture,
+    executor,
+    storage,
+    store,
+    wallet,
+    trustedSignerRuntime,
+    trustedSignerTabs,
+    trustedSignerController,
+    getChainDomainObservations: () => chainDomainObservations,
+    workflowId,
+    prepare,
+  };
 }
 
 async function prepareAndSimulate(value: Awaited<ReturnType<typeof harness>>) {
@@ -327,6 +535,52 @@ async function prepareAndSimulate(value: Awaited<ReturnType<typeof harness>>) {
 async function prepareSimulateAndSign(value: Awaited<ReturnType<typeof harness>>) {
   await prepareAndSimulate(value);
   return value.executor.sign(value.workflowId);
+}
+
+function signReviewedTransaction(command: ReviewedTransactionCommand, maker: Keypair): string {
+  const transaction = VersionedTransaction.deserialize(base64ToBytes(command.transactionBase64));
+  transaction.sign([maker]);
+  return bytesToBase64(transaction.serialize());
+}
+
+async function persistIssuedTrustedSignerHandoff(
+  value: Awaited<ReturnType<typeof harness>>,
+): Promise<TransactionWorkflowRecord> {
+  const simulated = await prepareAndSimulate(value);
+  const requestId = '7de4ba54-d1c8-4df3-9e3d-6b3047160f72';
+  const claimed = await updateTransactionWorkflowRecord(
+    simulated,
+    {
+      walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+        record: simulated,
+        requestId,
+        requestedAtMs: NOW_MS,
+      }),
+    },
+    NOW_MS,
+  );
+  await value.store.replace(simulated, claimed);
+  const issued = await updateTransactionWorkflowRecord(
+    claimed,
+    {
+      trustedSignerHandoff: {
+        version: 1,
+        phase: 'issued',
+        requestId,
+        requestDigestHex: 'ab'.repeat(32),
+        operation: 'signTransaction',
+        expectedAddress: value.command.address,
+        payloadDigestHex: claimed.orchestration.unsignedTransactionDigest,
+        expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+        issuedAtMs: NOW_MS,
+        expiresAtMs: NOW_MS + 60_000,
+        recoveryExpiresAtMs: claimed.expiresAtMs,
+      },
+    },
+    NOW_MS,
+  );
+  await value.store.replace(claimed, issued);
+  return issued;
 }
 
 describe('persisted transaction workflow execution', () => {
@@ -530,6 +784,267 @@ describe('persisted transaction workflow execution', () => {
     expect((await value.store.get(value.workflowId))?.orchestration.phase).toBe('awaiting_send');
   });
 
+  it('launches the trusted signer once, then explicitly pulls, validates, persists, and ACKs', async () => {
+    let economicActionsEnabled = true;
+    const phases: ExecutionPhase[] = [];
+    const value = await harness({
+      trustedSigner: true,
+      economicActionsEnabled: () => economicActionsEnabled,
+      context: async (phase) => {
+        phases.push(phase);
+      },
+    });
+    await prepareAndSimulate(value);
+
+    const launched = await value.executor.sign(value.workflowId);
+    expect(launched).toMatchObject({
+      orchestration: { phase: 'awaiting_signature' },
+      walletPromptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      signedTransactionBase64: null,
+    });
+    expect(value.wallet).not.toHaveBeenCalled();
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
+    expect(value.trustedSignerTabs.creates).toEqual([{ url: 'about:blank', active: false }]);
+    expect(value.trustedSignerTabs.updates).toHaveLength(1);
+    expect(JSON.stringify(launched)).not.toMatch(/capability|claimId/);
+
+    const signedTransactionBase64 = signReviewedTransaction(value.command, value.maker);
+    value.trustedSignerRuntime.complete({
+      operation: 'signTransaction',
+      address: value.command.address,
+      signedTransactionBase64,
+    });
+    // Pull recovery and receipt cleanup remain available after the new-prompt
+    // economic gate flips off; they cannot prompt or send.
+    economicActionsEnabled = false;
+    const recovered = await value.executor.sign(value.workflowId);
+
+    expect(recovered).toMatchObject({
+      orchestration: { phase: 'awaiting_send' },
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+      signedTransactionBase64,
+    });
+    expect(value.trustedSignerRuntime.completedAckInputs).toHaveLength(1);
+    expect(value.trustedSignerRuntime.terminal).toBeNull();
+    expect(value.trustedSignerTabs.updates).toHaveLength(1);
+    expect(value.wallet).not.toHaveBeenCalled();
+    expect(phases.filter((phase) => phase === 'trusted_signer_recovery')).toHaveLength(2);
+  });
+
+  it('cleans known pre-navigation failures but preserves an ambiguous launch marker', async () => {
+    const beforeIssue = await harness({ trustedSigner: true });
+    beforeIssue.trustedSignerRuntime.issueError = new Error('ISSUE_FAILED');
+    await prepareAndSimulate(beforeIssue);
+    await expect(beforeIssue.executor.sign(beforeIssue.workflowId)).rejects.toThrow(/ISSUE_FAILED/);
+    await expect(beforeIssue.store.get(beforeIssue.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+    });
+    expect(beforeIssue.trustedSignerTabs.updates).toHaveLength(0);
+    expect(beforeIssue.trustedSignerTabs.removes).toEqual([TRUSTED_SIGNER_TAB_ID]);
+
+    const afterIssued = await harness({ trustedSigner: true });
+    await prepareAndSimulate(afterIssued);
+    const realStart = afterIssued.trustedSignerController.start.bind(
+      afterIssued.trustedSignerController,
+    );
+    vi.spyOn(afterIssued.trustedSignerController, 'start').mockImplementation((input) =>
+      realStart({
+        ...input,
+        persistLaunchAttempted: async () => {
+          throw new Error('LAUNCH_MARKER_WRITE_FAILED');
+        },
+      }),
+    );
+    await expect(afterIssued.executor.sign(afterIssued.workflowId)).rejects.toThrow(
+      /LAUNCH_MARKER_WRITE_FAILED/,
+    );
+    await expect(afterIssued.store.get(afterIssued.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+    });
+    expect(afterIssued.trustedSignerTabs.updates).toHaveLength(0);
+    expect(afterIssued.trustedSignerTabs.removes).toEqual([TRUSTED_SIGNER_TAB_ID]);
+
+    let walletPromptChecks = 0;
+    const preNavigationDrift = await harness({
+      trustedSigner: true,
+      context: async (phase) => {
+        if (phase === 'wallet_prompt' && ++walletPromptChecks === 3) {
+          throw new Error('DOCUMENT_CHANGED_BEFORE_NAVIGATION');
+        }
+      },
+    });
+    await prepareAndSimulate(preNavigationDrift);
+    await expect(preNavigationDrift.executor.sign(preNavigationDrift.workflowId)).rejects.toThrow(
+      /DOCUMENT_CHANGED_BEFORE_NAVIGATION/,
+    );
+    await expect(
+      preNavigationDrift.store.get(preNavigationDrift.workflowId),
+    ).resolves.toMatchObject({
+      walletPromptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+    expect(preNavigationDrift.trustedSignerTabs.updates).toHaveLength(0);
+    expect(preNavigationDrift.trustedSignerTabs.removes).toEqual([TRUSTED_SIGNER_TAB_ID]);
+
+    const ambiguous = await harness({ trustedSigner: true });
+    ambiguous.trustedSignerTabs.failUpdate = true;
+    await prepareAndSimulate(ambiguous);
+    await expect(ambiguous.executor.sign(ambiguous.workflowId)).rejects.toThrow(
+      /AMBIGUOUS_SIGNER_NAVIGATION/,
+    );
+    await expect(ambiguous.store.get(ambiguous.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      signedTransactionBase64: null,
+    });
+    await expect(ambiguous.executor.sign(ambiguous.workflowId)).rejects.toBeInstanceOf(
+      TrustedSignerTerminalOutcomeUnavailableError,
+    );
+    expect(ambiguous.trustedSignerRuntime.issueInputs).toHaveLength(1);
+    expect(ambiguous.trustedSignerTabs.updates).toHaveLength(1);
+    expect(ambiguous.wallet).not.toHaveBeenCalled();
+  });
+
+  it('retains a completed trusted signer launch when current page validation fails', async () => {
+    let rejectRecovery = false;
+    const value = await harness({
+      trustedSigner: true,
+      context: async (phase) => {
+        if (rejectRecovery && phase === 'trusted_signer_recovery') {
+          throw new Error('DOCUMENT_CHANGED');
+        }
+      },
+    });
+    await prepareAndSimulate(value);
+    await value.executor.sign(value.workflowId);
+    value.trustedSignerRuntime.complete({
+      operation: 'signTransaction',
+      address: value.command.address,
+      signedTransactionBase64: signReviewedTransaction(value.command, value.maker),
+    });
+    rejectRecovery = true;
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      orchestration: { phase: 'awaiting_signature' },
+      walletPromptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      signedTransactionBase64: null,
+    });
+    expect(value.trustedSignerRuntime.completedAckInputs).toHaveLength(0);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
+  it('retains cancellation across session-ACK and outer-remove failures, then retries safely', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    await value.executor.sign(value.workflowId);
+    value.trustedSignerRuntime.cancel();
+    value.trustedSignerRuntime.cancelledAckError = new Error('SESSION_REMOVE_FAILED');
+
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/SESSION_REMOVE_FAILED/);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      trustedSignerHandoff: {
+        phase: 'cancelled_pending_ack',
+        reason: 'USER_REJECTED',
+      },
+      signedTransactionBase64: null,
+    });
+    expect(value.trustedSignerRuntime.cancelledAckInputs).toHaveLength(1);
+
+    value.trustedSignerRuntime.cancelledAckError = null;
+    value.storage.removeError = new Error('OUTER_REMOVE_FAILED');
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/OUTER_REMOVE_FAILED/);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'cancelled_pending_ack' },
+    });
+    expect(value.trustedSignerRuntime.terminal).toBeNull();
+
+    value.storage.removeError = null;
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/fresh workflow/i);
+    await expect(value.store.get(value.workflowId)).resolves.toBeNull();
+    expect(value.trustedSignerRuntime.cancelledAckInputs).toHaveLength(2);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
+  it('never auto-reprompts a missing terminal session and requires explicit whole-record abandon', async () => {
+    let economicActionsEnabled = true;
+    const value = await harness({
+      trustedSigner: true,
+      economicActionsEnabled: () => economicActionsEnabled,
+    });
+    await prepareAndSimulate(value);
+    await value.executor.sign(value.workflowId);
+    economicActionsEnabled = false;
+
+    await expect(value.executor.sign(value.workflowId)).rejects.toBeInstanceOf(
+      TrustedSignerTerminalOutcomeUnavailableError,
+    );
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+    await expect(
+      value.executor.acknowledgeInterruptedWalletPrompt(value.workflowId),
+    ).resolves.toBeNull();
+    await expect(value.store.get(value.workflowId)).resolves.toBeNull();
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
+    expect(value.trustedSignerTabs.updates).toHaveLength(1);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
+  it('serializes concurrent trusted sign actions into one launch and zero legacy prompts', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const results = await Promise.allSettled([
+      value.executor.sign(value.workflowId),
+      value.executor.sign(value.workflowId),
+    ]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
+    expect(value.trustedSignerTabs.updates).toHaveLength(1);
+    expect(value.wallet).not.toHaveBeenCalled();
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+  });
+
+  it('explicitly abandons an issued crash record without any prompt, recovery, or economic gate', async () => {
+    const value = await harness({ trustedSigner: true, economicActionsEnabled: false });
+    await persistIssuedTrustedSignerHandoff(value);
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(
+      /explicitly acknowledged and abandoned/i,
+    );
+    await expect(
+      value.executor.acknowledgeInterruptedWalletPrompt(value.workflowId),
+    ).resolves.toBeNull();
+    await expect(value.store.get(value.workflowId)).resolves.toBeNull();
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
+    expect(value.trustedSignerTabs.creates).toHaveLength(0);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
+  it('blocks the legacy direct-sign path before RPC or wallet use when a handoff exists', async () => {
+    const phases: ExecutionPhase[] = [];
+    const value = await harness({
+      context: async (phase) => {
+        phases.push(phase);
+      },
+    });
+    await persistIssuedTrustedSignerHandoff(value);
+    const contextCount = phases.length;
+    const domainCount = value.getChainDomainObservations();
+
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
+    expect(phases).toHaveLength(contextCount);
+    expect(value.getChainDomainObservations()).toBe(domainCount);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
   it('keeps an interrupted prompt claimed until an explicit acknowledgement', async () => {
     const wallet = vi.fn();
     const value = await harness({ wallet });
@@ -552,6 +1067,301 @@ describe('persisted transaction workflow execution', () => {
     expect(recovered).toBeNull();
     await expect(value.store.get(value.workflowId)).resolves.toBeNull();
     expect(wallet).not.toHaveBeenCalled();
+  });
+
+  it('persists a nonsecret exact signer launch with ordered CAS transitions', async () => {
+    const value = await harness();
+    const simulated = await prepareAndSimulate(value);
+    const requestId = '7de4ba54-d1c8-4df3-9e3d-6b3047160f72';
+    const claimed = await updateTransactionWorkflowRecord(
+      simulated,
+      {
+        walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+          record: simulated,
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.replace(simulated, claimed);
+    const issuedCorrelation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signTransaction' as const,
+      expectedAddress: value.command.address,
+      payloadDigestHex: claimed.orchestration.unsignedTransactionDigest,
+      expectedSignerTabId: 23,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    const issued = await updateTransactionWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: issuedCorrelation },
+      NOW_MS,
+    );
+    await value.store.replace(claimed, issued);
+    const serialized = JSON.stringify(value.storage.onlyRecord().value);
+    expect(serialized).not.toContain('capability');
+    expect(serialized).not.toContain('claimId');
+
+    const launchedCorrelation = {
+      ...issuedCorrelation,
+      phase: 'launch_attempted' as const,
+      launchAttemptedAtMs: NOW_MS + 1,
+    };
+    const launched = await updateTransactionWorkflowRecord(
+      issued,
+      { trustedSignerHandoff: launchedCorrelation },
+      NOW_MS + 1,
+    );
+    const staleLaunch = await updateTransactionWorkflowRecord(
+      issued,
+      {
+        trustedSignerHandoff: { ...launchedCorrelation, launchAttemptedAtMs: NOW_MS + 2 },
+      },
+      NOW_MS + 2,
+    );
+    await expect(
+      updateTransactionWorkflowRecord(
+        launched,
+        {
+          walletPromptClaim: null,
+          trustedSignerHandoff: markTrustedSignerConsumedPendingAck(
+            launchedCorrelation,
+            NOW_MS + 2,
+          ),
+        },
+        NOW_MS + 2,
+      ),
+    ).rejects.toThrow(/atomic persisted signed result/);
+    await value.store.replace(issued, launched);
+    await expect(value.store.replace(issued, staleLaunch)).rejects.toThrow(/changed concurrently/);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: {
+        phase: 'launch_attempted',
+        requestId,
+        payloadDigestHex: claimed.orchestration.unsignedTransactionDigest,
+      },
+    });
+
+    const signedTransaction = VersionedTransaction.deserialize(
+      base64ToBytes(launched.reviewedTransaction.transactionBase64),
+    );
+    signedTransaction.sign([value.maker]);
+    const signedBytes = signedTransaction.serialize();
+    const signedTransactionDigest = await digestTransactionBytes(signedBytes);
+    const signature = encodeBase58(signedTransaction.signatures[0]!);
+    const signedOrchestration = reduceTransactionOrchestration(launched.orchestration, {
+      type: 'wallet_signed',
+      unsignedTransactionDigest: launched.orchestration.unsignedTransactionDigest,
+      recentBlockhash: launched.orchestration.recentBlockhash,
+      signedTransactionDigest,
+      signature,
+    });
+    const consumed = await updateTransactionWorkflowRecord(
+      launched,
+      {
+        orchestration: signedOrchestration,
+        signedTransactionBase64: bytesToBase64(signedBytes),
+        walletPromptClaim: null,
+        trustedSignerHandoff: markTrustedSignerConsumedPendingAck(launchedCorrelation, NOW_MS + 3),
+      },
+      NOW_MS + 3,
+    );
+    await value.store.replace(launched, consumed);
+    const acknowledged = await updateTransactionWorkflowRecord(
+      consumed,
+      { trustedSignerHandoff: null },
+      NOW_MS + 4,
+    );
+    await value.store.replace(consumed, acknowledged);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: null,
+      walletPromptClaim: null,
+      signedTransactionBase64: bytesToBase64(signedBytes),
+    });
+  });
+
+  it('atomically abandons an exact cancelled signer prompt without signed bytes', async () => {
+    const value = await harness();
+    const simulated = await prepareAndSimulate(value);
+    const requestId = '7de4ba54-d1c8-4df3-9e3d-6b3047160f72';
+    const claimed = await updateTransactionWorkflowRecord(
+      simulated,
+      {
+        walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+          record: simulated,
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.replace(simulated, claimed);
+    const issuedCorrelation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signTransaction' as const,
+      expectedAddress: value.command.address,
+      payloadDigestHex: claimed.orchestration.unsignedTransactionDigest,
+      expectedSignerTabId: 23,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    const issued = await updateTransactionWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: issuedCorrelation },
+      NOW_MS,
+    );
+    await value.store.replace(claimed, issued);
+    const launchedCorrelation = {
+      ...issuedCorrelation,
+      phase: 'launch_attempted' as const,
+      launchAttemptedAtMs: NOW_MS + 1,
+    };
+    const launched = await updateTransactionWorkflowRecord(
+      issued,
+      { trustedSignerHandoff: launchedCorrelation },
+      NOW_MS + 1,
+    );
+    await value.store.replace(issued, launched);
+    const cancelledCorrelation = markTrustedSignerCancelledPendingAck(launchedCorrelation, {
+      reason: 'USER_REJECTED',
+      cancelledAtMs: NOW_MS + 2,
+      promptStarted: true,
+    });
+    await expect(
+      updateTransactionWorkflowRecord(
+        launched,
+        { trustedSignerHandoff: cancelledCorrelation },
+        NOW_MS + 2,
+      ),
+    ).rejects.toThrow(/atomically abandon/);
+    const cancelled = await updateTransactionWorkflowRecord(
+      launched,
+      { walletPromptClaim: null, trustedSignerHandoff: cancelledCorrelation },
+      NOW_MS + 2,
+    );
+    await value.store.replace(launched, cancelled);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      signedTransactionBase64: null,
+      trustedSignerHandoff: {
+        phase: 'cancelled_pending_ack',
+        reason: 'USER_REJECTED',
+        promptStarted: true,
+      },
+    });
+    await expect(value.store.remove(value.workflowId)).rejects.toThrow(/terminalized/);
+    await value.store.removeAfterTrustedSignerCancellation(cancelled);
+    await expect(value.store.get(value.workflowId)).resolves.toBeNull();
+  });
+
+  it('fails closed on signer correlation tamper, secret injection, or outer-expiry escape', async () => {
+    const value = await harness();
+    const simulated = await prepareAndSimulate(value);
+    const requestId = '7de4ba54-d1c8-4df3-9e3d-6b3047160f72';
+    const claimed = await updateTransactionWorkflowRecord(
+      simulated,
+      {
+        walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+          record: simulated,
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.replace(simulated, claimed);
+    const correlation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signTransaction' as const,
+      expectedAddress: value.command.address,
+      payloadDigestHex: claimed.orchestration.unsignedTransactionDigest,
+      expectedSignerTabId: 23,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    await expect(
+      updateTransactionWorkflowRecord(
+        claimed,
+        {
+          trustedSignerHandoff: {
+            ...correlation,
+            recoveryExpiresAtMs: claimed.expiresAtMs + 1,
+          },
+        },
+        NOW_MS,
+      ),
+    ).rejects.toThrow(/handoff is invalid/);
+    await expect(
+      updateTransactionWorkflowRecord(
+        claimed,
+        {
+          trustedSignerHandoff: {
+            ...correlation,
+            capability: 'A'.repeat(43),
+          } as never,
+        },
+        NOW_MS,
+      ),
+    ).rejects.toThrow();
+
+    const issued = await updateTransactionWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: correlation },
+      NOW_MS,
+    );
+    const otherSimulated = await createTransactionWorkflowRecord({
+      workflowId: claimed.workflowId,
+      reviewedTransaction: claimed.reviewedTransaction,
+      authenticatedDocument: DOCUMENT_B,
+      orchestration: claimed.orchestration,
+      expiresAtMs: claimed.expiresAtMs,
+      nowMs: NOW_MS,
+    });
+    const otherClaimed = await updateTransactionWorkflowRecord(
+      otherSimulated,
+      {
+        walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+          record: otherSimulated,
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await expect(
+      parseTransactionWorkflowRecord(
+        {
+          ...otherClaimed,
+          trustedSignerHandoff: issued.trustedSignerHandoff,
+          trustedSignerHandoffBindingDigest: issued.trustedSignerHandoffBindingDigest,
+        },
+        NOW_MS,
+      ),
+    ).rejects.toThrow(/handoff is invalid/);
+    await value.store.replace(claimed, issued);
+    const raw = value.storage.onlyRecord();
+    value.storage.values.set(raw.key, {
+      ...raw.value,
+      trustedSignerHandoff: {
+        ...(raw.value.trustedSignerHandoff as Record<string, unknown>),
+        requestDigestHex: 'cd'.repeat(32),
+      },
+    });
+    await expect(value.store.get(value.workflowId)).rejects.toThrow(/handoff is invalid/);
   });
 
   it('explicitly abandons only an unattempted old-document workflow', async () => {
@@ -1195,15 +2005,15 @@ describe('persisted transaction workflow execution', () => {
     expect(value.storage.values.size).toBe(0);
   });
 
-  it('purges obsolete exact-family v1 keys while preserving unrelated storage', async () => {
+  it('purges obsolete privacy-sensitive exact-family versions while preserving unrelated storage', async () => {
     const value = await harness();
-    value.storage.values.set('desk:transaction-workflow:v1:legacy-signed', {
-      signedTransactionBase64: 'sensitive-v1-bytes',
+    value.storage.values.set('desk:transaction-workflow:v2:legacy-signed', {
+      signedTransactionBase64: 'sensitive-v2-bytes',
     });
     value.storage.values.set('desk:transaction-workflow:v1:', { keep: true });
     value.storage.values.set('unrelated:setting', { keep: true });
     await expect(value.store.purgeInvalidExpiredOrRetainedTerminal()).resolves.toBe(2);
-    expect(value.storage.values.has('desk:transaction-workflow:v1:legacy-signed')).toBe(false);
+    expect(value.storage.values.has('desk:transaction-workflow:v2:legacy-signed')).toBe(false);
     expect(value.storage.values.has('desk:transaction-workflow:v1:')).toBe(false);
     expect(value.storage.values.has('unrelated:setting')).toBe(true);
   });
