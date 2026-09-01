@@ -17,6 +17,8 @@ import {
   invokeTrustedWalletTransport,
   TRUSTED_WALLET_TRANSPORT_AVAILABLE,
 } from '../src/bridge/wallet-transport-policy';
+import { installTrustedSignerRuntime } from '../src/bridge/trusted-signer-runtime';
+import { TrustedSignerHandoffController } from '../src/bridge/trusted-signer-handoff';
 import {
   reviewedMessageAllowsPausedProtocol,
   validateReviewedApiIntentSigningCommand,
@@ -60,6 +62,7 @@ import {
 import { TransactionWorkflowExecutor } from '../src/transactions/workflow-execution';
 import { authenticatePersistedReviewedTransaction } from '../src/transactions/workflow-authentication';
 import { TransactionWorkflowStore } from '../src/transactions/workflow-store';
+import { projectPublicTransactionWorkflow } from '../src/transactions/workflow-public';
 import {
   matchesActiveReviewedRecoveryRoute,
   matchesReviewedWorkflowHistoricalDocument,
@@ -360,7 +363,10 @@ async function activeTabId(): Promise<number | null> {
 }
 
 function commandError(code: string, message: string, retryable = false): unknown {
-  return { ok: false, error: { code, message, userCancelled: false, retryable } };
+  return {
+    ok: false,
+    error: { code, message, userCancelled: code === 'USER_CANCELLED', retryable },
+  };
 }
 
 class WalletBoundaryError extends Error {
@@ -614,12 +620,6 @@ type TrustedSignedTransactionResult = Readonly<{
   signedTransactionBase64: string;
 }>;
 
-type TrustedSignedMessageResult = Readonly<{
-  address: string;
-  signedMessageBase64: string;
-  signatureBase64: string;
-}>;
-
 async function assertReviewedDomainLive(input: {
   programId: string;
   expectedClusterGenesisHash: string;
@@ -833,94 +833,125 @@ function reviewedMessageWorkflowExpiryMs(
 async function handleReviewedMessageSigning(
   message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
 ): Promise<unknown> {
-  const { binding, state, authenticatedDocument } = await assertAuthenticatedReviewedPage(message);
+  const { authenticatedDocument } = await assertReviewedPageBinding(message);
   const validated: ValidatedReviewedMessage & { offerHash?: string; intent?: unknown } =
     message.type === 'SIGN_REVIEWED_OFFER'
       ? await validateReviewedOfferSigningCommand(message)
       : await validateReviewedApiIntentSigningCommand(message);
-  const initialDomainSlot = await assertReviewedDomainLive({
-    programId: validated.programId,
-    expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
-    allowPaused: reviewedMessageAllowsPausedProtocol(message),
-    ...(message.type === 'SIGN_REVIEWED_OFFER'
-      ? { canonicalOfferBase64: message.canonicalOfferBase64 }
-      : message.intent.action === 'asset_preference'
-        ? {}
-        : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
-  });
-  if (message.type === 'SIGN_REVIEWED_OFFER') {
-    await assertOfferSigningWorkflows(message, authenticatedDocument, initialDomainSlot);
-  } else {
-    await assertApiIntentWorkflow(message, authenticatedDocument);
-  }
-  await assertActiveWalletBinding(binding, authenticatedDocument);
-  if (!state.context?.economicActionsEnabled) {
-    return commandError(
-      'ECONOMIC_ACTIONS_DISABLED',
-      `Signing is disabled for this asset: ${state.context?.disabledReason ?? 'UNKNOWN'}.`,
-    );
-  }
-  if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
-    return commandError(
-      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
-      'Economic wallet prompts require an extension-controlled trusted signer origin.',
-    );
-  }
   const nowMs = Date.now();
   const expiresAtMs = reviewedMessageWorkflowExpiryMs(message, nowMs);
   const signingId = reviewedMessageSigningId(message, validated);
-  const completion = await getReviewedMessageSigningCoordinator().sign({
-    signingId,
-    command: message,
-    authenticatedDocument,
-    validated,
-    expiresAtMs,
-    requestSignature: () => invokeTrustedWalletTransport<TrustedSignedMessageResult>('signMessage'),
-    assertExecutionContext: async (expectedDocument, phase) => {
-      if (phase === 'wallet_prompt') {
-        const immediateDomainSlot = await assertReviewedDomainLive({
-          programId: validated.programId,
-          expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
-          allowPaused: reviewedMessageAllowsPausedProtocol(message),
-          ...(message.type === 'SIGN_REVIEWED_OFFER'
-            ? { canonicalOfferBase64: message.canonicalOfferBase64 }
-            : message.intent.action === 'asset_preference'
-              ? {}
-              : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
-        });
-        if (message.type === 'SIGN_REVIEWED_OFFER') {
-          await assertOfferSigningWorkflows(message, expectedDocument, immediateDomainSlot);
-        } else {
-          await assertApiIntentWorkflow(message, expectedDocument);
-        }
-      }
-      // Keep the exact document/session check adjacent to the signer invoke.
-      await assertAuthenticatedReviewedPage(message, expectedDocument);
-    },
-    assertPostPrompt: async () => {
-      const postValidated =
-        message.type === 'SIGN_REVIEWED_OFFER'
-          ? await validateReviewedOfferSigningCommand(message)
-          : await validateReviewedApiIntentSigningCommand(message);
-      const postDomainSlot = await assertReviewedDomainLive({
-        programId: validated.programId,
-        expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
-        allowPaused: reviewedMessageAllowsPausedProtocol(message),
-        ...(message.type === 'SIGN_REVIEWED_OFFER'
-          ? { canonicalOfferBase64: message.canonicalOfferBase64 }
-          : message.intent.action === 'asset_preference'
-            ? {}
-            : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
-      });
-      if (message.type === 'SIGN_REVIEWED_OFFER') {
-        await assertOfferSigningWorkflows(message, authenticatedDocument, postDomainSlot);
-      } else {
-        await assertApiIntentWorkflow(message, authenticatedDocument);
-      }
-      await assertAuthenticatedReviewedPage(message, authenticatedDocument);
-      return postValidated;
-    },
-  });
+  const coordinator = getReviewedMessageSigningCoordinator();
+  const existing = await reviewedMessageWorkflowStore.get(signingId);
+
+  const assertLivePrerequisites = async (
+    expectedDocument: AuthenticatedDocumentBinding,
+  ): Promise<void> => {
+    const observedSlot = await assertReviewedDomainLive({
+      programId: validated.programId,
+      expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
+      allowPaused: reviewedMessageAllowsPausedProtocol(message),
+      ...(message.type === 'SIGN_REVIEWED_OFFER'
+        ? { canonicalOfferBase64: message.canonicalOfferBase64 }
+        : message.intent.action === 'asset_preference'
+          ? {}
+          : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
+    });
+    if (message.type === 'SIGN_REVIEWED_OFFER') {
+      await assertOfferSigningWorkflows(message, expectedDocument, observedSlot);
+    } else {
+      await assertApiIntentWorkflow(message, expectedDocument);
+    }
+  };
+  const assertPostPrompt = async (): Promise<ValidatedReviewedMessage> => {
+    const postValidated =
+      message.type === 'SIGN_REVIEWED_OFFER'
+        ? await validateReviewedOfferSigningCommand(message)
+        : await validateReviewedApiIntentSigningCommand(message);
+    await assertLivePrerequisites(authenticatedDocument);
+    // Pull recovery never invokes a provider, but it is still bound to the
+    // exact reviewed marketplace document immediately before persistence.
+    await assertReviewedPageBinding(message, authenticatedDocument);
+    return postValidated;
+  };
+
+  let completion;
+  if (existing !== null && existing.trustedSignerHandoff !== null) {
+    const recovered = await coordinator.recoverTrustedSigner({
+      signingId,
+      command: message,
+      authenticatedDocument,
+      validated,
+      expiresAtMs,
+      assertRecoveryContext: async (expectedDocument) => {
+        await assertLivePrerequisites(expectedDocument);
+        await assertReviewedPageBinding(message, expectedDocument);
+      },
+      assertPostPrompt,
+    });
+    if (recovered.status === 'cancelled') {
+      throw new WalletBoundaryError(
+        recovered.cancellation.reason === 'USER_REJECTED' ? 'USER_CANCELLED' : 'WALLET_ERROR',
+        'The trusted wallet request ended without a signature. Start a fresh explicit review.',
+      );
+    }
+    completion = recovered.completion;
+  } else if (existing !== null && existing.completion !== null) {
+    const recovered = await coordinator.recoverTrustedSigner({
+      signingId,
+      command: message,
+      authenticatedDocument,
+      validated,
+      expiresAtMs,
+      assertRecoveryContext: async (expectedDocument) => {
+        await assertLivePrerequisites(expectedDocument);
+        await assertReviewedPageBinding(message, expectedDocument);
+      },
+      assertPostPrompt,
+    });
+    if (recovered.status !== 'completed') {
+      throw new WalletBoundaryError(
+        'WALLET_ERROR',
+        'The completed reviewed-message workflow changed during recovery.',
+      );
+    }
+    completion = recovered.completion;
+  } else {
+    const { binding, state } = await assertAuthenticatedReviewedPage(
+      message,
+      authenticatedDocument,
+    );
+    if (!state.context?.economicActionsEnabled) {
+      return commandError(
+        'ECONOMIC_ACTIONS_DISABLED',
+        `Signing is disabled for this asset: ${state.context?.disabledReason ?? 'UNKNOWN'}.`,
+      );
+    }
+    if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE || trustedSignerHandoffIntegration() === undefined) {
+      return commandError(
+        'TRUSTED_WALLET_TRANSPORT_REQUIRED',
+        'Economic wallet prompts require an extension-controlled trusted signer origin.',
+      );
+    }
+    await assertLivePrerequisites(authenticatedDocument);
+    await assertActiveWalletBinding(binding, authenticatedDocument);
+    await coordinator.launchTrustedSigner({
+      signingId,
+      command: message,
+      authenticatedDocument,
+      validated,
+      expiresAtMs,
+      assertLaunchContext: async (expectedDocument) => {
+        await assertLivePrerequisites(expectedDocument);
+        await assertAuthenticatedReviewedPage(message, expectedDocument);
+      },
+    });
+    return commandError(
+      'TRUSTED_SIGNER_RESULT_PENDING',
+      'Signer review opened. Return to this exact page and click the action again to check its result.',
+      true,
+    );
+  }
   const signatureBase58 = completion.signatureBase58;
   return message.type === 'SIGN_REVIEWED_OFFER'
     ? {
@@ -945,10 +976,29 @@ async function handleReviewedMessageSigning(
 
 let reviewedMessageSigningCoordinator: ReviewedMessageSigningCoordinator | undefined;
 const reviewedMessageWorkflowStore = new ReviewedMessageWorkflowStore();
+let trustedSignerHandoffController: TrustedSignerHandoffController | null = null;
+let trustedSignerOrigin: string | null = null;
+
+function trustedSignerHandoffIntegration():
+  | Readonly<{
+      controller: TrustedSignerHandoffController;
+      signerOrigin: string;
+      extensionId: string;
+    }>
+  | undefined {
+  if (trustedSignerHandoffController === null || trustedSignerOrigin === null) return undefined;
+  return {
+    controller: trustedSignerHandoffController,
+    signerOrigin: trustedSignerOrigin,
+    extensionId: chrome.runtime.id,
+  };
+}
 
 function getReviewedMessageSigningCoordinator(): ReviewedMessageSigningCoordinator {
   reviewedMessageSigningCoordinator ??= new ReviewedMessageSigningCoordinator(
     reviewedMessageWorkflowStore,
+    Date.now,
+    trustedSignerHandoffIntegration() ?? null,
   );
   return reviewedMessageSigningCoordinator;
 }
@@ -964,6 +1014,24 @@ async function acknowledgeInterruptedReviewedMessagePrompt(
       ? await validateReviewedOfferSigningCommand(message)
       : await validateReviewedApiIntentSigningCommand(message);
   const signingId = reviewedMessageSigningId(message, validated);
+  const record = await reviewedMessageWorkflowStore.get(signingId);
+  if (record !== null && record.trustedSignerHandoff !== null) {
+    await getReviewedMessageSigningCoordinator().abandonTrustedSigner({
+      signingId,
+      command: message,
+      authenticatedDocument: record.authenticatedDocument,
+      validated,
+      expiresAtMs: record.expiresAtMs,
+      assertRecoveryContext: async () => {
+        await assertReviewedRouteBinding(message);
+      },
+      assertPostPrompt: () =>
+        message.type === 'SIGN_REVIEWED_OFFER'
+          ? validateReviewedOfferSigningCommand(message)
+          : validateReviewedApiIntentSigningCommand(message),
+    });
+    return { ok: true, result: { signingId, acknowledged: true } };
+  }
   await getReviewedMessageSigningCoordinator().acknowledgeInterrupted({
     signingId,
     command: message,
@@ -986,6 +1054,7 @@ function getWorkflowExecutor(): TransactionWorkflowExecutor {
       'Transaction workflows require configured Solana RPC and settlement program values.',
     );
   }
+  const trustedSignerHandoff = trustedSignerHandoffIntegration();
   workflowExecutor = new TransactionWorkflowExecutor({
     store: transactionWorkflowStore,
     rpcUrl,
@@ -1008,7 +1077,12 @@ function getWorkflowExecutor(): TransactionWorkflowExecutor {
       // atomic-fill ownership check required an awaited RPC read.
       if (phase === 'recovery_observe') {
         await assertReviewedRouteBinding(command);
-      } else if (phase === 'prepare' || phase === 'simulation' || phase === 'observe') {
+      } else if (
+        phase === 'prepare' ||
+        phase === 'simulation' ||
+        phase === 'observe' ||
+        phase === 'trusted_signer_recovery'
+      ) {
         await assertReviewedPageBinding(command, authenticatedDocument);
       } else {
         await assertAuthenticatedReviewedPage(command, authenticatedDocument);
@@ -1063,6 +1137,7 @@ function getWorkflowExecutor(): TransactionWorkflowExecutor {
       }
       return { signedTransactionBase64: response.result.signedTransactionBase64 };
     },
+    ...(trustedSignerHandoff === undefined ? {} : { trustedSignerHandoff }),
   });
   return workflowExecutor;
 }
@@ -1348,17 +1423,6 @@ async function assertApiIntentWorkflow(
   }
 }
 
-function isObservationOnlyRecord(
-  record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
-): boolean {
-  return (
-    record.sendClaim !== null ||
-    record.orchestration.sendAttempts > 0 ||
-    record.orchestration.phase === 'confirming' ||
-    ['finalized', 'failed', 'needs_rebuild'].includes(record.orchestration.phase)
-  );
-}
-
 async function publicWorkflowRecord(
   record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
 ): Promise<unknown> {
@@ -1369,19 +1433,7 @@ async function publicWorkflowRecord(
   } catch {
     // Route-bound recovery may intentionally inspect an old-document record.
   }
-  const observationOnly = isObservationOnlyRecord(record);
-  return {
-    workflowId: record.workflowId,
-    reviewedTransaction: record.reviewedTransaction,
-    orchestration: record.orchestration,
-    walletPromptClaim: record.walletPromptClaim,
-    sendClaim: record.sendClaim,
-    altLifecycleState: record.altLifecycleState,
-    expiresAtMs: record.expiresAtMs,
-    documentMatches,
-    observationOnly,
-    canAbandon: !observationOnly,
-  };
+  return projectPublicTransactionWorkflow(record, { documentMatches });
 }
 
 async function workflowResult(
@@ -1400,6 +1452,39 @@ async function workflowResult(
 export default defineBackground({
   type: 'module',
   main() {
+    const configuredSignerOrigin = import.meta.env.WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN;
+    const trustedSignerRuntime = installTrustedSignerRuntime({
+      configuredSignerOrigin,
+      extensionId: chrome.runtime.id,
+      storageSession: chrome.storage.session,
+      onMessageExternal: chrome.runtime.onMessageExternal,
+    });
+    if (trustedSignerRuntime !== null) {
+      if (typeof configuredSignerOrigin !== 'string' || configuredSignerOrigin.length === 0) {
+        throw new Error('Configured trusted signer runtime is missing its exact origin.');
+      }
+      trustedSignerOrigin = configuredSignerOrigin;
+      trustedSignerHandoffController = new TrustedSignerHandoffController({
+        runtime: trustedSignerRuntime,
+        signerOrigin: configuredSignerOrigin,
+        extensionId: chrome.runtime.id,
+        tabs: {
+          create: async (properties) => {
+            const tab = await chrome.tabs.create(properties);
+            return tab.id === undefined ? {} : { id: tab.id };
+          },
+          update: (tabId, properties) => chrome.tabs.update(tabId, properties),
+          remove: async (tabId) => {
+            await chrome.tabs.remove(tabId);
+          },
+        },
+      });
+    }
+    void trustedSignerRuntime?.ready().catch(() => {
+      // The listener remains installed so configured senders receive a generic
+      // fail-closed persistence error. No capability bytes are released until
+      // trusted-context storage restriction and startup cleanup both succeed.
+    });
     void Promise.all([
       transactionWorkflowStore.purgeInvalidExpiredOrRetainedTerminal(),
       reviewedMessageWorkflowStore.purgeInvalidOrExpired(),
@@ -1476,6 +1561,12 @@ export default defineBackground({
             signingId: string;
             reviewedMessage: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand;
             requestedAtMs: number;
+            trustedSignerHandoffPhase:
+              | 'issued'
+              | 'launch_attempted'
+              | 'consumed_pending_ack'
+              | 'cancelled_pending_ack'
+              | null;
           }> = [];
           for (const prompt of prompts) {
             try {
@@ -1484,6 +1575,7 @@ export default defineBackground({
                 signingId: prompt.signingId,
                 reviewedMessage: prompt.reviewedMessage,
                 requestedAtMs: prompt.requestedAtMs,
+                trustedSignerHandoffPhase: prompt.trustedSignerHandoffPhase,
               });
             } catch {
               // Recovery is shown only on the exact currently active
@@ -1563,10 +1655,20 @@ export default defineBackground({
         if (message.type === 'SIGN_REVIEWED_TRANSACTION_WORKFLOW') {
           const current = await getWorkflowExecutor().get(message.workflowId);
           if (current !== null) {
-            await assertAuthenticatedReviewedPage(
-              current.reviewedTransaction,
-              current.authenticatedDocument,
-            );
+            if (current.trustedSignerHandoff === null) {
+              await assertAuthenticatedReviewedPage(
+                current.reviewedTransaction,
+                current.authenticatedDocument,
+              );
+            } else {
+              // Pulling or cleaning up an already-launched signer outcome can
+              // never open a prompt. Require the exact reviewed document, but
+              // do not require a still-live wallet session for this recovery.
+              await assertReviewedPageBinding(
+                current.reviewedTransaction,
+                current.authenticatedDocument,
+              );
+            }
           }
           return workflowResult(await getWorkflowExecutor().sign(message.workflowId));
         }

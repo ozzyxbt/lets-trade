@@ -13,9 +13,10 @@ marketplace adapters and a disconnected read path, signed lifecycle API/database
 endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlement
 program, deterministic frozen-ALT/v0 builders, extension-private exact-bound
 transaction recovery state with a 24-hour usability cap, finalized extension
-preflight/composer views, a default-off trusted-signer channel protocol scaffold,
-default-off ALT/offer/lifecycle UI adapters, and a disposable native
-local-validator proof harness.
+preflight/composer views, a default-off trusted-signer protocol plus inert
+configured-build session/external-message runtime, default-off
+ALT/offer/lifecycle UI adapters, and a disposable native local-validator proof
+harness.
 
 The following required paths are not complete:
 
@@ -67,7 +68,7 @@ packages/domain      browser-safe schemas, state machine, and canonical encoding
 packages/db          Drizzle schema, migrations, and repositories
 packages/solana-client  PDA and transaction client utilities
 packages/localnet-p0 disposable native Agave lifecycle/benchmark harness
-packages/wallet-transport default-off trusted signer protocol/state primitives
+packages/wallet-transport default-off trusted signer protocol/coordinator primitives
 programs/desk_settlement Anchor settlement program
 docs                 decisions, protocol, operations, and evidence
 ```
@@ -189,9 +190,10 @@ results establish reproducibility for the tested tree, not release readiness.
 `desk-swap` is the actual Git repository root and is published privately at
 `ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
 The exact current tree passed a local frozen install for all 13 workspace
-projects. The trusted-signer code/config checkpoint passed all jobs in
-[pull-request run 33053674502](https://github.com/ozzyxbt/desk-swap/actions/runs/33053674502).
-The current production dependency audit passed its configured high-severity
-threshold with one documented moderate transitive advisory. This documentation
-follow-up must remain green in the PR, and a green `main` workflow after merge
-remains a release gate.
+projects. Its base commit passed all jobs in
+[main run 33105952179](https://github.com/ozzyxbt/desk-swap/actions/runs/33105952179).
+The current trusted-signer runtime continuation passed the local gates recorded
+in the evidence file but is not covered by that workflow; its exact-tree audit
+request also timed out at the registry. A green pull-request workflow, including
+the dependency and secret scans, and a green `main` workflow after merge remain
+release gates.

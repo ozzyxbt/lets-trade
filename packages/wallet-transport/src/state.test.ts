@@ -14,6 +14,7 @@ import {
   markTrustedSignerPromptStarted,
   recoverTrustedSignerCompletedResult,
   TrustedSignerCapabilityRecordSchema,
+  verifyTrustedSignerCancelledHandoff,
 } from './state.js';
 
 const address = '11111111111111111111111111111111';
@@ -272,6 +273,39 @@ describe('trusted signer capability state', () => {
       promptStartedAtMs: null,
       reason: 'USER_REJECTED',
     });
+    const acknowledgement = {
+      record: cancelled,
+      capability,
+      claimId,
+      requestId: cancelled.request.body.requestId,
+      requestDigestHex: cancelled.request.requestDigestHex,
+      reason: 'USER_REJECTED' as const,
+      cancelledAtMs: nowMs + 2,
+      promptStartedAtMs: null,
+      nowMs: nowMs + 3,
+    };
+    expect(() => verifyTrustedSignerCancelledHandoff(acknowledgement)).not.toThrow();
+    for (const mismatch of [
+      { ...acknowledgement, record: claimed },
+      { ...acknowledgement, capability: 'C'.repeat(43) },
+      { ...acknowledgement, claimId: 'C'.repeat(43) },
+      {
+        ...acknowledgement,
+        requestId: '223e4567-e89b-42d3-a456-426614174000',
+      },
+      { ...acknowledgement, requestDigestHex: '0'.repeat(64) },
+      { ...acknowledgement, reason: 'WALLET_ERROR' as const },
+      { ...acknowledgement, cancelledAtMs: nowMs + 3 },
+      { ...acknowledgement, promptStartedAtMs: nowMs + 1 },
+    ]) {
+      expect(() => verifyTrustedSignerCancelledHandoff(mismatch)).toThrow(/exact cancelled/u);
+    }
+    expect(() =>
+      verifyTrustedSignerCancelledHandoff({
+        ...acknowledgement,
+        nowMs: cancelled.request.body.expiresAtMs,
+      }),
+    ).toThrow(/bounded recovery expiry/u);
     expect(() =>
       cancelTrustedSignerCapability({
         record: cancelled,

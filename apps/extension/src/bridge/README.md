@@ -22,13 +22,52 @@ results are never authentication or authorization boundaries.
 wallet method unreachable. `economicActionsEnabled` also remains literal
 `false`. Unit tests prove all three operations stop before the underlying
 provider callback and separately model the hostile proxy/exfiltration attack.
+The independent `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and
+`ECONOMIC_ACTIONS_ENABLED` constants are both immutable literal `false` in the
+background integration.
 
 `trusted-signer-origin.ts` is a configuration seam, not a wallet adapter. A
 blank value keeps `externally_connectable` absent. A configured value must be one
-separate exact HTTPS origin and adds only that match; it does not add a listener,
-provider call, wallet session, or enabled flag. Shared strict request/capability
-schemas and one-shot prompt transitions live in `@desk/wallet-transport` for the
-future hosted signer implementation described by ADR A12.
+separate exact HTTPS origin and adds only that match. Configured builds install a
+strict, inert external-message router backed by extension-private
+`chrome.storage.session`; default builds register no external listener. The
+router can claim an already-issued capability, durably acknowledge one prompt
+start, and retain an unverified completion for downstream recovery. It cannot
+issue a capability through external messages, discover or invoke a provider,
+validate a wallet signature, send a transaction, or enable an economic flag.
+Shared request/capability schemas and one-shot transitions live in
+`@desk/wallet-transport` for the hosted signer design described by ADR A12.
+
+Session records are restricted to Chrome `TRUSTED_CONTEXTS`, validated as
+hostile input on every read, and bounded by inclusive request/recovery expiry.
+They survive an MV3 worker suspension, but Chrome clears `storage.session` on a
+browser restart, extension reload/update, or disable. A completion ACK means
+only that exact transport bytes were durably received. The existing
+extension-world cryptographic, semantic, page, chain, and workflow validators
+must accept and persist those bytes before the downstream-only handoff may
+remove the session record.
+
+The dormant extension-side controller now issues capabilities internally from
+an exact reviewed transaction or message workflow. The 256-bit capability is
+present only in session storage and the exact signer URL fragment; the later
+signer-document claim remains only in session storage. The outer local workflow
+persists only separately digest-bound, nonsecret lifecycle correlation. Results
+are pull-only: a second explicit user action recovers completion or cancellation,
+and no retry automatically prompts.
+After the existing cryptographic, semantic, and live-state checks accept a
+completion, the workflow atomically persists the signed result with a
+`consumed_pending_ack` receipt before exact session ACK/deletion. Cancellation
+uses the corresponding `cancelled_pending_ack` receipt. This makes ACK cleanup
+crash-retryable. An unresolved session-missing launch can only be explicitly
+abandoned and freshly reviewed; it cannot silently re-prompt.
+
+This integration remains unusable for economic signing. There is no deployed
+signer application or domain, authenticated wallet session, wallet adapter, or
+provider invocation. More importantly, the runtime's provider-time
+`PROMPT_STARTED` transition does not yet re-read and authorize the live outer
+marketplace tab/document, route/domain, and reviewed action. No adapter may call
+a provider, and neither immutable flag may change, until that hook and real
+Chrome/Brave wallet E2E exist.
 
 ## Required replacement before enablement
 
@@ -41,6 +80,13 @@ the following:
   name or page registration;
 - exact request/response correlation and a user-visible full public-key/domain
   confirmation in trusted UI;
+- a provider-time `PROMPT_STARTED` authorization hook that re-authenticates the
+  live outer marketplace tab/document, route/domain, and reviewed action before
+  invoking the wallet adapter, then confirms the exact signer tab/document is
+  still the active visible top-level tab as its final pre-ACK check;
+- signer startup that reads the one-shot capability only from `location.hash`,
+  immediately removes the fragment with `history.replaceState` before loading
+  provider or third-party code, and emits no analytics/error/referrer copy;
 - exact reviewed message/transaction bytes delivered directly to that trusted
   endpoint, with no marketplace intermediary;
 - extension-world revalidation of message bytes, compiled transaction message,
@@ -49,6 +95,10 @@ the following:
   before and after the prompt;
 - adversarial tests showing a hostile marketplace cannot cause any underlying
   wallet call, substitute payloads, observe signatures, or submit signed bytes.
+- real Chrome and Brave browser-wallet E2E that exercises the deployed signer,
+  authenticated wallet session, raw-sign adapter, cancellation, crash recovery,
+  exact downstream handoff, and back/forward/history/session-restore attempts
+  that must not resurrect a usable capability.
 
 An official deep link is acceptable only if its protocol authenticates the
 wallet endpoint and binds the exact payload/response; merely opening a URL from

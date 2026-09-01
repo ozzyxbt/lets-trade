@@ -320,6 +320,62 @@ export function recoverTrustedSignerCompletedResult(input: {
   return result;
 }
 
+export function verifyTrustedSignerCompletedHandoff(input: {
+  record: TrustedSignerCapabilityRecord;
+  capability: string;
+  claimId: string;
+  requestId: string;
+  requestDigestHex: string;
+  result: TrustedSignerResult;
+  nowMs: number;
+}): TrustedSignerResult {
+  const recovered = recoverTrustedSignerCompletedResult(input);
+  const handedOff = TrustedSignerResultSchema.parse(input.result);
+  if (!sameTrustedSignerResult(recovered, handedOff)) {
+    throw new Error('Trusted signer handoff differs from the exact completed result bytes');
+  }
+  return recovered;
+}
+
+export function verifyTrustedSignerCancelledHandoff(input: {
+  record: TrustedSignerCapabilityRecord;
+  capability: string;
+  claimId: string;
+  requestId: string;
+  requestDigestHex: string;
+  reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR';
+  cancelledAtMs: number;
+  promptStartedAtMs: number | null;
+  nowMs: number;
+}): void {
+  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  assertNow(input.nowMs);
+  if (input.nowMs >= trustedSignerCapabilityPurgeAtMs(record)) {
+    throw new Error('Cancelled trusted signer handoff reached its bounded recovery expiry');
+  }
+  if (
+    record.phase !== 'cancelled' ||
+    record.request.body.capability !== input.capability ||
+    record.claimId !== input.claimId ||
+    record.request.body.requestId !== input.requestId ||
+    record.request.requestDigestHex !== input.requestDigestHex ||
+    record.reason !== input.reason ||
+    record.cancelledAtMs !== input.cancelledAtMs ||
+    record.promptStartedAtMs !== input.promptStartedAtMs
+  ) {
+    throw new Error('No exact cancelled trusted signer handoff is acknowledgeable');
+  }
+}
+
+export function trustedSignerCapabilityPurgeAtMs(rawRecord: TrustedSignerCapabilityRecord): number {
+  const record = TrustedSignerCapabilityRecordSchema.parse(rawRecord);
+  return record.phase === 'completed' ||
+    record.phase === 'prompt_started' ||
+    (record.phase === 'cancelled' && record.promptStartedAtMs !== null)
+    ? record.request.body.recoveryExpiresAtMs
+    : record.request.body.expiresAtMs;
+}
+
 export function cancelTrustedSignerCapability(input: {
   record: TrustedSignerCapabilityRecord;
   claimId: string;

@@ -83,7 +83,7 @@ function publicUrl(name, fallback, target) {
   const raw = process.env[name] || fallback;
   if (!raw) fail(`${name} is required for ${target}`);
   const url = new URL(raw);
-  if (url.username || url.password || url.search || url.hash) {
+  if (url.username || url.password || url.hostname.includes('*') || url.search || url.hash) {
     fail(`${name} must not contain credentials, query parameters, or a fragment`);
   }
   if (target === 'devnet' && url.protocol !== 'https:') {
@@ -109,6 +109,7 @@ function optionalTrustedSignerOrigin() {
     url.origin !== raw ||
     url.username ||
     url.password ||
+    url.hostname.includes('*') ||
     url.pathname !== '/' ||
     url.search ||
     url.hash ||
@@ -187,6 +188,9 @@ for (const path of walkFiles(outputRoot)) {
 
 const manifest = JSON.parse(readFileSync(resolve(outputRoot, 'manifest.json'), 'utf8'));
 if (manifest.manifest_version !== 3) fail('manifest is not MV3');
+if (manifest.minimum_chrome_version !== '106') {
+  fail('minimum Chrome version must preserve document-bound signer sender fields');
+}
 const externalMatches = manifest.externally_connectable?.matches ?? [];
 if (trustedSignerOrigin === null) {
   if (manifest.externally_connectable !== undefined || externalMatches.length !== 0) {

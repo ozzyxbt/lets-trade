@@ -1,14 +1,30 @@
-import { bytesToBase64 } from '@desk/domain';
+import { base64ToBytes, bytesToBase64, bytesToHex, encodeBase58, sha256 } from '@desk/domain';
+import {
+  createTrustedSignerRequest,
+  TRUSTED_SIGNER_PATH,
+  TRUSTED_SIGNER_PROTOCOL,
+  TRUSTED_SIGNER_PROTOCOL_VERSION,
+  type TrustedSignerResult,
+} from '@desk/wallet-transport';
 import { PublicKey } from '@solana/web3.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { validateReviewedApiIntentSigningCommand } from '../../src/bridge/reviewed-message-signing';
 import type { AuthenticatedDocumentBinding } from '../../src/bridge/authenticated-document';
 import {
+  markTrustedSignerCancelledPendingAck,
+  markTrustedSignerConsumedPendingAck,
+} from '../../src/bridge/trusted-signer-handoff';
+import { TrustedSignerTerminalOutcomeUnavailableError } from '../../src/bridge/trusted-signer-runtime';
+import {
   ReviewedMessageSigningCoordinator,
   ReviewedMessageWorkflowStore,
+  createReviewedMessagePromptPrelaunchClaim,
   createReviewedMessageWorkflowRecord,
+  parseReviewedMessageWorkflowRecord,
   reviewedMessageSigningId,
+  updateReviewedMessageWorkflowRecord,
+  type ReviewedMessageTrustedSignerController,
   type ReviewedMessageWorkflowStorage,
 } from '../../src/transactions/reviewed-message-workflow';
 
@@ -22,9 +38,13 @@ const DOCUMENT_B = {
   documentId: 'document-b',
   documentEpoch: 'document-b',
 } as const;
+const SIGNER_ORIGIN = 'https://signer.desk.example';
+const EXTENSION_ID = 'abcdefghijklmnopabcdefghijklmnop';
+const CAPABILITY = 'A'.repeat(43);
 
 class MemoryStorage implements ReviewedMessageWorkflowStorage {
   readonly values = new Map<string, unknown>();
+  failNextRemove = false;
 
   async get(keyName: string): Promise<Record<string, unknown>> {
     return this.values.has(keyName) ? { [keyName]: structuredClone(this.values.get(keyName)) } : {};
@@ -43,6 +63,10 @@ class MemoryStorage implements ReviewedMessageWorkflowStorage {
   }
 
   async remove(keyName: string): Promise<void> {
+    if (this.failNextRemove) {
+      this.failNextRemove = false;
+      throw new Error('simulated durable remove failure');
+    }
     this.values.delete(keyName);
   }
 
@@ -50,6 +74,134 @@ class MemoryStorage implements ReviewedMessageWorkflowStorage {
     const entry = [...this.values.entries()][0];
     if (!entry) throw new Error('missing message workflow');
     return [entry[0], entry[1] as Record<string, unknown>];
+  }
+}
+
+type StartHandoffInput = Parameters<ReviewedMessageTrustedSignerController['start']>[0];
+type RecoverHandoffInput = Parameters<ReviewedMessageTrustedSignerController['recoverOutcome']>[0];
+type AckConsumedInput = Parameters<
+  ReviewedMessageTrustedSignerController['acknowledgeDurablyConsumed']
+>[0];
+type AckCancelledInput = Parameters<
+  ReviewedMessageTrustedSignerController['acknowledgeDurablyCancelled']
+>[0];
+
+class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrustedSignerController {
+  terminal:
+    | Readonly<{ status: 'completed'; result: TrustedSignerResult }>
+    | Readonly<{
+        status: 'cancelled';
+        cancellation: Readonly<{
+          reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR';
+          cancelledAtMs: number;
+          promptStarted: boolean;
+        }>;
+      }>
+    | Readonly<{ status: 'unavailable' }>
+    | Readonly<{ status: 'nonterminal' }>;
+  failNextAck = false;
+  failStartAt: 'before_persist' | 'after_issued' | null = null;
+  startCalls = 0;
+  navigationCalls = 0;
+  recoverCalls = 0;
+  consumedAckCalls = 0;
+  cancelledAckCalls = 0;
+
+  constructor(terminal: FakeReviewedMessageTrustedSignerController['terminal']) {
+    this.terminal = terminal;
+  }
+
+  async start(input: StartHandoffInput) {
+    this.startCalls += 1;
+    if (this.failStartAt === 'before_persist') throw new Error('failed before persistence');
+    if (input.operation.operation !== 'signMessage') throw new Error('Expected signMessage');
+    const request = await createTrustedSignerRequest({
+      protocol: TRUSTED_SIGNER_PROTOCOL,
+      version: TRUSTED_SIGNER_PROTOCOL_VERSION,
+      requestId: input.requestId,
+      capability: CAPABILITY,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: input.resourceExpiresAtMs,
+      context: {
+        ...input.context,
+        extensionId: EXTENSION_ID,
+        signerOrigin: SIGNER_ORIGIN,
+        signerPath: TRUSTED_SIGNER_PATH,
+      },
+      operation: 'signMessage',
+      expectedAddress: input.operation.expectedAddress,
+      reviewAction: input.operation.reviewAction,
+      messageBase64: input.operation.messageBase64,
+      payloadDigestHex: bytesToHex(await sha256(base64ToBytes(input.operation.messageBase64))),
+    });
+    if (request.body.operation !== 'signMessage') throw new Error('Expected message request');
+    const issued = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId: request.body.requestId,
+      requestDigestHex: request.requestDigestHex,
+      operation: request.body.operation,
+      expectedAddress: request.body.expectedAddress,
+      payloadDigestHex: request.body.payloadDigestHex,
+      expectedSignerTabId: 19,
+      issuedAtMs: request.body.issuedAtMs,
+      expiresAtMs: request.body.expiresAtMs,
+      recoveryExpiresAtMs: request.body.recoveryExpiresAtMs,
+    };
+    await input.persistOuterCorrelation(issued);
+    if (this.failStartAt === 'after_issued') throw new Error('failed after issuance');
+    const correlation = {
+      ...issued,
+      phase: 'launch_attempted' as const,
+      launchAttemptedAtMs: NOW_MS,
+    };
+    await input.persistLaunchAttempted(correlation);
+    await input.assertBeforeLaunch(correlation, request);
+    this.navigationCalls += 1;
+    return { correlation };
+  }
+
+  async recoverOutcome(input: RecoverHandoffInput) {
+    this.recoverCalls += 1;
+    if (this.terminal.status === 'unavailable') {
+      throw new TrustedSignerTerminalOutcomeUnavailableError();
+    }
+    if (this.terminal.status === 'nonterminal') {
+      throw new Error('Exact trusted signer session record is not terminal');
+    }
+    if (this.terminal.status === 'completed') {
+      return {
+        status: 'completed' as const,
+        correlation: input.correlation as never,
+        result: this.terminal.result,
+      };
+    }
+    return {
+      status: 'cancelled' as const,
+      correlation: input.correlation as never,
+      cancellation: this.terminal.cancellation,
+    };
+  }
+
+  async acknowledgeDurablyConsumed(input: AckConsumedInput) {
+    this.consumedAckCalls += 1;
+    await input.confirmDurablyConsumed(input.correlation as never, input.expectedResult as never);
+    if (this.failNextAck) {
+      this.failNextAck = false;
+      throw new Error('simulated completion ACK crash');
+    }
+    return { status: 'acknowledged' as const, result: input.expectedResult as TrustedSignerResult };
+  }
+
+  async acknowledgeDurablyCancelled(input: AckCancelledInput) {
+    this.cancelledAckCalls += 1;
+    await input.confirmDurablyCancelled(input.correlation as never, input.cancellation);
+    if (this.failNextAck) {
+      this.failNextAck = false;
+      throw new Error('simulated cancellation ACK crash');
+    }
+    return { status: 'acknowledged' as const, cancellation: input.cancellation };
   }
 }
 
@@ -102,14 +254,688 @@ async function fixture() {
   return { address, command, validated, signingId, response };
 }
 
-function setup() {
+function setup(
+  trustedSignerController: ReviewedMessageTrustedSignerController | null = null,
+  configuration: { signerOrigin?: string; extensionId?: string } = {},
+) {
   const storage = new MemoryStorage();
   const store = new ReviewedMessageWorkflowStore(storage, () => NOW_MS);
-  const coordinator = new ReviewedMessageSigningCoordinator(store, () => NOW_MS);
+  const coordinator = new ReviewedMessageSigningCoordinator(
+    store,
+    () => NOW_MS,
+    trustedSignerController === null
+      ? null
+      : {
+          controller: trustedSignerController,
+          signerOrigin: configuration.signerOrigin ?? SIGNER_ORIGIN,
+          extensionId: configuration.extensionId ?? EXTENSION_ID,
+        },
+  );
   return { storage, store, coordinator };
 }
 
 describe('persisted reviewed-message prompt workflow', () => {
+  it('persists a nonsecret signer launch through atomic completion and ACK cleanup', async () => {
+    const value = setup();
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    await value.store.create(created);
+    const requestId = '92e6069c-6a1d-42b8-bc5d-03c02cdff076';
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      created,
+      {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.replace(created, claimed);
+    const issuedCorrelation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signMessage' as const,
+      expectedAddress: data.address,
+      payloadDigestHex: claimed.messageDigest,
+      expectedSignerTabId: 19,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    const issued = await updateReviewedMessageWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: issuedCorrelation },
+      NOW_MS,
+    );
+    await value.store.replace(claimed, issued);
+    const launchedCorrelation = {
+      ...issuedCorrelation,
+      phase: 'launch_attempted' as const,
+      launchAttemptedAtMs: NOW_MS + 1,
+    };
+    const launched = await updateReviewedMessageWorkflowRecord(
+      issued,
+      { trustedSignerHandoff: launchedCorrelation },
+      NOW_MS + 1,
+    );
+    const staleLaunch = await updateReviewedMessageWorkflowRecord(
+      issued,
+      {
+        trustedSignerHandoff: { ...launchedCorrelation, launchAttemptedAtMs: NOW_MS + 2 },
+      },
+      NOW_MS + 2,
+    );
+    const response = await data.response();
+    const completion = {
+      ...response,
+      signatureBase58: encodeBase58(base64ToBytes(response.signatureBase64)),
+      completedAtMs: NOW_MS + 3,
+    };
+    const skippedLaunch = await updateReviewedMessageWorkflowRecord(
+      issued,
+      {
+        promptClaim: null,
+        completion,
+        trustedSignerHandoff: markTrustedSignerConsumedPendingAck(launchedCorrelation, NOW_MS + 3),
+      },
+      NOW_MS + 3,
+    );
+    await expect(value.store.replace(issued, skippedLaunch)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_CHANGED',
+    });
+    await value.store.replace(issued, launched);
+    await expect(value.store.replace(issued, staleLaunch)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_CHANGED',
+    });
+    const interrupted = await value.store.listInterrupted();
+    expect(interrupted).toEqual([
+      expect.objectContaining({ trustedSignerHandoffPhase: 'launch_attempted' }),
+    ]);
+    expect(JSON.stringify(interrupted)).not.toContain(requestId);
+    expect(JSON.stringify(interrupted)).not.toContain(launchedCorrelation.requestDigestHex);
+    expect(JSON.stringify(interrupted)).not.toContain('expectedSignerTabId');
+
+    await expect(
+      updateReviewedMessageWorkflowRecord(launched, { promptClaim: null, completion }, NOW_MS + 3),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_TAMPERED' });
+    const consumedCorrelation = markTrustedSignerConsumedPendingAck(
+      launchedCorrelation,
+      NOW_MS + 3,
+    );
+    const completed = await updateReviewedMessageWorkflowRecord(
+      launched,
+      {
+        promptClaim: null,
+        completion,
+        trustedSignerHandoff: consumedCorrelation,
+      },
+      NOW_MS + 3,
+    );
+    await value.store.replace(launched, completed);
+    const serialized = JSON.stringify(value.storage.onlyEntry()[1]);
+    expect(serialized).not.toContain('capability');
+    expect(serialized).not.toContain('claimId');
+    expect(completed.trustedSignerHandoff).toMatchObject({
+      phase: 'consumed_pending_ack',
+      requestId,
+    });
+    const pendingAck = await value.store.listInterrupted();
+    expect(pendingAck).toEqual([
+      expect.objectContaining({ trustedSignerHandoffPhase: 'consumed_pending_ack' }),
+    ]);
+    expect(JSON.stringify(pendingAck)).not.toContain(requestId);
+    expect(JSON.stringify(pendingAck)).not.toContain(consumedCorrelation.requestDigestHex);
+
+    const acknowledged = await updateReviewedMessageWorkflowRecord(
+      completed,
+      { trustedSignerHandoff: null },
+      NOW_MS + 4,
+    );
+    await value.store.replace(completed, acknowledged);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: null,
+      completion,
+    });
+  });
+
+  it('durably marks exact cancellation and never turns it into a new prompt', async () => {
+    const value = setup();
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    await value.store.create(created);
+    const requestId = '92e6069c-6a1d-42b8-bc5d-03c02cdff076';
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      created,
+      {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.replace(created, claimed);
+    const issuedCorrelation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signMessage' as const,
+      expectedAddress: data.address,
+      payloadDigestHex: claimed.messageDigest,
+      expectedSignerTabId: 19,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    const issued = await updateReviewedMessageWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: issuedCorrelation },
+      NOW_MS,
+    );
+    await value.store.replace(claimed, issued);
+    const launchedCorrelation = {
+      ...issuedCorrelation,
+      phase: 'launch_attempted' as const,
+      launchAttemptedAtMs: NOW_MS + 1,
+    };
+    const launched = await updateReviewedMessageWorkflowRecord(
+      issued,
+      { trustedSignerHandoff: launchedCorrelation },
+      NOW_MS + 1,
+    );
+    await value.store.replace(issued, launched);
+    const cancelledCorrelation = markTrustedSignerCancelledPendingAck(launchedCorrelation, {
+      reason: 'USER_REJECTED',
+      cancelledAtMs: NOW_MS + 2,
+      promptStarted: true,
+    });
+    await expect(
+      updateReviewedMessageWorkflowRecord(
+        launched,
+        { trustedSignerHandoff: cancelledCorrelation },
+        NOW_MS + 2,
+      ),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_TAMPERED' });
+    const cancelled = await updateReviewedMessageWorkflowRecord(
+      launched,
+      { promptClaim: null, trustedSignerHandoff: cancelledCorrelation },
+      NOW_MS + 2,
+    );
+    await value.store.replace(launched, cancelled);
+    const requestSignature = vi.fn(data.response);
+    await expect(
+      value.coordinator.sign({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: created.expiresAtMs,
+        requestSignature,
+        assertExecutionContext: async () => undefined,
+        assertPostPrompt: async () => data.validated,
+      }),
+    ).rejects.toMatchObject({ code: 'TRUSTED_SIGNER_RECOVERY_REQUIRED' });
+    expect(requestSignature).not.toHaveBeenCalled();
+    const recoverable = await value.store.listInterrupted();
+    expect(recoverable).toEqual([
+      expect.objectContaining({ trustedSignerHandoffPhase: 'cancelled_pending_ack' }),
+    ]);
+    expect(JSON.stringify(recoverable)).not.toContain(requestId);
+    expect(JSON.stringify(recoverable)).not.toContain(cancelledCorrelation.requestDigestHex);
+  });
+
+  it('launches and pull-recovers one exact trusted signer result under the same serial key', async () => {
+    const data = await fixture();
+    const response = await data.response();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: { operation: 'signMessage', ...response },
+    });
+    const value = setup(controller);
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    const assertLaunchContext = vi.fn(async () => undefined);
+    await expect(
+      value.coordinator.launchTrustedSigner({ ...common, assertLaunchContext }),
+    ).resolves.toEqual({ status: 'launched' });
+    expect(controller.startCalls).toBe(1);
+    expect(assertLaunchContext).toHaveBeenCalledWith(DOCUMENT_A);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      promptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      completion: null,
+    });
+
+    const assertRecoveryContext = vi.fn(async () => undefined);
+    const recover = () =>
+      value.coordinator.recoverTrustedSigner({
+        ...common,
+        assertRecoveryContext,
+        assertPostPrompt: async () => data.validated,
+      });
+    const [first, second] = await Promise.all([recover(), recover()]);
+    expect(first).toEqual({
+      status: 'completed',
+      completion: expect.objectContaining({ address: data.address }),
+    });
+    expect(second).toEqual(first);
+    expect(controller.recoverCalls).toBe(1);
+    expect(controller.consumedAckCalls).toBe(1);
+    expect(controller.cancelledAckCalls).toBe(0);
+    expect(assertRecoveryContext).toHaveBeenCalledTimes(1);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      promptClaim: null,
+      trustedSignerHandoff: null,
+      completion: first.status === 'completed' ? first.completion : null,
+    });
+    await expect(value.store.listInterrupted()).resolves.toEqual([]);
+  });
+
+  it('cleans only known prelaunch failures and retains durable launch ambiguity', async () => {
+    const data = await fixture();
+    const response = await data.response();
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    for (const failStartAt of ['before_persist', 'after_issued'] as const) {
+      const controller = new FakeReviewedMessageTrustedSignerController({
+        status: 'completed',
+        result: { operation: 'signMessage', ...response },
+      });
+      controller.failStartAt = failStartAt;
+      const value = setup(controller);
+      await expect(
+        value.coordinator.launchTrustedSigner({
+          ...common,
+          assertLaunchContext: async () => undefined,
+        }),
+      ).rejects.toThrow(/failed/);
+      await expect(value.store.get(data.signingId)).resolves.toBeNull();
+      expect(controller.navigationCalls).toBe(0);
+    }
+
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: { operation: 'signMessage', ...response },
+    });
+    const ambiguous = setup(controller);
+    await expect(
+      ambiguous.coordinator.launchTrustedSigner({
+        ...common,
+        assertLaunchContext: async () => {
+          throw new Error('active document changed');
+        },
+      }),
+    ).rejects.toThrow(/document changed/);
+    expect(controller.navigationCalls).toBe(0);
+    await expect(ambiguous.store.get(data.signingId)).resolves.toMatchObject({
+      promptClaim: expect.any(Object),
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+  });
+
+  it('uses immutable signer configuration before the final page/CAS launch checks', async () => {
+    const data = await fixture();
+    const response = await data.response();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: { operation: 'signMessage', ...response },
+    });
+    const value = setup(controller, { signerOrigin: 'https://hostile-signer.example' });
+    const assertLaunchContext = vi.fn(async () => undefined);
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        assertLaunchContext,
+      }),
+    ).rejects.toThrow(/differs/);
+    expect(assertLaunchContext).not.toHaveBeenCalled();
+    expect(controller.navigationCalls).toBe(0);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+  });
+
+  it('retries cancellation ACK from the durable receipt, then removes the whole workflow', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'cancelled',
+      cancellation: {
+        reason: 'USER_REJECTED',
+        cancelledAtMs: NOW_MS,
+        promptStarted: true,
+      },
+    });
+    controller.failNextAck = true;
+    const value = setup(controller);
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    await value.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    const recoverInput = {
+      ...common,
+      assertRecoveryContext: async () => undefined,
+      assertPostPrompt: async () => data.validated,
+    };
+    await expect(value.coordinator.recoverTrustedSigner(recoverInput)).rejects.toThrow(/ACK crash/);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      promptClaim: null,
+      completion: null,
+      trustedSignerHandoff: {
+        phase: 'cancelled_pending_ack',
+        reason: 'USER_REJECTED',
+      },
+    });
+    const recoverable = await value.store.listInterrupted();
+    expect(recoverable).toEqual([
+      expect.objectContaining({ trustedSignerHandoffPhase: 'cancelled_pending_ack' }),
+    ]);
+    expect(JSON.stringify(recoverable)).not.toContain('requestDigestHex');
+    expect(JSON.stringify(recoverable)).not.toContain('expectedSignerTabId');
+
+    value.storage.failNextRemove = true;
+    await expect(value.coordinator.recoverTrustedSigner(recoverInput)).rejects.toThrow(
+      /durable remove failure/,
+    );
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'cancelled_pending_ack' },
+    });
+    await expect(value.coordinator.recoverTrustedSigner(recoverInput)).resolves.toEqual({
+      status: 'cancelled',
+      cancellation:
+        controller.terminal.status === 'cancelled' ? controller.terminal.cancellation : {},
+    });
+    expect(controller.recoverCalls).toBe(1);
+    expect(controller.cancelledAckCalls).toBe(3);
+    await expect(value.store.get(data.signingId)).resolves.toBeNull();
+    await expect(value.store.listInterrupted()).resolves.toEqual([]);
+  });
+
+  it('explicitly abandons only an exact launch whose terminal session is unavailable', async () => {
+    const data = await fixture();
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    const recoveryChecks = {
+      assertRecoveryContext: async () => undefined,
+      assertPostPrompt: async () => data.validated,
+    };
+    const unavailableController = new FakeReviewedMessageTrustedSignerController({
+      status: 'unavailable',
+    });
+    const unavailable = setup(unavailableController);
+    await unavailable.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    await expect(
+      unavailable.coordinator.abandonTrustedSigner({ ...common, ...recoveryChecks }),
+    ).resolves.toEqual({ status: 'abandoned' });
+    expect(unavailableController.recoverCalls).toBe(1);
+    await expect(unavailable.store.get(data.signingId)).resolves.toBeNull();
+
+    const nonterminalController = new FakeReviewedMessageTrustedSignerController({
+      status: 'nonterminal',
+    });
+    const nonterminal = setup(nonterminalController);
+    await nonterminal.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    await expect(
+      nonterminal.coordinator.abandonTrustedSigner({ ...common, ...recoveryChecks }),
+    ).rejects.toThrow(/not terminal/);
+    await expect(nonterminal.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+
+    const response = await data.response();
+    const completedController = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: { operation: 'signMessage', ...response },
+    });
+    const completed = setup(completedController);
+    await completed.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    await expect(
+      completed.coordinator.abandonTrustedSigner({ ...common, ...recoveryChecks }),
+    ).rejects.toMatchObject({ code: 'TRUSTED_SIGNER_RECOVERY_REQUIRED' });
+    await expect(completed.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+      completion: null,
+    });
+  });
+
+  it('terminalizes and ACKs exact cancellation during explicit abandonment', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'cancelled',
+      cancellation: {
+        reason: 'WALLET_UNAVAILABLE',
+        cancelledAtMs: NOW_MS,
+        promptStarted: false,
+      },
+    });
+    const value = setup(controller);
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    await value.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    await expect(
+      value.coordinator.abandonTrustedSigner({
+        ...common,
+        assertRecoveryContext: async () => undefined,
+        assertPostPrompt: async () => data.validated,
+      }),
+    ).resolves.toEqual({
+      status: 'cancelled',
+      cancellation: {
+        reason: 'WALLET_UNAVAILABLE',
+        cancelledAtMs: NOW_MS,
+        promptStarted: false,
+      },
+    });
+    expect(controller.cancelledAckCalls).toBe(1);
+    await expect(value.store.get(data.signingId)).resolves.toBeNull();
+  });
+
+  it('keeps launch ambiguity and never ACKs hostile trusted signer message bytes', async () => {
+    const data = await fixture();
+    const response = await data.response();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: {
+        operation: 'signMessage',
+        ...response,
+        signedMessageBase64: bytesToBase64(new TextEncoder().encode('hostile message')),
+      },
+    });
+    const value = setup(controller);
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    await value.coordinator.launchTrustedSigner({
+      ...common,
+      assertLaunchContext: async () => undefined,
+    });
+    await expect(
+      value.coordinator.recoverTrustedSigner({
+        ...common,
+        assertRecoveryContext: async () => undefined,
+        assertPostPrompt: async () => data.validated,
+      }),
+    ).rejects.toThrow(/changed the reviewed confirmation message/);
+    expect(controller.consumedAckCalls).toBe(0);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      promptClaim: expect.any(Object),
+      completion: null,
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+  });
+
+  it('fails closed on signer correlation tamper or recovery beyond the outer resource', async () => {
+    const value = setup();
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      created,
+      {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    const correlation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId: claimed.promptClaim!.requestId,
+      requestDigestHex: 'ab'.repeat(32),
+      operation: 'signMessage' as const,
+      expectedAddress: data.address,
+      payloadDigestHex: claimed.messageDigest,
+      expectedSignerTabId: 19,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+      recoveryExpiresAtMs: claimed.expiresAtMs,
+    };
+    await expect(
+      updateReviewedMessageWorkflowRecord(
+        claimed,
+        {
+          trustedSignerHandoff: {
+            ...correlation,
+            recoveryExpiresAtMs: claimed.expiresAtMs + 1,
+          },
+        },
+        NOW_MS,
+      ),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_TAMPERED' });
+    await expect(
+      updateReviewedMessageWorkflowRecord(
+        claimed,
+        {
+          trustedSignerHandoff: {
+            ...correlation,
+            capability: 'A'.repeat(43),
+          } as never,
+        },
+        NOW_MS,
+      ),
+    ).rejects.toThrow();
+
+    const issued = await updateReviewedMessageWorkflowRecord(
+      claimed,
+      { trustedSignerHandoff: correlation },
+      NOW_MS,
+    );
+    const otherCreated = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_B,
+      validated: data.validated,
+      expiresAtMs: created.expiresAtMs,
+      nowMs: NOW_MS,
+    });
+    const otherClaimed = await updateReviewedMessageWorkflowRecord(
+      otherCreated,
+      {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          requestId: correlation.requestId,
+          requestedAtMs: NOW_MS,
+        }),
+      },
+      NOW_MS,
+    );
+    await expect(
+      parseReviewedMessageWorkflowRecord(
+        {
+          ...otherClaimed,
+          trustedSignerHandoff: issued.trustedSignerHandoff,
+          trustedSignerHandoffBindingDigest: issued.trustedSignerHandoffBindingDigest,
+        },
+        NOW_MS,
+      ),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_TAMPERED' });
+    await value.store.create(created);
+    await value.store.replace(created, claimed);
+    await value.store.replace(claimed, issued);
+    const [keyName, raw] = value.storage.onlyEntry();
+    value.storage.values.set(keyName, {
+      ...raw,
+      trustedSignerHandoff: {
+        ...(raw.trustedSignerHandoff as Record<string, unknown>),
+        requestDigestHex: 'cd'.repeat(32),
+      },
+    });
+    await expect(value.store.get(data.signingId)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_TAMPERED',
+    });
+  });
+
   it('serializes concurrent calls, prompts once, and reuses the authenticated completion', async () => {
     const value = setup();
     const data = await fixture();
@@ -148,15 +974,17 @@ describe('persisted reviewed-message prompt workflow', () => {
       nowMs: NOW_MS,
     });
     await value.store.create(record);
-    const [keyName, raw] = value.storage.onlyEntry();
-    value.storage.values.set(keyName, {
-      ...raw,
-      revision: 1,
-      promptClaim: {
-        requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
-        requestedAtMs: NOW_MS,
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      record,
+      {
+        promptClaim: {
+          requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
+          requestedAtMs: NOW_MS,
+        },
       },
-    });
+      NOW_MS,
+    );
+    await value.store.replace(record, claimed);
     const requestSignature = vi.fn(data.response);
     const input = {
       signingId: data.signingId,
@@ -176,6 +1004,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       expect.objectContaining({
         signingId: data.signingId,
         reviewedMessage: data.command,
+        trustedSignerHandoffPhase: null,
       }),
     ]);
     await value.coordinator.acknowledgeInterrupted(input);
@@ -441,15 +1270,17 @@ describe('persisted reviewed-message prompt workflow', () => {
       nowMs: NOW_MS,
     });
     await value.store.create(record);
-    const [keyName, raw] = value.storage.onlyEntry();
-    value.storage.values.set(keyName, {
-      ...raw,
-      revision: 1,
-      promptClaim: {
-        requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
-        requestedAtMs: NOW_MS,
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      record,
+      {
+        promptClaim: {
+          requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
+          requestedAtMs: NOW_MS,
+        },
       },
-    });
+      NOW_MS,
+    );
+    await value.store.replace(record, claimed);
     await expect(value.store.purgeInvalidOrExpired()).resolves.toBe(0);
     expect(value.storage.values.size).toBe(1);
     const expired = new ReviewedMessageWorkflowStore(value.storage, () => NOW_MS + 300_000);
@@ -457,15 +1288,15 @@ describe('persisted reviewed-message prompt workflow', () => {
     expect(value.storage.values.size).toBe(0);
   });
 
-  it('purges obsolete exact-family v1 signature records and preserves unrelated storage', async () => {
+  it('purges obsolete privacy-sensitive exact-family versions and preserves unrelated storage', async () => {
     const value = setup();
-    value.storage.values.set('desk:reviewed-message:v1:api:offer_attempt:legacy', {
-      signatureBase64: 'sensitive-v1-signature',
+    value.storage.values.set('desk:reviewed-message:v2:api:offer_attempt:legacy', {
+      signatureBase64: 'sensitive-v2-signature',
     });
     value.storage.values.set('desk:reviewed-message:v1:', { keep: true });
     value.storage.values.set('unrelated:setting', { keep: true });
     await expect(value.store.purgeInvalidOrExpired()).resolves.toBe(2);
-    expect(value.storage.values.has('desk:reviewed-message:v1:api:offer_attempt:legacy')).toBe(
+    expect(value.storage.values.has('desk:reviewed-message:v2:api:offer_attempt:legacy')).toBe(
       false,
     );
     expect(value.storage.values.has('desk:reviewed-message:v1:')).toBe(false);

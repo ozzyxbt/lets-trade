@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-08-30. A checked item means the
+Status: current working-tree checkpoint, 2026-09-01. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -41,15 +41,31 @@ the extension is release-ready or deployed.
       external-connect origin, one-shot capability/request digest, exact Chrome
       tab/document/top-frame binding, and a persist-before-prompt transition
       contract. It contains no provider call and does not activate signing.
+- [x] Add the configured-build-only external-message runtime and revisioned
+      `chrome.storage.session` adapter: trusted-context-only storage, strict
+      sender/document binding, serialized persist-before-ACK transitions,
+      malformed/expired cleanup, and worker-suspension recovery. Blank builds
+      register no external listener; completions remain unverified transport
+      input and no capability issuance or provider call is externally exposed.
+- [x] Integrate reviewed transaction and message workflows with dormant
+      trusted-signer handoff: internally issued session-only capabilities,
+      digest-bound nonsecret outer correlation, pull-only completion and
+      cancellation recovery, explicit ambiguous-launch abandonment, and
+      crash-safe durable-result/cancellation persistence before exact session
+      ACK. Unit tests exercise these paths; both immutable activation flags
+      remain literal `false`, so they cannot reach a wallet provider.
 - [x] Wire default-off UI adapters for finalized ALT step continuation, exact
       offer-envelope signing plus v4-shaped idempotent publication, and
       workflow-bound cancel/fill lifecycle-intent recording. Their buttons
       remain unreachable while the independent economic and trusted-transport
       gates are false.
-- [ ] Deploy and review the dedicated Desk signer origin, add its pinned raw-sign
-      wallet adapter and revisioned session store, then satisfy the remaining
-      [ADR A12](adr/A12-trusted-wallet-transport.md) evidence before enabling any
-      wallet call.
+- [ ] Deploy and review the dedicated Desk signer origin, establish an
+      authenticated wallet session, and add its pinned raw-sign wallet adapter.
+      At provider-time `PROMPT_STARTED`, re-read and authorize the live outer
+      marketplace tab/document, route/domain, and reviewed action; that hook is
+      currently absent, so activation is forbidden. Then pass the remaining
+      [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
+      Chrome/Brave wallet E2E evidence before enabling either immutable flag.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,
       durable draft/step discovery after side-panel or browser restart, real
       ALT/approval submission, exact offer signature, ambiguous API recovery,

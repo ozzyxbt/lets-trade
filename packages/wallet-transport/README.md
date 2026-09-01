@@ -38,10 +38,23 @@ to re-prompt.
 API. It serializes every read-transition-write sequence per capability and does
 not acknowledge a transition until the next record is stored. This prevents two
 concurrent external-message handlers from claiming or starting the same prompt
-from one stale snapshot. The eventual extension listener must keep one
-coordinator in the MV3 worker and supply an extension-private
-`chrome.storage.session` adapter; calling the internal reducers directly is not
-a supported integration.
+from one stale snapshot. The configured-build extension listener keeps one
+coordinator in the MV3 worker and supplies an extension-private
+`chrome.storage.session` adapter plus its immutable signer-origin/extension-ID
+binding; calling the internal reducers directly is not a supported integration.
+Every hostile storage read is schema parsed and has its payload and complete
+request digest recomputed against that configured binding. This integrity check
+does not reapply the short request TTL to a prompt that already started or to a
+completed result before its recovery expiry.
+
+The adapter's `list()` returns logical namespace suffixes, including malformed
+ones, so `listStored()` and `purgeMalformedOrExpired()` can inspect and remove
+bad, mismatched, and inclusively expired records without trusting storage.
+`acknowledgeCompletedHandoff()` removes a completed record only after an exact
+result match and a successful persistence removal. It is a downstream deletion
+acknowledgement only: the extension must first finish every workflow-specific
+exact-byte, cryptographic, signer, chain, and consumption check. It is not an
+external-message transition and its equality check is not authentication.
 
 The package deliberately contains no Phantom SDK. Selecting a wallet adapter
 requires the production signer domain, deployment policy, provider review, and

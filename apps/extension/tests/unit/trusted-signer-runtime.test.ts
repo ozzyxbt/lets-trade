@@ -1,0 +1,800 @@
+import {
+  createTrustedSignerRequest,
+  trustedSignerLaunchUrl,
+  TrustedSignerCapabilityRecordSchema,
+  TrustedSignerExternalResponseSchema,
+  type TrustedSignerExternalMessage,
+  type TrustedSignerExternalResponse,
+  type TrustedSignerRequest,
+} from '@desk/wallet-transport';
+import { base64ToBytes, bytesToHex, sha256 } from '@desk/domain';
+import { describe, expect, it } from 'vitest';
+
+import {
+  installTrustedSignerRuntime,
+  uninstallTrustedSignerRuntime,
+  type TrustedSignerExternalListener,
+  type TrustedSignerExternalMessageEvent,
+  type TrustedSignerRuntime,
+} from '../../src/bridge/trusted-signer-runtime';
+import {
+  TRUSTED_SIGNER_SESSION_STORAGE_PREFIX,
+  type TrustedSignerSessionStorageArea,
+} from '../../src/bridge/trusted-signer-session-store';
+
+const SIGNER_ORIGIN = 'https://signer.desk.example';
+const EXTENSION_ID = 'a'.repeat(32);
+const CAPABILITY = 'A'.repeat(43);
+const CLAIM_ID = 'C'.repeat(43);
+const TAB_ID = 7;
+const ADDRESS = '11111111111111111111111111111111';
+
+class MemorySessionStorage implements TrustedSignerSessionStorageArea {
+  readonly values: Record<string, unknown> = {};
+  accessLevelCalls = 0;
+  getCalls = 0;
+  failNextSet = false;
+  failAccessLevel = false;
+  afterSet?: (items: Record<string, unknown>) => void;
+
+  async get(keys: string | string[] | null): Promise<Record<string, unknown>> {
+    this.getCalls += 1;
+    if (keys === null) return { ...this.values };
+    const result: Record<string, unknown> = {};
+    for (const key of typeof keys === 'string' ? [keys] : keys) {
+      if (Object.prototype.hasOwnProperty.call(this.values, key)) result[key] = this.values[key];
+    }
+    return result;
+  }
+
+  async set(items: Record<string, unknown>): Promise<void> {
+    if (this.failNextSet) {
+      this.failNextSet = false;
+      throw new Error('session write failed');
+    }
+    Object.assign(this.values, items);
+    this.afterSet?.(items);
+  }
+
+  async remove(keys: string | string[]): Promise<void> {
+    for (const key of typeof keys === 'string' ? [keys] : keys) delete this.values[key];
+  }
+
+  async setAccessLevel(options: { accessLevel: 'TRUSTED_CONTEXTS' }): Promise<void> {
+    expect(options).toEqual({ accessLevel: 'TRUSTED_CONTEXTS' });
+    this.accessLevelCalls += 1;
+    if (this.failAccessLevel) throw new Error('cannot restrict storage');
+  }
+}
+
+class ExternalMessageEvent implements TrustedSignerExternalMessageEvent {
+  readonly listeners = new Set<TrustedSignerExternalListener>();
+
+  addListener(listener: TrustedSignerExternalListener): void {
+    this.listeners.add(listener);
+  }
+
+  removeListener(listener: TrustedSignerExternalListener): void {
+    this.listeners.delete(listener);
+  }
+}
+
+async function request(): Promise<TrustedSignerRequest> {
+  return createTrustedSignerRequest({
+    protocol: 'desk-trusted-wallet',
+    version: 1,
+    operation: 'connect',
+    requestId: '11111111-1111-4111-8111-111111111111',
+    capability: CAPABILITY,
+    issuedAtMs: 1_000,
+    expiresAtMs: 10_000,
+    recoveryExpiresAtMs: 10_000,
+    expectedAddress: null,
+    reviewAction: 'wallet_discovery',
+    context: {
+      extensionId: EXTENSION_ID,
+      signerOrigin: SIGNER_ORIGIN,
+      signerPath: '/extension-wallet/v1/',
+      marketplaceOrigin: 'https://collectorcrypt.com',
+      marketplaceRouteKey: 'https://collectorcrypt.com/assets/solana/example',
+      marketplaceDocumentId: 'marketplace-document',
+      targetMint: ADDRESS,
+      chain: 'solana:localnet',
+    },
+  });
+}
+
+async function signMessageRequest(): Promise<TrustedSignerRequest> {
+  const messageBase64 = 'aGVsbG8=';
+  return createTrustedSignerRequest({
+    protocol: 'desk-trusted-wallet',
+    version: 1,
+    operation: 'signMessage',
+    requestId: '22222222-2222-4222-8222-222222222222',
+    capability: CAPABILITY,
+    issuedAtMs: 1_000,
+    expiresAtMs: 2_000,
+    recoveryExpiresAtMs: 10_000,
+    expectedAddress: ADDRESS,
+    reviewAction: 'offer',
+    messageBase64,
+    payloadDigestHex: bytesToHex(await sha256(base64ToBytes(messageBase64))),
+    context: {
+      extensionId: EXTENSION_ID,
+      signerOrigin: SIGNER_ORIGIN,
+      signerPath: '/extension-wallet/v1/',
+      marketplaceOrigin: 'https://collectorcrypt.com',
+      marketplaceRouteKey: 'https://collectorcrypt.com/assets/solana/example',
+      marketplaceDocumentId: 'marketplace-document',
+      targetMint: ADDRESS,
+      chain: 'solana:localnet',
+    },
+  });
+}
+
+function sender(documentId = 'signer-document'): chrome.runtime.MessageSender {
+  return {
+    origin: SIGNER_ORIGIN,
+    url: trustedSignerLaunchUrl({
+      signerOrigin: SIGNER_ORIGIN,
+      extensionId: EXTENSION_ID,
+      capability: CAPABILITY,
+    }),
+    tab: { id: TAB_ID } as chrome.tabs.Tab,
+    frameId: 0,
+    documentLifecycle: 'active',
+    documentId,
+  };
+}
+
+function hello(): TrustedSignerExternalMessage {
+  return {
+    protocol: 'desk-trusted-wallet',
+    version: 1,
+    type: 'TRUSTED_SIGNER_HELLO',
+    capability: CAPABILITY,
+  };
+}
+
+async function dispatch(
+  event: ExternalMessageEvent,
+  message: unknown,
+  messageSender = sender(),
+): Promise<TrustedSignerExternalResponse> {
+  const listener = [...event.listeners][0];
+  if (!listener) throw new Error('Trusted signer listener is not installed');
+  return new Promise((resolve) => {
+    const keepChannelOpen = listener(message, messageSender, (rawResponse) => {
+      resolve(TrustedSignerExternalResponseSchema.parse(rawResponse));
+    });
+    expect(keepChannelOpen).toBe(true);
+  });
+}
+
+async function installed(
+  input: {
+    storage?: MemorySessionStorage;
+    event?: ExternalMessageEvent;
+    now?: () => number;
+  } = {},
+): Promise<{
+  runtime: TrustedSignerRuntime;
+  storage: MemorySessionStorage;
+  event: ExternalMessageEvent;
+}> {
+  const storage = input.storage ?? new MemorySessionStorage();
+  const event = input.event ?? new ExternalMessageEvent();
+  const runtime = await installTrustedSignerRuntime({
+    configuredSignerOrigin: SIGNER_ORIGIN,
+    extensionId: EXTENSION_ID,
+    storageSession: storage,
+    onMessageExternal: event,
+    now: input.now ?? (() => 1_000),
+    createClaimId: () => CLAIM_ID,
+  });
+  if (runtime === null) throw new Error('Expected configured runtime');
+  await runtime.ready();
+  return { runtime, storage, event };
+}
+
+async function issue(
+  runtime: TrustedSignerRuntime,
+  trustedRequest = request(),
+): Promise<TrustedSignerRequest> {
+  const resolved = await trustedRequest;
+  await runtime.issue({ request: resolved, expectedSignerTabId: TAB_ID, nowMs: 1_000 });
+  return resolved;
+}
+
+describe('trusted signer extension runtime', () => {
+  it('registers nothing for blank default builds', async () => {
+    for (const configuredSignerOrigin of [undefined, null, ''] as const) {
+      const storage = new MemorySessionStorage();
+      const event = new ExternalMessageEvent();
+      expect(
+        installTrustedSignerRuntime({
+          ...(configuredSignerOrigin === undefined ? {} : { configuredSignerOrigin }),
+          extensionId: EXTENSION_ID,
+          storageSession: storage,
+          onMessageExternal: event,
+        }),
+      ).toBeNull();
+      expect(event.listeners.size).toBe(0);
+      expect(storage.accessLevelCalls).toBe(0);
+      expect(storage.getCalls).toBe(0);
+    }
+  });
+
+  it('rejects invalid configuration synchronously and keeps readiness failure closed', async () => {
+    for (const configuredSignerOrigin of [
+      'http://signer.desk.example',
+      `${SIGNER_ORIGIN}/path`,
+      'https://collectorcrypt.com',
+    ]) {
+      const event = new ExternalMessageEvent();
+      expect(() =>
+        installTrustedSignerRuntime({
+          configuredSignerOrigin,
+          extensionId: EXTENSION_ID,
+          storageSession: new MemorySessionStorage(),
+          onMessageExternal: event,
+        }),
+      ).toThrow();
+      expect(event.listeners.size).toBe(0);
+    }
+
+    const unsupportedStorage: TrustedSignerSessionStorageArea = {
+      get: async () => ({}),
+      set: async () => undefined,
+      remove: async () => undefined,
+    };
+    const unsupportedEvent = new ExternalMessageEvent();
+    expect(() =>
+      installTrustedSignerRuntime({
+        configuredSignerOrigin: SIGNER_ORIGIN,
+        extensionId: EXTENSION_ID,
+        storageSession: unsupportedStorage,
+        onMessageExternal: unsupportedEvent,
+      }),
+    ).toThrow(/Chrome 106/u);
+    expect(unsupportedEvent.listeners.size).toBe(0);
+
+    const storage = new MemorySessionStorage();
+    const event = new ExternalMessageEvent();
+    storage.failAccessLevel = true;
+    const runtime = installTrustedSignerRuntime({
+      configuredSignerOrigin: SIGNER_ORIGIN,
+      extensionId: EXTENSION_ID,
+      storageSession: storage,
+      onMessageExternal: event,
+    });
+    expect(runtime).not.toBeNull();
+    // Listener registration is synchronous even though readiness later fails.
+    expect(event.listeners.size).toBe(1);
+    await expect(runtime?.ready()).rejects.toThrow(/restrict storage/u);
+    await expect(dispatch(event, hello())).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'PERSISTENCE_FAILED',
+    });
+  });
+
+  it('purges malformed and inclusively expired session records before listening', async () => {
+    const storage = new MemorySessionStorage();
+    const event = new ExternalMessageEvent();
+    const expiredRequest = await request();
+    const expired = TrustedSignerCapabilityRecordSchema.parse({
+      version: 1,
+      revision: 0,
+      phase: 'pending',
+      expectedSignerTabId: TAB_ID,
+      request: expiredRequest,
+    });
+    storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`] = expired;
+    storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}bad-key`] = { phase: 'hostile' };
+    storage.values.unrelated = { retained: true };
+
+    await installed({ storage, event, now: () => expiredRequest.body.expiresAtMs });
+
+    expect(storage.values).toEqual({ unrelated: { retained: true } });
+    expect(event.listeners.size).toBe(1);
+  });
+
+  it('strictly parses an external message before touching capability storage', async () => {
+    const { storage, event } = await installed();
+    const readsAfterStartup = storage.getCalls;
+    const response = await dispatch(event, { ...hello(), extra: 'rejected' });
+
+    expect(response).toEqual({
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'INVALID_MESSAGE',
+    });
+    expect(storage.getCalls).toBe(readsAfterStartup);
+  });
+
+  it('opportunistically purges malformed and inclusively expired records while alive', async () => {
+    let now = 1_000;
+    const { storage, event } = await installed({ now: () => now });
+    const expiredRequest = await request();
+    storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`] =
+      TrustedSignerCapabilityRecordSchema.parse({
+        version: 1,
+        revision: 0,
+        phase: 'pending',
+        expectedSignerTabId: TAB_ID,
+        request: expiredRequest,
+      });
+    storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}malformed-capability`] = {
+      phase: 'hostile',
+    };
+    now = expiredRequest.body.expiresAtMs;
+
+    await expect(dispatch(event, hello())).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'CAPABILITY_UNAVAILABLE',
+    });
+    expect(storage.values).toEqual({});
+  });
+
+  it('persists the one-shot claim before releasing the exact request', async () => {
+    const { runtime, storage, event } = await installed();
+    const trustedRequest = await issue(runtime);
+
+    const response = await dispatch(event, hello());
+
+    expect(response).toMatchObject({
+      type: 'TRUSTED_SIGNER_CLAIMED',
+      ok: true,
+      capability: CAPABILITY,
+      claimId: CLAIM_ID,
+      revision: 1,
+      request: trustedRequest,
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('claimed');
+    expect(sender().url).not.toContain(JSON.stringify(trustedRequest));
+  });
+
+  it('does not mistake an existing non-completed exact record for an ACKed absence', async () => {
+    const { runtime } = await installed();
+    const trustedRequest = await issue(runtime);
+
+    await expect(
+      runtime.lookupCompletedForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: 1_000,
+      }),
+    ).rejects.toThrow(/not terminal/u);
+  });
+
+  it('fails closed without releasing a request when claim persistence fails', async () => {
+    const { runtime, storage, event } = await installed();
+    await issue(runtime);
+    storage.failNextSet = true;
+
+    const response = await dispatch(event, hello());
+
+    expect(response).toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'PERSISTENCE_FAILED',
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('pending');
+  });
+
+  it('rechecks inclusive expiry before either concurrent HELLO can release request bytes', async () => {
+    let now = 1_000;
+    const storage = new MemorySessionStorage();
+    const { runtime, event } = await installed({ storage, now: () => now });
+    const trustedRequest = await issue(runtime);
+    storage.afterSet = (items) => {
+      const raw = items[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`];
+      const parsed = TrustedSignerCapabilityRecordSchema.safeParse(raw);
+      if (parsed.success && parsed.data.phase === 'claimed') {
+        now = trustedRequest.body.expiresAtMs;
+      }
+    };
+
+    const responses = await Promise.all([dispatch(event, hello()), dispatch(event, hello())]);
+
+    expect(responses).toEqual([
+      expect.objectContaining({
+        type: 'TRUSTED_SIGNER_ERROR',
+        ok: false,
+        code: 'TRANSITION_REJECTED',
+      }),
+      expect.objectContaining({
+        type: 'TRUSTED_SIGNER_ERROR',
+        ok: false,
+        code: 'TRANSITION_REJECTED',
+      }),
+    ]);
+  });
+
+  it('requires Chrome 106 document identity and exact origin/path/tab/frame/lifecycle binding', async () => {
+    const { runtime, event } = await installed();
+    await issue(runtime);
+    const valid = sender();
+    const withoutDocument = { ...valid };
+    delete withoutDocument.documentId;
+    const hostileSenders: chrome.runtime.MessageSender[] = [
+      { ...valid, origin: 'https://attacker.example' },
+      {
+        ...valid,
+        url: `${SIGNER_ORIGIN}/wrong#extension=${EXTENSION_ID}&capability=${CAPABILITY}`,
+      },
+      { ...valid, tab: { id: TAB_ID + 1 } as chrome.tabs.Tab },
+      { ...valid, frameId: 1 },
+      { ...valid, documentLifecycle: 'prerender' },
+      withoutDocument,
+    ];
+
+    for (const hostileSender of hostileSenders) {
+      await expect(dispatch(event, hello(), hostileSender)).resolves.toMatchObject({
+        type: 'TRUSTED_SIGNER_ERROR',
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+      });
+    }
+  });
+
+  it('ACKs prompt start only after persistence and rejects every duplicate prompt request', async () => {
+    const { runtime, storage, event } = await installed();
+    const trustedRequest = await issue(runtime);
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const prompt: TrustedSignerExternalMessage = {
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
+
+    await expect(dispatch(event, prompt)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
+      ok: true,
+      revision: 2,
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('prompt_started');
+    await expect(dispatch(event, prompt)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'TRANSITION_REJECTED',
+    });
+  });
+
+  it('purges an inclusively expired claimed request before reporting nonterminal state', async () => {
+    let now = 1_000;
+    const { runtime, storage, event } = await installed({ now: () => now });
+    const trustedRequest = await issue(runtime);
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+
+    await expect(
+      runtime.lookupTerminalForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: 9_999,
+      }),
+    ).rejects.toThrow(/not terminal/u);
+    now = 10_000;
+    await expect(
+      runtime.lookupTerminalForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).resolves.toBeNull();
+    expect(storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`]).toBeUndefined();
+  });
+
+  it('retains prompt-started state through request expiry, then purges at recovery expiry', async () => {
+    let now = 1_000;
+    const { runtime, storage, event } = await installed({ now: () => now });
+    const trustedRequest = await issue(runtime, signMessageRequest());
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    await dispatch(event, {
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    });
+
+    now = 2_000;
+    await expect(
+      runtime.lookupTerminalForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).rejects.toThrow(/not terminal/u);
+    now = 10_000;
+    await expect(
+      runtime.lookupTerminalForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).resolves.toBeNull();
+    expect(storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`]).toBeUndefined();
+  });
+
+  it('recovers after a worker restart and persists completion before ACK', async () => {
+    let now = 1_000;
+    const first = await installed({ now: () => now });
+    const trustedRequest = await issue(first.runtime);
+    const claimed = await dispatch(first.event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const common = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
+    await dispatch(first.event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    uninstallTrustedSignerRuntime(first.runtime, first.event);
+
+    now = 2_000;
+    const restarted = await installed({
+      storage: first.storage,
+      event: first.event,
+      now: () => now,
+    });
+    const result = { operation: 'connect' as const, address: ADDRESS };
+    await expect(
+      dispatch(restarted.event, { ...common, type: 'TRUSTED_SIGNER_COMPLETE', result }),
+    ).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_COMPLETE_ACK',
+      ok: true,
+      revision: 3,
+    });
+    const stored = TrustedSignerCapabilityRecordSchema.parse(
+      first.storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+    );
+    expect(stored).toMatchObject({ phase: 'completed', result });
+    await expect(
+      restarted.runtime.recoverCompleted({
+        capability: CAPABILITY,
+        claimId: CLAIM_ID,
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).resolves.toEqual(result);
+    const recoveredWithoutPersistedSecrets = await restarted.runtime.recoverCompletedForRequest({
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      nowMs: now,
+    });
+    expect(recoveredWithoutPersistedSecrets).toEqual({
+      capability: CAPABILITY,
+      claimId: CLAIM_ID,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      expectedSignerTabId: TAB_ID,
+      request: trustedRequest,
+      phase: 'completed',
+      result,
+    });
+    await expect(
+      restarted.runtime.recoverCompletedForRequest({
+        requestId: '22222222-2222-4222-8222-222222222222',
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).rejects.toThrow(/partial correlation collision/u);
+    await expect(
+      restarted.runtime.lookupCompletedForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: '0'.repeat(64),
+        nowMs: now,
+      }),
+    ).rejects.toThrow(/partial correlation collision/u);
+
+    await expect(
+      restarted.runtime.acknowledgeCompletedHandoff({
+        capability: recoveredWithoutPersistedSecrets.capability,
+        claimId: recoveredWithoutPersistedSecrets.claimId,
+        requestId: recoveredWithoutPersistedSecrets.requestId,
+        requestDigestHex: recoveredWithoutPersistedSecrets.requestDigestHex,
+        result: recoveredWithoutPersistedSecrets.result,
+        nowMs: now,
+      }),
+    ).resolves.toEqual(result);
+    expect(
+      first.storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+    ).toBeUndefined();
+    await expect(
+      restarted.runtime.recoverCompletedForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).rejects.toThrow(/No exact completed/u);
+    await expect(
+      restarted.runtime.lookupCompletedForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).resolves.toBeNull();
+
+    uninstallTrustedSignerRuntime(restarted.runtime, restarted.event);
+    const afterBrowserRestart = await installed({ now: () => now });
+    await expect(
+      afterBrowserRestart.runtime.lookupCompletedForRequest({
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        nowMs: now,
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it('fails closed instead of treating malformed session storage as an ACKed absence', async () => {
+    const value = await installed();
+    value.storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}malformed-after-ready`] = {
+      phase: 'hostile',
+    };
+
+    await expect(
+      value.runtime.lookupCompletedForRequest({
+        requestId: '11111111-1111-4111-8111-111111111111',
+        requestDigestHex: '0'.repeat(64),
+        nowMs: 1_000,
+      }),
+    ).rejects.toThrow(/malformed/u);
+  });
+
+  it('returns no completion ACK when durable persistence fails', async () => {
+    const { runtime, storage, event } = await installed();
+    const trustedRequest = await issue(runtime);
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const common = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
+    await dispatch(event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    storage.failNextSet = true;
+
+    await expect(
+      dispatch(event, {
+        ...common,
+        type: 'TRUSTED_SIGNER_COMPLETE',
+        result: { operation: 'connect', address: ADDRESS },
+      }),
+    ).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'PERSISTENCE_FAILED',
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('prompt_started');
+  });
+
+  it('persists cancellation, idempotently ACKs the same cancellation, and rejects a reload', async () => {
+    const { runtime, storage, event } = await installed();
+    const trustedRequest = await issue(runtime);
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const cancel: TrustedSignerExternalMessage = {
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_CANCEL',
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+      reason: 'USER_REJECTED',
+    };
+
+    await expect(dispatch(event, cancel)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_CANCEL_ACK',
+      ok: true,
+      revision: 2,
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('cancelled');
+    await expect(dispatch(event, cancel)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_CANCEL_ACK',
+      ok: true,
+      revision: 2,
+    });
+    await expect(dispatch(event, cancel, sender('reloaded-document'))).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'UNTRUSTED_SENDER',
+    });
+  });
+
+  it('serializes COMPLETE against CANCEL and exposes one exact terminal outcome', async () => {
+    let now = 1_000;
+    const { runtime, storage, event } = await installed({ now: () => now });
+    const trustedRequest = await issue(runtime);
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const common = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
+    await dispatch(event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    now = 2_000;
+    const responses = await Promise.all([
+      dispatch(event, {
+        ...common,
+        type: 'TRUSTED_SIGNER_CANCEL',
+        reason: 'USER_REJECTED',
+      }),
+      dispatch(event, {
+        ...common,
+        type: 'TRUSTED_SIGNER_COMPLETE',
+        result: { operation: 'connect', address: ADDRESS },
+      }),
+    ]);
+    expect(responses.filter((response) => response.ok)).toHaveLength(1);
+    expect(responses.filter((response) => !response.ok)).toHaveLength(1);
+
+    const outcome = await runtime.recoverOutcomeForRequest({
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      nowMs: now,
+    });
+    expect(outcome.phase).toBe('cancelled');
+    if (outcome.phase !== 'cancelled') throw new Error('Expected cancellation to win');
+    expect(outcome).toMatchObject({
+      reason: 'USER_REJECTED',
+      cancelledAtMs: now,
+      promptStartedAtMs: 1_000,
+    });
+    await runtime.acknowledgeCancelledHandoff({
+      capability: outcome.capability,
+      claimId: outcome.claimId,
+      requestId: outcome.requestId,
+      requestDigestHex: outcome.requestDigestHex,
+      reason: outcome.reason,
+      cancelledAtMs: outcome.cancelledAtMs,
+      promptStartedAtMs: outcome.promptStartedAtMs,
+      nowMs: now,
+    });
+    expect(storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`]).toBeUndefined();
+  });
+});

@@ -30,7 +30,9 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
     await readFile(join(EXTENSION_OUTPUT, 'manifest.json'), 'utf8'),
   ) as {
     manifest_version?: unknown;
+    minimum_chrome_version?: unknown;
     background?: { service_worker?: unknown };
+    externally_connectable?: unknown;
     permissions?: unknown[];
     host_permissions?: unknown[];
     content_scripts?: Array<{ matches?: unknown[]; run_at?: unknown }>;
@@ -49,9 +51,19 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
     ).chrome.runtime;
     return extensionApi.getManifest();
   });
+  const hasExternalMessageListener = await extensionWorker.evaluate(() => {
+    const extensionApi = (
+      globalThis as unknown as {
+        chrome: { runtime: { onMessageExternal: { hasListeners(): boolean } } };
+      }
+    ).chrome.runtime;
+    return extensionApi.onMessageExternal.hasListeners();
+  });
 
   expect(extensionWorker.url()).toBe(`chrome-extension://${extensionId}/background.js`);
   expect(diskManifest.manifest_version).toBe(3);
+  expect(diskManifest.minimum_chrome_version).toBe('106');
+  expect(diskManifest.externally_connectable).toBeUndefined();
   expect(diskManifest.background?.service_worker).toBe('background.js');
   expect(diskManifest.permissions).toEqual(
     expect.arrayContaining(['activeTab', 'scripting', 'sidePanel']),
@@ -75,8 +87,10 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
   });
   expect(runtimeManifest).toMatchObject({
     manifest_version: 3,
+    minimum_chrome_version: '106',
     background: { service_worker: 'background.js' },
   });
+  expect(hasExternalMessageListener).toBe(false);
   expect(compiledBundles).toContain(PROGRAM_ID);
   expect(compiledBundles).not.toContain('wallet-standard:app-ready');
   expect(compiledBundles).not.toContain('invokePhantomWalletOnce');

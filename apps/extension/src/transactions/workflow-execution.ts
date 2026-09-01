@@ -21,6 +21,12 @@ import {
 } from '../bridge/reviewed-signing';
 import type { AuthenticatedDocumentBinding } from '../bridge/authenticated-document';
 import {
+  markTrustedSignerCancelledPendingAck,
+  markTrustedSignerConsumedPendingAck,
+  type TrustedSignerHandoffController,
+} from '../bridge/trusted-signer-handoff';
+import { TrustedSignerTerminalOutcomeUnavailableError } from '../bridge/trusted-signer-runtime';
+import {
   assertWalletPreservedTransaction,
   assertWalletSignatureAuthentic,
 } from '../bridge/transaction-integrity';
@@ -43,6 +49,10 @@ import {
   type TransactionWorkflowRecord,
 } from './workflow-store';
 import { authenticatePersistedReviewedTransaction } from './workflow-authentication';
+import {
+  assertTrustedSignerRequestMatchesWorkflow,
+  transactionTrustedSignerExpectation,
+} from './trusted-signer-workflow';
 
 export type ApiProtocolDomain = Readonly<{
   cluster: 'localnet' | 'devnet';
@@ -68,6 +78,7 @@ export type TransactionWorkflowExecutionDependencies = Readonly<{
       | 'simulation'
       | 'wallet_prompt'
       | 'post_wallet'
+      | 'trusted_signer_recovery'
       | 'send'
       | 'observe'
       | 'recovery_observe',
@@ -85,6 +96,14 @@ export type TransactionWorkflowExecutionDependencies = Readonly<{
     onWalletInvocationStarted: () => void,
     assertInvocationReady: () => Promise<void>,
   ) => Promise<{ signedTransactionBase64: string }>;
+  trustedSignerHandoff?: Readonly<{
+    controller: Pick<
+      TrustedSignerHandoffController,
+      'start' | 'recoverOutcome' | 'acknowledgeDurablyConsumed' | 'acknowledgeDurablyCancelled'
+    >;
+    signerOrigin: string;
+    extensionId: string;
+  }>;
   now?: () => number;
   getBlockHeight?: typeof getFinalizedBlockHeight;
   getChainDomain?: typeof getFinalizedChainDomainObservation;
@@ -139,6 +158,10 @@ function assertEconomicActionsEnabled(enabled: () => boolean): void {
       'Economic actions remain disabled until every P0 integration gate is complete.',
     );
   }
+}
+
+function exactJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 export class TransactionWorkflowExecutor {
@@ -409,15 +432,60 @@ export class TransactionWorkflowExecutor {
   }
 
   /**
-   * Explicit recovery after MV3 termination during a wallet prompt. This only
-   * clears the persisted claim; it never launches another prompt. The user must
-   * review and click sign again in a separate command.
+   * Explicit recovery after MV3 termination during a wallet prompt. It never
+   * launches another prompt: authenticated terminal receipts are finalized,
+   * while an unlaunched or provably session-missing attempt is abandoned as a
+   * whole workflow so a fresh review is required.
    */
   async acknowledgeInterruptedWalletPrompt(
     workflowId: string,
   ): Promise<TransactionWorkflowRecord | null> {
     return this.#serial.run(workflowId, async () => {
       const record = requireWorkflow(await this.#dependencies.store.get(workflowId));
+      const trusted = this.#dependencies.trustedSignerHandoff;
+      if (trusted !== undefined && record.trustedSignerHandoff !== null) {
+        const handoff = record.trustedSignerHandoff;
+        if (handoff.phase === 'consumed_pending_ack') {
+          return this.#acknowledgeTrustedSignerConsumed(record);
+        }
+        if (handoff.phase === 'cancelled_pending_ack') {
+          return this.#acknowledgeTrustedSignerCancelled(record);
+        }
+        if (handoff.phase === 'issued') {
+          await this.#dependencies.store.removeAfterTrustedSignerAbandonment(record);
+          return null;
+        }
+        if (handoff.phase === 'launch_attempted') {
+          const expectation = transactionTrustedSignerExpectation(
+            record.reviewedTransaction,
+            record.authenticatedDocument,
+          );
+          try {
+            const outcome = await trusted.controller.recoverOutcome({
+              correlation: handoff,
+              ...expectation,
+            });
+            if (outcome.status === 'cancelled') {
+              return this.#terminalizeTrustedSignerCancellation({
+                launched: record,
+                cancellation: outcome.cancellation,
+              });
+            }
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'A completed trusted signer result is available; recover it instead of abandoning.',
+            );
+          } catch (error) {
+            if (!(error instanceof TrustedSignerTerminalOutcomeUnavailableError)) throw error;
+          }
+          await this.#dependencies.store.removeAfterTrustedSignerAbandonment(record);
+          return null;
+        }
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Trusted signer interruption is not explicitly abandonable.',
+        );
+      }
       if (
         record.orchestration.phase !== 'awaiting_signature' ||
         record.walletPromptClaim === null
@@ -531,17 +599,400 @@ export class TransactionWorkflowExecutor {
     return next;
   }
 
+  async #clearKnownFailedTrustedSignerLaunch(
+    workflowId: string,
+    requestId: string,
+  ): Promise<TransactionWorkflowRecord | null> {
+    const current = await this.#dependencies.store.get(workflowId);
+    if (
+      current === null ||
+      current.walletPromptClaim?.requestId !== requestId ||
+      (current.trustedSignerHandoff !== null && current.trustedSignerHandoff.phase !== 'issued')
+    ) {
+      return current;
+    }
+    const next = await updateTransactionWorkflowRecord(
+      current,
+      { walletPromptClaim: null, trustedSignerHandoff: null },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, next);
+    return next;
+  }
+
+  async #launchTrustedSigner(input: {
+    claimed: TransactionWorkflowRecord;
+    prePromptObservedSlot: number;
+  }): Promise<TransactionWorkflowRecord> {
+    const dependency = this.#dependencies.trustedSignerHandoff;
+    if (dependency === undefined) {
+      throw new SolanaClientError('INTENT_MISMATCH', 'Trusted signer handoff is unavailable.');
+    }
+    const promptClaim = input.claimed.walletPromptClaim;
+    if (promptClaim === null) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer launch requires an exact durable prelaunch claim.',
+      );
+    }
+    let persisted = input.claimed;
+    const expectation = transactionTrustedSignerExpectation(
+      input.claimed.reviewedTransaction,
+      input.claimed.authenticatedDocument,
+    );
+    try {
+      await this.#dependencies.store.assertUnchanged(input.claimed);
+      await this.#dependencies.assertExecutionContext(
+        input.claimed.reviewedTransaction,
+        'wallet_prompt',
+        input.claimed.authenticatedDocument,
+      );
+      await this.#assertFinalizedActionState(
+        input.claimed,
+        'wallet_prompt',
+        input.prePromptObservedSlot,
+      );
+      await this.#dependencies.store.assertUnchanged(input.claimed);
+      await this.#dependencies.assertExecutionContext(
+        input.claimed.reviewedTransaction,
+        'wallet_prompt',
+        input.claimed.authenticatedDocument,
+      );
+
+      await dependency.controller.start({
+        requestId: promptClaim.requestId,
+        context: expectation.context,
+        resourceExpiresAtMs: input.claimed.expiresAtMs,
+        operation: expectation.operation,
+        persistOuterCorrelation: async (correlation) => {
+          const current = await this.#dependencies.store.assertUnchanged(persisted);
+          const next = await updateTransactionWorkflowRecord(
+            current,
+            { trustedSignerHandoff: correlation },
+            this.#now(),
+          );
+          await this.#dependencies.store.replace(current, next);
+          persisted = next;
+        },
+        persistLaunchAttempted: async (correlation) => {
+          const current = await this.#dependencies.store.assertUnchanged(persisted);
+          const next = await updateTransactionWorkflowRecord(
+            current,
+            { trustedSignerHandoff: correlation },
+            this.#now(),
+          );
+          await this.#dependencies.store.replace(current, next);
+          persisted = next;
+        },
+        assertBeforeLaunch: async (correlation, request) => {
+          const current = await this.#dependencies.store.assertUnchanged(persisted);
+          if (!exactJson(current.trustedSignerHandoff, correlation)) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer launch marker changed before navigation.',
+            );
+          }
+          // Hash and compare the complete transient request before the final
+          // live page/action checks. Nothing asynchronous may follow the final
+          // outer CAS except the controller's expiry check and tab navigation.
+          await assertTrustedSignerRequestMatchesWorkflow({
+            rawRequest: request,
+            rawCorrelation: correlation,
+            expectation: transactionTrustedSignerExpectation(
+              current.reviewedTransaction,
+              current.authenticatedDocument,
+            ),
+            signerOrigin: dependency.signerOrigin,
+            extensionId: dependency.extensionId,
+            resourceExpiresAtMs: current.expiresAtMs,
+          });
+          const immediateChain = await this.#assertLiveDomain(current.reviewedTransaction);
+          await this.#assertFinalizedActionState(
+            current,
+            'wallet_prompt',
+            immediateChain.observedSlot,
+          );
+          await this.#dependencies.store.assertUnchanged(current);
+          await this.#dependencies.assertExecutionContext(
+            current.reviewedTransaction,
+            'wallet_prompt',
+            current.authenticatedDocument,
+          );
+          await this.#dependencies.store.assertUnchanged(current);
+        },
+      });
+      return requireWorkflow(await this.#dependencies.store.get(input.claimed.workflowId));
+    } catch (error) {
+      await this.#clearKnownFailedTrustedSignerLaunch(
+        input.claimed.workflowId,
+        promptClaim.requestId,
+      );
+      throw error;
+    }
+  }
+
+  async #acknowledgeTrustedSignerConsumed(
+    consumed: TransactionWorkflowRecord,
+  ): Promise<TransactionWorkflowRecord> {
+    const dependency = this.#dependencies.trustedSignerHandoff;
+    const correlation = consumed.trustedSignerHandoff;
+    if (
+      dependency === undefined ||
+      correlation?.phase !== 'consumed_pending_ack' ||
+      consumed.signedTransactionBase64 === null
+    ) {
+      throw new SolanaClientError('INTENT_MISMATCH', 'Trusted signer receipt is not consumable.');
+    }
+    const expectation = transactionTrustedSignerExpectation(
+      consumed.reviewedTransaction,
+      consumed.authenticatedDocument,
+    );
+    const expectedResult = {
+      operation: 'signTransaction' as const,
+      address: consumed.reviewedTransaction.address,
+      signedTransactionBase64: consumed.signedTransactionBase64,
+    };
+    await dependency.controller.acknowledgeDurablyConsumed({
+      correlation,
+      ...expectation,
+      expectedResult,
+      confirmDurablyConsumed: async (expectedCorrelation, result) => {
+        const current = await this.#dependencies.store.assertUnchanged(consumed);
+        if (
+          !exactJson(current.trustedSignerHandoff, expectedCorrelation) ||
+          result.operation !== 'signTransaction' ||
+          result.address !== current.reviewedTransaction.address ||
+          result.signedTransactionBase64 !== current.signedTransactionBase64
+        ) {
+          throw new SolanaClientError(
+            'INTENT_MISMATCH',
+            'Durable transaction result differs from its trusted signer receipt.',
+          );
+        }
+        const authenticated = await authenticatePersistedReviewedTransaction(current, {
+          semanticRpcUrl: this.#dependencies.rpcUrl,
+        });
+        if (bytesToBase64(authenticated) !== result.signedTransactionBase64) {
+          throw new SolanaClientError(
+            'INVALID_SIGNATURE',
+            'Durable transaction bytes differ from the trusted signer result.',
+          );
+        }
+        return true;
+      },
+    });
+    const current = await this.#dependencies.store.assertUnchanged(consumed);
+    const cleared = await updateTransactionWorkflowRecord(
+      current,
+      { trustedSignerHandoff: null },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, cleared);
+    return cleared;
+  }
+
+  async #terminalizeTrustedSignerCancellation(input: {
+    launched: TransactionWorkflowRecord;
+    cancellation: Readonly<{
+      reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR';
+      cancelledAtMs: number;
+      promptStarted: boolean;
+    }>;
+  }): Promise<never> {
+    const dependency = this.#dependencies.trustedSignerHandoff;
+    const launchCorrelation = input.launched.trustedSignerHandoff;
+    if (dependency === undefined || launchCorrelation?.phase !== 'launch_attempted') {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer cancellation lacks a launched receipt.',
+      );
+    }
+    const cancelledCorrelation = markTrustedSignerCancelledPendingAck(
+      launchCorrelation,
+      input.cancellation,
+    );
+    const current = await this.#dependencies.store.assertUnchanged(input.launched);
+    const cancelled = await updateTransactionWorkflowRecord(
+      current,
+      {
+        walletPromptClaim: null,
+        trustedSignerHandoff: cancelledCorrelation,
+      },
+      this.#now(),
+    );
+    await this.#dependencies.store.replace(current, cancelled);
+    return this.#acknowledgeTrustedSignerCancelled(cancelled);
+  }
+
+  async #acknowledgeTrustedSignerCancelled(cancelled: TransactionWorkflowRecord): Promise<never> {
+    const dependency = this.#dependencies.trustedSignerHandoff;
+    const cancelledCorrelation = cancelled.trustedSignerHandoff;
+    if (dependency === undefined || cancelledCorrelation?.phase !== 'cancelled_pending_ack') {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer cancellation receipt is unavailable.',
+      );
+    }
+    const cancellation = {
+      reason: cancelledCorrelation.reason,
+      cancelledAtMs: cancelledCorrelation.cancelledAtMs,
+      promptStarted: cancelledCorrelation.promptStarted,
+    } as const;
+    const expectation = transactionTrustedSignerExpectation(
+      cancelled.reviewedTransaction,
+      cancelled.authenticatedDocument,
+    );
+    await dependency.controller.acknowledgeDurablyCancelled({
+      correlation: cancelledCorrelation,
+      ...expectation,
+      cancellation,
+      confirmDurablyCancelled: async (expectedCorrelation, confirmedCancellation) => {
+        const persisted = await this.#dependencies.store.assertUnchanged(cancelled);
+        if (
+          !exactJson(persisted.trustedSignerHandoff, expectedCorrelation) ||
+          !exactJson(confirmedCancellation, cancellation)
+        ) {
+          throw new SolanaClientError(
+            'INTENT_MISMATCH',
+            'Durable cancellation differs from its trusted signer receipt.',
+          );
+        }
+        return true;
+      },
+    });
+    await this.#dependencies.store.removeAfterTrustedSignerCancellation(cancelled);
+    throw new SolanaClientError(
+      cancellation.reason === 'USER_REJECTED' ? 'USER_CANCELLED' : 'WALLET_ERROR',
+      'The trusted wallet request ended without a signature. Build and review a fresh workflow.',
+    );
+  }
+
+  async #recoverTrustedSigner(
+    launched: TransactionWorkflowRecord,
+    action: Extract<
+      ReturnType<typeof getTransactionOrchestrationAction>,
+      { kind: 'request_wallet_signature' }
+    >,
+  ): Promise<TransactionWorkflowRecord> {
+    const dependency = this.#dependencies.trustedSignerHandoff;
+    const correlation = launched.trustedSignerHandoff;
+    if (dependency === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new SolanaClientError('INTENT_MISMATCH', 'Trusted signer launch is unavailable.');
+    }
+    const expectation = transactionTrustedSignerExpectation(
+      launched.reviewedTransaction,
+      launched.authenticatedDocument,
+    );
+    const outcome = await dependency.controller.recoverOutcome({
+      correlation,
+      ...expectation,
+    });
+    if (outcome.status === 'cancelled') {
+      return this.#terminalizeTrustedSignerCancellation({
+        launched,
+        cancellation: outcome.cancellation,
+      });
+    }
+    if (outcome.result.operation !== 'signTransaction') {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Trusted signer returned a non-transaction result.',
+      );
+    }
+    const signedBytes = base64ToBytes(outcome.result.signedTransactionBase64);
+    assertWalletPreservedTransaction({
+      unsignedTransaction: base64ToBytes(launched.reviewedTransaction.transactionBase64),
+      signedTransaction: signedBytes,
+      kind: launched.reviewedTransaction.transactionKind,
+      expectedSigner: launched.reviewedTransaction.address,
+    });
+    await assertWalletSignatureAuthentic({
+      signedTransaction: signedBytes,
+      kind: launched.reviewedTransaction.transactionKind,
+      expectedSigner: launched.reviewedTransaction.address,
+    });
+    await validateSignedReviewedTransactionCommand(
+      launched.reviewedTransaction,
+      signedBytes,
+      undefined,
+      { rpcUrl: this.#dependencies.rpcUrl },
+    );
+    const postPromptChain = await this.#assertLiveDomain(launched.reviewedTransaction);
+    await this.#dependencies.assertExecutionContext(
+      launched.reviewedTransaction,
+      'trusted_signer_recovery',
+      launched.authenticatedDocument,
+    );
+    await this.#assertFinalizedActionState(launched, 'post_wallet', postPromptChain.observedSlot);
+    const signedTransactionDigest = await digestTransactionBytes(signedBytes);
+    const current = await this.#dependencies.store.assertUnchanged(launched);
+    const signature = extractReviewedTransactionSignature(signedBytes, current.reviewedTransaction);
+    const orchestration = reduceTransactionOrchestration(current.orchestration, {
+      type: 'wallet_signed',
+      unsignedTransactionDigest: action.unsignedTransactionDigest,
+      recentBlockhash: action.recentBlockhash,
+      signedTransactionDigest,
+      signature,
+    });
+    const consumedCorrelation = markTrustedSignerConsumedPendingAck(correlation, this.#now());
+    const consumed = await updateTransactionWorkflowRecord(
+      current,
+      {
+        orchestration,
+        signedTransactionBase64: bytesToBase64(signedBytes),
+        walletPromptClaim: null,
+        trustedSignerHandoff: consumedCorrelation,
+      },
+      this.#now(),
+    );
+    await this.#dependencies.assertExecutionContext(
+      launched.reviewedTransaction,
+      'trusted_signer_recovery',
+      launched.authenticatedDocument,
+    );
+    await this.#dependencies.store.replace(current, consumed);
+    return this.#acknowledgeTrustedSignerConsumed(consumed);
+  }
+
   async sign(workflowId: string): Promise<TransactionWorkflowRecord> {
     return this.#serial.run(workflowId, async () => {
-      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
       let record = requireWorkflow(await this.#dependencies.store.get(workflowId));
       let action = getTransactionOrchestrationAction(record.orchestration);
-      if (action.kind !== 'request_wallet_signature' || record.walletPromptClaim !== null) {
+      if (this.#dependencies.trustedSignerHandoff !== undefined) {
+        if (record.trustedSignerHandoff?.phase === 'consumed_pending_ack') {
+          return this.#acknowledgeTrustedSignerConsumed(record);
+        }
+        if (record.trustedSignerHandoff?.phase === 'cancelled_pending_ack') {
+          return this.#acknowledgeTrustedSignerCancelled(record);
+        }
+        if (record.trustedSignerHandoff?.phase === 'launch_attempted') {
+          if (action.kind !== 'request_wallet_signature') {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Launched trusted signer differs from workflow orchestration.',
+            );
+          }
+          return this.#recoverTrustedSigner(record, action);
+        }
+        if (record.trustedSignerHandoff?.phase === 'issued') {
+          throw new SolanaClientError(
+            'INTENT_MISMATCH',
+            'An issued trusted signer request must be explicitly acknowledged and abandoned.',
+          );
+        }
+      }
+
+      if (
+        action.kind !== 'request_wallet_signature' ||
+        record.walletPromptClaim !== null ||
+        record.trustedSignerHandoff !== null
+      ) {
         throw new SolanaClientError(
           'INTENT_MISMATCH',
           'Workflow is not available for a new explicit wallet prompt.',
         );
       }
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
       const prePromptChain = await this.#assertLiveDomain(record.reviewedTransaction);
       record = await this.#observeBlockHeight(record);
       action = getTransactionOrchestrationAction(record.orchestration);
@@ -566,6 +1017,13 @@ export class TransactionWorkflowExecutor {
         this.#now(),
       );
       await this.#dependencies.store.replace(record, claimed);
+
+      if (this.#dependencies.trustedSignerHandoff !== undefined) {
+        return this.#launchTrustedSigner({
+          claimed,
+          prePromptObservedSlot: prePromptChain.observedSlot,
+        });
+      }
 
       let response: { signedTransactionBase64: string };
       let walletInvocationStarted = false;

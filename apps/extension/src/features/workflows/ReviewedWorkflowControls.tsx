@@ -119,6 +119,12 @@ export function ReviewedWorkflowControls({
   };
 
   const action = view?.action.kind;
+  const trustedSignerHandoffPresent =
+    view?.trustedSignerHandoffPhase !== null && view?.trustedSignerHandoffPhase !== undefined;
+  const trustedSignerRecoveryPending =
+    view?.trustedSignerHandoffPhase === 'launch_attempted' ||
+    view?.trustedSignerHandoffPhase === 'consumed_pending_ack' ||
+    view?.trustedSignerHandoffPhase === 'cancelled_pending_ack';
   const canUseEconomicWorkflow =
     economicActionsEnabled && TRUSTED_SIGNER_TRANSPORT_AVAILABLE && view?.documentMatches !== false;
   return (
@@ -193,7 +199,34 @@ export function ReviewedWorkflowControls({
           {busy ? 'Simulating exact bytes…' : 'Run mandatory exact-byte simulation'}
         </Button>
       ) : null}
-      {view?.walletPromptInterrupted && view.documentMatches ? (
+      {view && view.documentMatches && trustedSignerRecoveryPending ? (
+        <div className="space-y-2 rounded-lg border border-amber-300/15 bg-amber-300/8 p-2 text-amber-100">
+          <p>
+            A trusted-signer request is already bound to this exact review. Desk will never open a
+            second prompt automatically. Return from the signer tab, then explicitly check its
+            terminal result; you can also abandon the old attempt and rebuild fresh bytes.
+          </p>
+          <Button
+            className="w-full"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void run('SIGN_REVIEWED_TRANSACTION_WORKFLOW')}
+          >
+            {busy ? 'Checking exact signer result…' : 'Check trusted signer result (no new prompt)'}
+          </Button>
+          {view.trustedSignerHandoffPhase !== 'consumed_pending_ack' ? (
+            <Button
+              className="w-full"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void run('ACKNOWLEDGE_INTERRUPTED_WALLET_PROMPT')}
+            >
+              {busy ? 'Abandoning exact attempt…' : 'Abandon signer attempt and rebuild'}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {view?.walletPromptInterrupted && view.documentMatches && !trustedSignerRecoveryPending ? (
         <div className="space-y-2 rounded-lg border border-amber-300/15 bg-amber-300/8 p-2 text-amber-100">
           <p>
             The extension stopped during a wallet prompt. Desk will not re-open it automatically.
@@ -212,13 +245,18 @@ export function ReviewedWorkflowControls({
       ) : null}
       {action === 'request_wallet_signature' &&
       !view?.walletPromptInterrupted &&
+      !trustedSignerHandoffPresent &&
       view?.documentMatches ? (
         <Button
           className="w-full"
           disabled={busy || !canUseEconomicWorkflow}
           onClick={() => void run('SIGN_REVIEWED_TRANSACTION_WORKFLOW')}
         >
-          {economicActionsEnabled ? 'Trusted signer transport required' : 'Signing safety-gated'}
+          {canUseEconomicWorkflow
+            ? 'Open trusted signer review'
+            : economicActionsEnabled
+              ? 'Trusted signer transport required'
+              : 'Signing safety-gated'}
         </Button>
       ) : null}
       {action === 'send_exact_signed_transaction' && view?.postSendObservationOnly ? (
@@ -239,7 +277,11 @@ export function ReviewedWorkflowControls({
           disabled={busy || !canUseEconomicWorkflow}
           onClick={() => void run('SEND_REVIEWED_TRANSACTION_WORKFLOW')}
         >
-          {economicActionsEnabled ? 'Trusted signer transport required' : 'Sending safety-gated'}
+          {canUseEconomicWorkflow
+            ? 'Send exact signed transaction'
+            : economicActionsEnabled
+              ? 'Trusted signer transport required'
+              : 'Sending safety-gated'}
         </Button>
       ) : null}
       {action === 'poll_finalized_signature' ? (
