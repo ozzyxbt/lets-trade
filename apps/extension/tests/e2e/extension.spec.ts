@@ -68,6 +68,7 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
   expect(diskManifest.permissions).toEqual(
     expect.arrayContaining(['activeTab', 'scripting', 'sidePanel']),
   );
+  expect(diskManifest.permissions).not.toContain('webNavigation');
   expect(diskManifest.host_permissions).toEqual(
     expect.arrayContaining([
       'https://collectorcrypt.com/*',

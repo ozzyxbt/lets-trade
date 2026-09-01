@@ -15,6 +15,7 @@ import {
   uninstallTrustedSignerRuntime,
   type TrustedSignerExternalListener,
   type TrustedSignerExternalMessageEvent,
+  type TrustedSignerPromptStartedAuthorizer,
   type TrustedSignerRuntime,
 } from '../../src/bridge/trusted-signer-runtime';
 import {
@@ -176,6 +177,7 @@ async function installed(
     storage?: MemorySessionStorage;
     event?: ExternalMessageEvent;
     now?: () => number;
+    authorizePromptStarted?: TrustedSignerPromptStartedAuthorizer;
   } = {},
 ): Promise<{
   runtime: TrustedSignerRuntime;
@@ -189,6 +191,7 @@ async function installed(
     extensionId: EXTENSION_ID,
     storageSession: storage,
     onMessageExternal: event,
+    authorizePromptStarted: input.authorizePromptStarted ?? (async () => undefined),
     now: input.now ?? (() => 1_000),
     createClaimId: () => CLAIM_ID,
   });
@@ -259,6 +262,17 @@ describe('trusted signer extension runtime', () => {
     ).toThrow(/Chrome 106/u);
     expect(unsupportedEvent.listeners.size).toBe(0);
 
+    const missingAuthorizerEvent = new ExternalMessageEvent();
+    expect(() =>
+      installTrustedSignerRuntime({
+        configuredSignerOrigin: SIGNER_ORIGIN,
+        extensionId: EXTENSION_ID,
+        storageSession: new MemorySessionStorage(),
+        onMessageExternal: missingAuthorizerEvent,
+      }),
+    ).toThrow(/provider-time authorization/u);
+    expect(missingAuthorizerEvent.listeners.size).toBe(0);
+
     const storage = new MemorySessionStorage();
     const event = new ExternalMessageEvent();
     storage.failAccessLevel = true;
@@ -267,6 +281,7 @@ describe('trusted signer extension runtime', () => {
       extensionId: EXTENSION_ID,
       storageSession: storage,
       onMessageExternal: event,
+      authorizePromptStarted: async () => undefined,
     });
     expect(runtime).not.toBeNull();
     // Listener registration is synchronous even though readiness later fails.
@@ -480,6 +495,61 @@ describe('trusted signer extension runtime', () => {
       ok: false,
       code: 'TRANSITION_REJECTED',
     });
+  });
+
+  it('passes the exact claimed request and signer document to provider-time authorization', async () => {
+    let allow = false;
+    const authorizations: Parameters<TrustedSignerPromptStartedAuthorizer>[0][] = [];
+    const { runtime, storage, event } = await installed({
+      authorizePromptStarted: async (input) => {
+        authorizations.push(input);
+        if (!allow) throw new Error('outer workflow changed');
+      },
+    });
+    const trustedRequest = await issue(runtime, signMessageRequest());
+    const claimed = await dispatch(event, hello());
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    const prompt: TrustedSignerExternalMessage = {
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
+
+    await expect(dispatch(event, prompt)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'TRANSITION_REJECTED',
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ).phase,
+    ).toBe('claimed');
+    expect(authorizations).toHaveLength(1);
+    expect(authorizations[0]).toEqual({
+      request: trustedRequest,
+      signerDocument: {
+        origin: SIGNER_ORIGIN,
+        pathname: '/extension-wallet/v1/',
+        tabId: TAB_ID,
+        documentId: 'signer-document',
+        frameId: 0,
+        documentLifecycle: 'active',
+      },
+      expectedSignerTabId: TAB_ID,
+      nowMs: 1_000,
+    });
+
+    allow = true;
+    await expect(dispatch(event, prompt)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
+      ok: true,
+    });
+    expect(authorizations).toHaveLength(2);
   });
 
   it('purges an inclusively expired claimed request before reporting nonterminal state', async () => {

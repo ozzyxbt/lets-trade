@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   TrustedSignerCapabilityCoordinator,
+  type TrustedSignerCapabilityCoordinatorOptions,
   type TrustedSignerCapabilityPersistence,
   type TrustedSignerCapabilityRecord,
 } from './coordinator.js';
@@ -187,6 +188,269 @@ async function persistCompleted(
 }
 
 describe('trusted signer serialized coordinator', () => {
+  it('authorizes one prompt start between a serialized snapshot and durable transition', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    let authorizationCalls = 0;
+    let persistedPhaseDuringAuthorization: unknown;
+    let currentPhaseDuringAuthorization: unknown;
+    let nextPhaseDuringAuthorization: unknown;
+    let signalAuthorizationEntered!: () => void;
+    const authorizationEntered = new Promise<void>((resolve) => {
+      signalAuthorizationEntered = resolve;
+    });
+    let releaseAuthorization!: () => void;
+    const authorizationRelease = new Promise<void>((resolve) => {
+      releaseAuthorization = resolve;
+    });
+    const options: TrustedSignerCapabilityCoordinatorOptions = {
+      now: () => nowMs + 2,
+      authorizePromptStart: async ({ current, next }) => {
+        authorizationCalls += 1;
+        persistedPhaseDuringAuthorization = (
+          persistence.records.get(capability) as { phase?: unknown } | undefined
+        )?.phase;
+        currentPhaseDuringAuthorization = current.phase;
+        nextPhaseDuringAuthorization = next.phase;
+        signalAuthorizationEntered();
+        await authorizationRelease;
+      },
+    };
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
+    const duplicateCoordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
+    const issued = await coordinator.issue({
+      request: await request(),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    await coordinator.claim({
+      capability,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 1,
+    });
+    const promptInput = {
+      capability,
+      claimId,
+      requestId: issued.request.body.requestId,
+      requestDigestHex: issued.request.requestDigestHex,
+      signerDocument,
+      nowMs: nowMs + 2,
+    };
+
+    const first = coordinator.markPromptStarted(promptInput);
+    await authorizationEntered;
+    const second = duplicateCoordinator.markPromptStarted(promptInput);
+    await Promise.resolve();
+
+    expect(authorizationCalls).toBe(1);
+    expect(persistedPhaseDuringAuthorization).toBe('claimed');
+    expect(currentPhaseDuringAuthorization).toBe('claimed');
+    expect(nextPhaseDuringAuthorization).toBe('prompt_started');
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
+
+    releaseAuthorization();
+    const prompts = await Promise.allSettled([first, second]);
+    expect(prompts.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+    expect(prompts.filter(({ status }) => status === 'rejected')).toHaveLength(1);
+    expect(authorizationCalls).toBe(1);
+    expect(persistence.records.get(capability)).toMatchObject({
+      phase: 'prompt_started',
+      revision: 2,
+    });
+    expect(persistence.writes).toBe(3);
+  });
+
+  it('releases the capability queue while provider authorization waits on the workflow lock', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    let workflowTail = Promise.resolve();
+    const withWorkflowLock = async <Result>(operation: () => Promise<Result>): Promise<Result> => {
+      const previous = workflowTail;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      workflowTail = previous.then(() => gate);
+      await previous;
+      try {
+        return await operation();
+      } finally {
+        release();
+      }
+    };
+    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
+      now: () => nowMs + 2,
+      authorizePromptStart: () => withWorkflowLock(async () => undefined),
+    });
+    const issued = await coordinator.issue({
+      request: await request(),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    await coordinator.claim({
+      capability,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 1,
+    });
+    let releaseRecovery!: () => void;
+    const recoveryMayRead = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let signalRecoveryLocked!: () => void;
+    const recoveryLocked = new Promise<void>((resolve) => {
+      signalRecoveryLocked = resolve;
+    });
+    const recovery = withWorkflowLock(async () => {
+      signalRecoveryLocked();
+      await recoveryMayRead;
+      const inspected = await coordinator.readStored(capability);
+      expect(inspected).toMatchObject({ status: 'valid', record: { phase: 'claimed' } });
+    });
+    await recoveryLocked;
+    const prompt = coordinator.markPromptStarted({
+      capability,
+      claimId,
+      requestId: issued.request.body.requestId,
+      requestDigestHex: issued.request.requestDigestHex,
+      signerDocument,
+      nowMs: nowMs + 2,
+    });
+    await Promise.resolve();
+    releaseRecovery();
+
+    await expect(recovery).resolves.toBeUndefined();
+    await expect(prompt).resolves.toMatchObject({ phase: 'prompt_started', revision: 2 });
+  });
+
+  it('does not authorize an invalid transition and leaves a rejected authorization claimed', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    let authorizationCalls = 0;
+    let signalAuthorizationEntered!: () => void;
+    const authorizationEntered = new Promise<void>((resolve) => {
+      signalAuthorizationEntered = resolve;
+    });
+    let releaseAuthorization!: () => void;
+    const authorizationRelease = new Promise<void>((resolve) => {
+      releaseAuthorization = resolve;
+    });
+    const options: TrustedSignerCapabilityCoordinatorOptions = {
+      now: () => nowMs + 2,
+      authorizePromptStart: async () => {
+        authorizationCalls += 1;
+        if (authorizationCalls === 1) {
+          signalAuthorizationEntered();
+          await authorizationRelease;
+          throw new Error('live provider-time authorization rejected');
+        }
+      },
+    };
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
+    const duplicateCoordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
+    const issued = await coordinator.issue({
+      request: await request(),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    await coordinator.claim({
+      capability,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 1,
+    });
+    const promptInput = {
+      capability,
+      claimId,
+      requestId: issued.request.body.requestId,
+      requestDigestHex: issued.request.requestDigestHex,
+      signerDocument,
+      nowMs: nowMs + 2,
+    };
+
+    await expect(
+      coordinator.markPromptStarted({ ...promptInput, claimId: 'C'.repeat(43) }),
+    ).rejects.toThrow(/claim differs/u);
+    expect(authorizationCalls).toBe(0);
+
+    const denied = coordinator.markPromptStarted(promptInput);
+    await authorizationEntered;
+    const concurrent = duplicateCoordinator.markPromptStarted(promptInput);
+    releaseAuthorization();
+    const deniedPrompts = await Promise.allSettled([denied, concurrent]);
+    expect(deniedPrompts).toHaveLength(2);
+    expect(deniedPrompts.every(({ status }) => status === 'rejected')).toBe(true);
+    await expect(denied).rejects.toThrow(/live provider-time authorization rejected/u);
+    await expect(concurrent).rejects.toThrow(/already being authorized/u);
+    expect(authorizationCalls).toBe(1);
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
+    expect(persistence.writes).toBe(2);
+
+    await expect(coordinator.markPromptStarted(promptInput)).resolves.toMatchObject({
+      phase: 'prompt_started',
+      revision: 2,
+    });
+    expect(authorizationCalls).toBe(2);
+    expect(persistence.writes).toBe(3);
+  });
+
+  it('rechecks the inclusive request expiry after a delayed authorization', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    let freshNowMs = nowMs + 2;
+    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
+      now: () => freshNowMs,
+      authorizePromptStart: async ({ current }) => {
+        freshNowMs = current.request.body.expiresAtMs;
+      },
+    });
+    const issued = await coordinator.issue({
+      request: await request(),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    await coordinator.claim({
+      capability,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 1,
+    });
+
+    await expect(
+      coordinator.markPromptStarted({
+        capability,
+        claimId,
+        requestId: issued.request.body.requestId,
+        requestDigestHex: issued.request.requestDigestHex,
+        signerDocument,
+        nowMs: nowMs + 2,
+      }),
+    ).rejects.toThrow(/expired during prompt authorization/u);
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
+    expect(persistence.writes).toBe(2);
+  });
+
   it('persists only one of two concurrent claims and prompt starts', async () => {
     const persistence = new YieldingMemoryPersistence();
     const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);

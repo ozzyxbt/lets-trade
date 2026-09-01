@@ -47,6 +47,21 @@ request digest recomputed against that configured binding. This integrity check
 does not reapply the short request TTL to a prompt that already started or to a
 completed result before its recovery expiry.
 
+The coordinator's optional `authorizePromptStart` constructor callback receives
+the validated `{ current, next }` records. A per-capability reservation admits
+only one authorization attempt. The coordinator snapshots the claimed record
+under its capability queue, releases that queue while the callback takes the
+outer workflow's serial lock, then re-enters the capability queue and requires
+an exact unchanged snapshot before persisting. This avoids a capability/workflow
+lock inversion with recovery while preserving one transition. Throwing,
+rejecting, or a failed final compare leaves the durable record claimed and
+returns no prompt-start acknowledgement. A second concurrent prompt-start call
+is rejected without another authorization attempt, including while the first
+attempt is being denied; a call made after settlement is an explicit retry.
+Existing dormant callers may omit the callback, but any configured
+wallet-provider runtime must install its fail-closed live page, reviewed-action,
+and signer-document authorizer before enabling provider access.
+
 The adapter's `list()` returns logical namespace suffixes, including malformed
 ones, so `listStored()` and `purgeMalformedOrExpired()` can inspect and remove
 bad, mismatched, and inclusively expired records without trusting storage.

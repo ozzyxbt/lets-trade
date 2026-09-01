@@ -18,7 +18,9 @@ import {
   TRUSTED_WALLET_TRANSPORT_AVAILABLE,
 } from '../src/bridge/wallet-transport-policy';
 import { installTrustedSignerRuntime } from '../src/bridge/trusted-signer-runtime';
+import type { TrustedSignerPromptStartedAuthorizer } from '../src/bridge/trusted-signer-runtime';
 import { TrustedSignerHandoffController } from '../src/bridge/trusted-signer-handoff';
+import { assertTrustedSignerPromptBrowserAuthorization } from '../src/bridge/trusted-signer-prompt-authorization';
 import {
   reviewedMessageAllowsPausedProtocol,
   validateReviewedApiIntentSigningCommand,
@@ -489,6 +491,13 @@ async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResp
   if (context.standardHint !== 'classic_nft') {
     return { owned: false, reasonCode: 'UNSUPPORTED_TOKEN_STANDARD', checkedSlot: null };
   }
+  return handleOwnershipCheckForMint(address, context.mint);
+}
+
+async function handleOwnershipCheckForMint(
+  address: string,
+  mint: string,
+): Promise<OwnershipCheckResponse> {
   const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
   if (!rpcUrl) {
     return { owned: false, reasonCode: 'RPC_NOT_CONFIGURED', checkedSlot: null };
@@ -499,7 +508,7 @@ async function handleOwnershipCheck(address: string): Promise<OwnershipCheckResp
     return await checkClassicNftOwnership({
       rpcUrl,
       walletAddress: address,
-      mint: context.mint,
+      mint,
       signal: controller.signal,
     });
   } finally {
@@ -846,23 +855,8 @@ async function handleReviewedMessageSigning(
 
   const assertLivePrerequisites = async (
     expectedDocument: AuthenticatedDocumentBinding,
-  ): Promise<void> => {
-    const observedSlot = await assertReviewedDomainLive({
-      programId: validated.programId,
-      expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
-      allowPaused: reviewedMessageAllowsPausedProtocol(message),
-      ...(message.type === 'SIGN_REVIEWED_OFFER'
-        ? { canonicalOfferBase64: message.canonicalOfferBase64 }
-        : message.intent.action === 'asset_preference'
-          ? {}
-          : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
-    });
-    if (message.type === 'SIGN_REVIEWED_OFFER') {
-      await assertOfferSigningWorkflows(message, expectedDocument, observedSlot);
-    } else {
-      await assertApiIntentWorkflow(message, expectedDocument);
-    }
-  };
+  ): Promise<void> =>
+    assertReviewedMessageProviderPrerequisites(message, validated, expectedDocument);
   const assertPostPrompt = async (): Promise<ValidatedReviewedMessage> => {
     const postValidated =
       message.type === 'SIGN_REVIEWED_OFFER'
@@ -1342,7 +1336,7 @@ async function assertApiIntentWorkflow(
   authenticatedDocument: AuthenticatedDocumentBinding,
 ): Promise<void> {
   if (command.intent.action === 'asset_preference') {
-    const ownership = await handleOwnershipCheck(command.address);
+    const ownership = await handleOwnershipCheckForMint(command.address, command.targetMint);
     if (!ownership.owned) {
       throw new WalletBoundaryError(
         'TARGET_OWNER_MISMATCH',
@@ -1423,6 +1417,145 @@ async function assertApiIntentWorkflow(
   }
 }
 
+async function assertReviewedMessageProviderPrerequisites(
+  message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
+  validated: ValidatedReviewedMessage,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+): Promise<void> {
+  const observedSlot = await assertReviewedDomainLive({
+    programId: validated.programId,
+    expectedClusterGenesisHash: validated.expectedClusterGenesisHash,
+    allowPaused: reviewedMessageAllowsPausedProtocol(message),
+    ...(message.type === 'SIGN_REVIEWED_OFFER'
+      ? { canonicalOfferBase64: message.canonicalOfferBase64 }
+      : message.intent.action === 'asset_preference'
+        ? {}
+        : { canonicalOfferBase64: message.intent.canonicalOfferBase64 }),
+  });
+  if (message.type === 'SIGN_REVIEWED_OFFER') {
+    await assertOfferSigningWorkflows(message, authenticatedDocument, observedSlot);
+  } else {
+    await assertApiIntentWorkflow(message, authenticatedDocument);
+  }
+}
+
+function assertProviderTimeMarketplaceState(
+  command: ReviewedPageCommand,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+): void {
+  const state = tabStates.get(command.tabId);
+  if (
+    state?.context === null ||
+    state === undefined ||
+    state.documentId !== authenticatedDocument.documentId ||
+    state.documentId !== authenticatedDocument.documentEpoch ||
+    state.expectedOrigin !== command.origin ||
+    state.routeKey !== command.routeKey ||
+    state.context.routeKey !== command.routeKey ||
+    state.context.mint !== command.targetMint ||
+    command.chain !== configuredWalletChain() ||
+    !state.context.economicActionsEnabled ||
+    !ECONOMIC_ACTIONS_ENABLED ||
+    !TRUSTED_WALLET_TRANSPORT_AVAILABLE
+  ) {
+    throw new WalletBoundaryError(
+      'DOCUMENT_CHANGED',
+      'The reviewed marketplace document or activation state changed before the wallet prompt.',
+    );
+  }
+}
+
+async function assertAuthenticatedTrustedSignerProviderSession(): Promise<never> {
+  // The provider-time hook is deliberately wired before activation so a
+  // configured build fails closed instead of treating signer-origin transport
+  // identity as wallet-account authority. Replace this blocker only with a
+  // separately reviewed, exact account/session proof.
+  throw new WalletBoundaryError(
+    'AUTHENTICATED_WALLET_REQUIRED',
+    'No authenticated trusted-origin wallet session exists for provider-time authorization.',
+  );
+}
+
+const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer = async (input) => {
+  if (input.request.body.operation === 'connect') {
+    throw new WalletBoundaryError(
+      'AUTHENTICATED_WALLET_REQUIRED',
+      'Wallet discovery has no reviewed provider-time workflow authorization.',
+    );
+  }
+  if (!ECONOMIC_ACTIONS_ENABLED || !TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
+    throw new WalletBoundaryError(
+      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
+      'Provider-time wallet authorization remains disabled for this build.',
+    );
+  }
+  await assertAuthenticatedTrustedSignerProviderSession();
+
+  const assertFinalBrowserContext = async (
+    command: ReviewedPageCommand,
+    authenticatedDocument: AuthenticatedDocumentBinding,
+    expectedSignerTabId: number,
+  ): Promise<void> => {
+    assertProviderTimeMarketplaceState(command, authenticatedDocument);
+    await assertTrustedSignerPromptBrowserAuthorization({
+      browser: {
+        getFrame: (details) => chrome.webNavigation.getFrame(details),
+        getTab: (tabId) => chrome.tabs.get(tabId),
+        getLastFocusedWindow: (details) => chrome.windows.getLastFocused(details),
+      },
+      marketplace: {
+        tabId: command.tabId,
+        origin: command.origin,
+        routeKey: command.routeKey,
+        documentId: authenticatedDocument.documentId,
+      },
+      signerDocument: input.signerDocument,
+      expectedSignerTabId,
+    });
+    // No browser/network await follows these final synchronous gates before
+    // returning to the coordinator's exact capability CAS and durable ACK.
+    assertProviderTimeMarketplaceState(command, authenticatedDocument);
+    if (Date.now() >= input.request.body.expiresAtMs) {
+      throw new WalletBoundaryError(
+        'WALLET_PROMPT_EXPIRED',
+        'The reviewed trusted signer request expired before provider authorization.',
+      );
+    }
+  };
+
+  if (input.request.body.operation === 'signTransaction') {
+    await getWorkflowExecutor().authorizeTrustedSignerPromptStart({
+      requestId: input.request.body.requestId,
+      requestDigestHex: input.request.requestDigestHex,
+      request: input.request,
+      assertFinalBrowserContext: (context) =>
+        assertFinalBrowserContext(
+          context.reviewedTransaction,
+          context.authenticatedDocument,
+          context.expectedSignerTabId,
+        ),
+    });
+    return;
+  }
+  await getReviewedMessageSigningCoordinator().authorizeTrustedSignerPromptStart({
+    requestId: input.request.body.requestId,
+    requestDigestHex: input.request.requestDigestHex,
+    request: input.request,
+    assertCurrentWorkflowContext: (context) =>
+      assertReviewedMessageProviderPrerequisites(
+        context.command,
+        context.validated,
+        context.authenticatedDocument,
+      ),
+    assertFinalBrowserContext: (context) =>
+      assertFinalBrowserContext(
+        context.command,
+        context.authenticatedDocument,
+        context.expectedSignerTabId,
+      ),
+  });
+};
+
 async function publicWorkflowRecord(
   record: NonNullable<Awaited<ReturnType<TransactionWorkflowExecutor['get']>>>,
 ): Promise<unknown> {
@@ -1458,6 +1591,7 @@ export default defineBackground({
       extensionId: chrome.runtime.id,
       storageSession: chrome.storage.session,
       onMessageExternal: chrome.runtime.onMessageExternal,
+      authorizePromptStarted: authorizeTrustedSignerPromptStarted,
     });
     if (trustedSignerRuntime !== null) {
       if (typeof configuredSignerOrigin !== 'string' || configuredSignerOrigin.length === 0) {

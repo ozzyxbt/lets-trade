@@ -19,6 +19,7 @@ const ALLOWED_PERMISSIONS = new Set([
   'scripting',
   'sidePanel',
   'storage',
+  'webNavigation',
 ]);
 const REQUIRED_OUTPUTS = [
   'background.js',
@@ -196,12 +197,17 @@ if (trustedSignerOrigin === null) {
   if (manifest.externally_connectable !== undefined || externalMatches.length !== 0) {
     fail('default packages must omit externally_connectable entirely');
   }
+  if ((manifest.permissions ?? []).includes('webNavigation')) {
+    fail('default packages must omit trusted-signer-only webNavigation permission');
+  }
 } else if (
   Object.keys(manifest.externally_connectable ?? {}).length !== 1 ||
   externalMatches.length !== 1 ||
   externalMatches[0] !== `${trustedSignerOrigin}/*`
 ) {
   fail('externally_connectable must name only the configured trusted signer origin');
+} else if (!(manifest.permissions ?? []).includes('webNavigation')) {
+  fail('configured trusted signer packages require webNavigation document binding');
 }
 if (JSON.stringify(manifest.web_accessible_resources ?? []).includes('wallet-bridge')) {
   fail('persistent page-world wallet bridge must not be web-accessible');

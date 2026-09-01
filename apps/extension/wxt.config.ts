@@ -54,6 +54,7 @@ export default defineConfig({
         'storage',
         'activeTab',
         'scripting',
+        ...(trustedSignerMatch === null ? [] : (['webNavigation'] as const)),
         ...(process.env.ENABLE_BROWSER_NOTIFICATIONS === 'true'
           ? (['notifications'] as const)
           : []),

@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   ReviewedApiIntentSigningCommandSchema,
   ReviewedOfferSigningCommandSchema,
+  validateReviewedApiIntentSigningCommand,
+  validateReviewedOfferSigningCommand,
   type ReviewedApiIntentSigningCommand,
   type ReviewedOfferSigningCommand,
   type ValidatedReviewedMessage,
@@ -173,6 +175,28 @@ export type ReviewedMessageTrustedSignerRecovery =
 export type ReviewedMessageTrustedSignerAbandonment =
   | Readonly<{ status: 'abandoned' }>
   | Readonly<{ status: 'cancelled'; cancellation: TrustedSignerCancellation }>;
+
+export type ReviewedMessageTrustedSignerPromptStartContext = Readonly<{
+  signingId: string;
+  command: ReviewedMessageSigningCommand;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+  validated: ValidatedReviewedMessage;
+  expectedSignerTabId: number;
+}>;
+
+export type AuthorizeReviewedMessageTrustedSignerPromptStartInput = Readonly<{
+  requestId: string;
+  requestDigestHex: string;
+  request: unknown;
+  /** Re-check live protocol, linked workflow, signer ownership, and page state. */
+  assertCurrentWorkflowContext: (
+    context: ReviewedMessageTrustedSignerPromptStartContext,
+  ) => Promise<void>;
+  /** Must be the final browser/session proof; no await follows this callback. */
+  assertFinalBrowserContext: (
+    context: ReviewedMessageTrustedSignerPromptStartContext,
+  ) => Promise<void>;
+}>;
 
 export interface ReviewedMessageWorkflowStorage {
   get(key: string): Promise<Record<string, unknown>>;
@@ -609,6 +633,63 @@ export class ReviewedMessageWorkflowStore {
     return parseReviewedMessageWorkflowRecord(values[key], this.#now());
   }
 
+  /** Provider-time lookup with no request-id-only or digest-only fallback. */
+  async findExactTrustedSignerLaunch(
+    rawRequestId: string,
+    rawRequestDigestHex: string,
+  ): Promise<ReviewedMessageWorkflowRecord> {
+    const requestId = z.string().uuid().parse(rawRequestId);
+    const requestDigestHex = HexDigestSchema.parse(rawRequestDigestHex);
+    if (!this.#storage.getAll) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_CHANGED',
+        'Reviewed message storage cannot resolve an exact trusted signer launch.',
+      );
+    }
+    const values = await this.#storage.getAll();
+    const exact: ReviewedMessageWorkflowRecord[] = [];
+    let partialCollision = false;
+    for (const [key, raw] of Object.entries(values)) {
+      if (!key.startsWith(STORAGE_PREFIX)) continue;
+      let record: ReviewedMessageWorkflowRecord;
+      try {
+        record = await parseReviewedMessageWorkflowRecord(raw, this.#now());
+        if (key !== this.#key(record.signingId)) throw new Error('Aliased workflow storage key');
+      } catch {
+        throw new ReviewedMessageWorkflowError(
+          'MESSAGE_WORKFLOW_CHANGED',
+          'Reviewed message storage is malformed during trusted signer authorization.',
+        );
+      }
+      const handoff = record.trustedSignerHandoff;
+      if (handoff === null) continue;
+      const requestIdMatches = handoff.requestId === requestId;
+      const digestMatches = handoff.requestDigestHex === requestDigestHex;
+      if (requestIdMatches !== digestMatches) partialCollision = true;
+      if (requestIdMatches && digestMatches) exact.push(record);
+    }
+    if (partialCollision) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_COLLISION',
+        'Trusted signer request ID and digest partially collide with another reviewed message.',
+      );
+    }
+    if (exact.length !== 1) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_COLLISION',
+        'Trusted signer request does not identify exactly one reviewed message workflow.',
+      );
+    }
+    const record = exact[0]!;
+    if (record.trustedSignerHandoff?.phase !== 'launch_attempted') {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_CHANGED',
+        'Trusted signer request is not bound to an exact launched reviewed message workflow.',
+      );
+    }
+    return record;
+  }
+
   async create(record: ReviewedMessageWorkflowRecord): Promise<void> {
     if ((await this.get(record.signingId)) !== null) {
       throw new ReviewedMessageWorkflowError(
@@ -842,6 +923,27 @@ function assertSameValidatedReviewedMessage(
   }
 }
 
+function validatedReviewedMessageFromRecord(
+  record: ReviewedMessageWorkflowRecord,
+): ValidatedReviewedMessage {
+  const domain =
+    record.command.type === 'SIGN_REVIEWED_OFFER'
+      ? {
+          programId: record.command.programId,
+          expectedClusterGenesisHash: record.command.expectedClusterGenesisHash,
+        }
+      : {
+          programId: record.command.intent.programId,
+          expectedClusterGenesisHash: record.command.intent.clusterGenesisHash,
+        };
+  return {
+    expectedAddress: record.expectedAddress,
+    message: base64ToBytes(record.expectedMessageBase64),
+    messageBase64: record.expectedMessageBase64,
+    ...domain,
+  };
+}
+
 function trustedSignerResultFromCompletion(
   completion: ReviewedMessageCompletion,
 ): Extract<TrustedSignerResult, { operation: 'signMessage' }> {
@@ -913,6 +1015,71 @@ export class ReviewedMessageSigningCoordinator {
     }
     await this.#assertExactTrustedSignerInput(record, input);
     return record;
+  }
+
+  /**
+   * Provider-time authorization immediately before PROMPT_STARTED. The public
+   * correlation must resolve to one durable launch; the complete request and
+   * current message semantics are then reconstructed inside the per-signing-ID
+   * critical section before live and final browser checks run.
+   */
+  async authorizeTrustedSignerPromptStart(
+    input: AuthorizeReviewedMessageTrustedSignerPromptStartInput,
+  ): Promise<void> {
+    const located = await this.#store.findExactTrustedSignerLaunch(
+      input.requestId,
+      input.requestDigestHex,
+    );
+    return this.#serial.run(located.signingId, async () => {
+      const current = await this.#store.findExactTrustedSignerLaunch(
+        input.requestId,
+        input.requestDigestHex,
+      );
+      if (current.signingId !== located.signingId) {
+        throw new ReviewedMessageWorkflowError(
+          'MESSAGE_WORKFLOW_CHANGED',
+          'Trusted signer request resolved to a different reviewed message workflow.',
+        );
+      }
+      const correlation = current.trustedSignerHandoff;
+      const integration = this.#requireTrustedSignerIntegration();
+      if (correlation?.phase !== 'launch_attempted') {
+        throw new ReviewedMessageWorkflowError(
+          'MESSAGE_WORKFLOW_CHANGED',
+          'Trusted signer prompt authorization lacks its exact launched reviewed message.',
+        );
+      }
+      await this.#store.assertUnchanged(current);
+      const nowUnix = BigInt(Math.floor(this.#now() / 1_000));
+      const validated =
+        current.command.type === 'SIGN_REVIEWED_OFFER'
+          ? await validateReviewedOfferSigningCommand(current.command, nowUnix)
+          : await validateReviewedApiIntentSigningCommand(current.command, nowUnix);
+      assertSameValidatedReviewedMessage(validatedReviewedMessageFromRecord(current), validated);
+      const expectation = messageTrustedSignerExpectation(
+        current.command,
+        validated,
+        current.authenticatedDocument,
+      );
+      await assertTrustedSignerRequestMatchesWorkflow({
+        rawRequest: input.request,
+        rawCorrelation: correlation,
+        expectation,
+        signerOrigin: integration.signerOrigin,
+        extensionId: integration.extensionId,
+        resourceExpiresAtMs: current.expiresAtMs,
+      });
+      const context: ReviewedMessageTrustedSignerPromptStartContext = {
+        signingId: current.signingId,
+        command: current.command,
+        authenticatedDocument: current.authenticatedDocument,
+        validated,
+        expectedSignerTabId: correlation.expectedSignerTabId,
+      };
+      await input.assertCurrentWorkflowContext(context);
+      await this.#store.assertUnchanged(current);
+      await input.assertFinalBrowserContext(context);
+    });
   }
 
   async #confirmDurablyConsumed(

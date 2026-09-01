@@ -16,6 +16,7 @@ import {
   type TrustedSignerExternalErrorCode,
   type TrustedSignerExternalMessage,
   type TrustedSignerExternalResponse,
+  type TrustedSignerRequest,
 } from '@desk/wallet-transport';
 
 import {
@@ -46,9 +47,17 @@ export interface InstallTrustedSignerRuntimeInput {
   extensionId: string;
   storageSession: TrustedSignerSessionStorageArea;
   onMessageExternal: TrustedSignerExternalMessageEvent;
+  authorizePromptStarted?: TrustedSignerPromptStartedAuthorizer;
   now?: () => number;
   createClaimId?: () => string;
 }
+
+export type TrustedSignerPromptStartedAuthorizer = (input: {
+  request: TrustedSignerRequest;
+  signerDocument: TrustedSignerDocumentIdentity;
+  expectedSignerTabId: number;
+  nowMs: number;
+}) => Promise<void>;
 
 type CoordinatorIssueInput = Parameters<TrustedSignerCapabilityCoordinator['issue']>[0];
 export type TrustedSignerRuntimeIssueInput = Omit<
@@ -231,15 +240,30 @@ export class TrustedSignerRuntime {
     extensionId: string;
     store: TrustedSignerSessionStore;
     storageSession: TrustedSignerSessionStorageArea;
+    authorizePromptStarted: TrustedSignerPromptStartedAuthorizer;
     now: () => number;
     createClaimId: () => string;
   }) {
     this.#signerOrigin = input.signerOrigin;
     this.#extensionId = input.extensionId;
-    this.#coordinator = new TrustedSignerCapabilityCoordinator(input.store, {
-      signerOrigin: input.signerOrigin,
-      extensionId: input.extensionId,
-    });
+    this.#coordinator = new TrustedSignerCapabilityCoordinator(
+      input.store,
+      {
+        signerOrigin: input.signerOrigin,
+        extensionId: input.extensionId,
+      },
+      {
+        now: input.now,
+        authorizePromptStart: async ({ next }) => {
+          await input.authorizePromptStarted({
+            request: next.request,
+            signerDocument: next.signerDocument,
+            expectedSignerTabId: next.expectedSignerTabId,
+            nowMs: next.promptStartedAtMs,
+          });
+        },
+      },
+    );
     this.#now = input.now;
     this.#createClaimId = input.createClaimId;
     this.#readiness = restrictTrustedSignerSessionStorage(input.storageSession)
@@ -651,11 +675,15 @@ export function installTrustedSignerRuntime(
   if (typeof input.storageSession.setAccessLevel !== 'function') {
     throw new Error('Trusted signer runtime requires Chrome 106 session storage controls');
   }
+  if (typeof input.authorizePromptStarted !== 'function') {
+    throw new Error('Configured trusted signer runtime requires provider-time authorization');
+  }
   const runtime = new TrustedSignerRuntime({
     signerOrigin,
     extensionId: input.extensionId,
     store: new TrustedSignerSessionStore(input.storageSession),
     storageSession: input.storageSession,
+    authorizePromptStarted: input.authorizePromptStarted,
     now: input.now ?? Date.now,
     createClaimId: input.createClaimId ?? createSecretToken,
   });
