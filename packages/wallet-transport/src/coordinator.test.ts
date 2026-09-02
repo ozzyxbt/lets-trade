@@ -10,6 +10,7 @@ import {
 import {
   createTrustedSignerRequest,
   type TrustedSignerDocumentIdentity,
+  type TrustedSignerLaunchDocumentIdentity,
   type TrustedSignerRequestBody,
 } from './protocol.js';
 
@@ -20,11 +21,16 @@ const claimId = 'B'.repeat(43);
 const nowMs = 1_800_000_000_000;
 const signerDocument: TrustedSignerDocumentIdentity = {
   origin: 'https://signer.desk.example',
-  pathname: '/extension-wallet/v1/',
+  pathname: '/extension-wallet/v1/resume/',
   tabId: 91,
   documentId: 'signer-document-1',
   frameId: 0,
   documentLifecycle: 'active',
+};
+const launchDocument: TrustedSignerLaunchDocumentIdentity = {
+  ...signerDocument,
+  pathname: '/extension-wallet/v1/',
+  documentId: 'launch-document-1',
 };
 const coordinatorBinding = { signerOrigin: signerDocument.origin, extensionId } as const;
 
@@ -139,6 +145,25 @@ async function transactionRequest(requestCapability: string) {
   return createTrustedSignerRequest(body);
 }
 
+async function persistClaimed(
+  coordinator: TrustedSignerCapabilityCoordinator,
+  requestCapability = capability,
+) {
+  const redeemed = await coordinator.redeem({
+    capability: requestCapability,
+    launchDocument,
+    nowMs: nowMs + 1,
+  });
+  if (redeemed.phase !== 'fragment_redeemed') throw new Error('Expected redeemed capability');
+  return coordinator.claim({
+    capability: requestCapability,
+    resumeDigestHex: redeemed.resumeDigestHex,
+    claimId,
+    signerDocument,
+    nowMs: nowMs + 2,
+  });
+}
+
 async function persistPromptStarted(
   coordinator: TrustedSignerCapabilityCoordinator,
   requestCapability = capability,
@@ -150,12 +175,7 @@ async function persistPromptStarted(
     signerOrigin: signerDocument.origin,
     extensionId,
   });
-  await coordinator.claim({
-    capability: requestCapability,
-    claimId,
-    signerDocument,
-    nowMs: nowMs + 1,
-  });
+  await persistClaimed(coordinator, requestCapability);
   const claimFields = {
     capability: requestCapability,
     claimId,
@@ -163,7 +183,7 @@ async function persistPromptStarted(
     requestDigestHex: issued.request.requestDigestHex,
     signerDocument,
   };
-  await coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 2 });
+  await coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 3 });
   return { issued, claimFields };
 }
 
@@ -232,12 +252,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await coordinator.claim({
-      capability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(coordinator);
     const promptInput = {
       capability,
       claimId,
@@ -256,7 +271,7 @@ describe('trusted signer serialized coordinator', () => {
     expect(persistedPhaseDuringAuthorization).toBe('claimed');
     expect(currentPhaseDuringAuthorization).toBe('claimed');
     expect(nextPhaseDuringAuthorization).toBe('prompt_started');
-    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
 
     releaseAuthorization();
     const prompts = await Promise.allSettled([first, second]);
@@ -265,9 +280,9 @@ describe('trusted signer serialized coordinator', () => {
     expect(authorizationCalls).toBe(1);
     expect(persistence.records.get(capability)).toMatchObject({
       phase: 'prompt_started',
-      revision: 2,
+      revision: 3,
     });
-    expect(persistence.writes).toBe(3);
+    expect(persistence.writes).toBe(4);
   });
 
   it('releases the capability queue while provider authorization waits on the workflow lock', async () => {
@@ -298,12 +313,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await coordinator.claim({
-      capability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(coordinator);
     let releaseRecovery!: () => void;
     const recoveryMayRead = new Promise<void>((resolve) => {
       releaseRecovery = resolve;
@@ -331,7 +341,7 @@ describe('trusted signer serialized coordinator', () => {
     releaseRecovery();
 
     await expect(recovery).resolves.toBeUndefined();
-    await expect(prompt).resolves.toMatchObject({ phase: 'prompt_started', revision: 2 });
+    await expect(prompt).resolves.toMatchObject({ phase: 'prompt_started', revision: 3 });
   });
 
   it('does not authorize an invalid transition and leaves a rejected authorization claimed', async () => {
@@ -373,12 +383,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await coordinator.claim({
-      capability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(coordinator);
     const promptInput = {
       capability,
       claimId,
@@ -403,15 +408,15 @@ describe('trusted signer serialized coordinator', () => {
     await expect(denied).rejects.toThrow(/live provider-time authorization rejected/u);
     await expect(concurrent).rejects.toThrow(/already being authorized/u);
     expect(authorizationCalls).toBe(1);
-    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
-    expect(persistence.writes).toBe(2);
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
+    expect(persistence.writes).toBe(3);
 
     await expect(coordinator.markPromptStarted(promptInput)).resolves.toMatchObject({
       phase: 'prompt_started',
-      revision: 2,
+      revision: 3,
     });
     expect(authorizationCalls).toBe(2);
-    expect(persistence.writes).toBe(3);
+    expect(persistence.writes).toBe(4);
   });
 
   it('rechecks the inclusive request expiry after a delayed authorization', async () => {
@@ -430,12 +435,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await coordinator.claim({
-      capability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(coordinator);
 
     await expect(
       coordinator.markPromptStarted({
@@ -447,8 +447,8 @@ describe('trusted signer serialized coordinator', () => {
         nowMs: nowMs + 2,
       }),
     ).rejects.toThrow(/expired during prompt authorization/u);
-    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
-    expect(persistence.writes).toBe(2);
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
+    expect(persistence.writes).toBe(3);
   });
 
   it('persists only one of two concurrent claims and prompt starts', async () => {
@@ -465,11 +465,18 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
+    const redeemed = await coordinator.redeem({
+      capability,
+      launchDocument,
+      nowMs: nowMs + 1,
+    });
+    if (redeemed.phase !== 'fragment_redeemed') throw new Error('Expected redeemed capability');
     const claimInput = {
       capability,
+      resumeDigestHex: redeemed.resumeDigestHex,
       claimId,
       signerDocument,
-      nowMs: nowMs + 1,
+      nowMs: nowMs + 2,
     };
     const claims = await Promise.allSettled([
       coordinator.claim(claimInput),
@@ -477,7 +484,7 @@ describe('trusted signer serialized coordinator', () => {
     ]);
     expect(claims.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
     expect(claims.filter(({ status }) => status === 'rejected')).toHaveLength(1);
-    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
 
     const promptInput = {
       capability,
@@ -485,7 +492,7 @@ describe('trusted signer serialized coordinator', () => {
       requestId: issued.request.body.requestId,
       requestDigestHex: issued.request.requestDigestHex,
       signerDocument,
-      nowMs: nowMs + 2,
+      nowMs: nowMs + 3,
     };
     const prompts = await Promise.allSettled([
       coordinator.markPromptStarted(promptInput),
@@ -495,17 +502,17 @@ describe('trusted signer serialized coordinator', () => {
     expect(prompts.filter(({ status }) => status === 'rejected')).toHaveLength(1);
     expect(persistence.records.get(capability)).toMatchObject({
       phase: 'prompt_started',
-      revision: 2,
+      revision: 3,
     });
-    expect(persistence.writes).toBe(3);
+    expect(persistence.writes).toBe(4);
     await expect(
       coordinator.cancel({
         ...promptInput,
         reason: 'USER_REJECTED',
         nowMs: nowMs + 60_001,
       }),
-    ).resolves.toMatchObject({ phase: 'cancelled', promptStartedAtMs: nowMs + 2 });
-    expect(persistence.writes).toBe(4);
+    ).resolves.toMatchObject({ phase: 'cancelled', promptStartedAtMs: nowMs + 3 });
+    expect(persistence.writes).toBe(5);
     await expect(coordinator.purgeExpired(capability, nowMs + 60_000)).resolves.toBe(false);
     await expect(coordinator.purgeExpired(capability, nowMs + 3_600_000)).resolves.toBe(true);
   });
@@ -520,12 +527,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await coordinator.claim({
-      capability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(coordinator);
     const claimFields = {
       capability,
       claimId,
@@ -589,10 +591,36 @@ describe('trusted signer serialized coordinator', () => {
     });
     persistence.failNextWrite = true;
     await expect(
-      coordinator.claim({ capability, claimId, signerDocument, nowMs: nowMs + 1 }),
+      coordinator.redeem({ capability, launchDocument, nowMs: nowMs + 1 }),
     ).rejects.toThrow(/simulated write failure/u);
     expect(persistence.records.get(capability)).toMatchObject({ phase: 'pending', revision: 0 });
-    await coordinator.claim({ capability, claimId, signerDocument, nowMs: nowMs + 1 });
+    const redeemed = await coordinator.redeem({
+      capability,
+      launchDocument,
+      nowMs: nowMs + 1,
+    });
+    if (redeemed.phase !== 'fragment_redeemed') throw new Error('Expected redeemed capability');
+    persistence.failNextWrite = true;
+    await expect(
+      coordinator.claim({
+        capability,
+        resumeDigestHex: redeemed.resumeDigestHex,
+        claimId,
+        signerDocument,
+        nowMs: nowMs + 2,
+      }),
+    ).rejects.toThrow(/simulated write failure/u);
+    expect(persistence.records.get(capability)).toMatchObject({
+      phase: 'fragment_redeemed',
+      revision: 1,
+    });
+    await coordinator.claim({
+      capability,
+      resumeDigestHex: redeemed.resumeDigestHex,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 2,
+    });
 
     const claimFields = {
       capability,
@@ -603,10 +631,10 @@ describe('trusted signer serialized coordinator', () => {
     };
     persistence.failNextWrite = true;
     await expect(
-      coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 2 }),
+      coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 3 }),
     ).rejects.toThrow(/simulated write failure/u);
-    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 1 });
-    await coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 2 });
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
+    await coordinator.markPromptStarted({ ...claimFields, nowMs: nowMs + 3 });
 
     const result = {
       operation: 'signMessage' as const,
@@ -621,7 +649,7 @@ describe('trusted signer serialized coordinator', () => {
     ).rejects.toThrow(/simulated write failure/u);
     expect(persistence.records.get(capability)).toMatchObject({
       phase: 'prompt_started',
-      revision: 2,
+      revision: 3,
     });
     await coordinator.complete({ ...claimFields, result, nowMs: nowMs + 3 });
 
@@ -664,12 +692,7 @@ describe('trusted signer serialized coordinator', () => {
       signerOrigin: signerDocument.origin,
       extensionId,
     });
-    await afterWorkerRestart.claim({
-      capability: cancellationCapability,
-      claimId,
-      signerDocument,
-      nowMs: nowMs + 1,
-    });
+    await persistClaimed(afterWorkerRestart, cancellationCapability);
     const cancellationInput = {
       capability: cancellationCapability,
       claimId,
@@ -928,6 +951,69 @@ describe('trusted signer serialized coordinator', () => {
       disappeared: 0,
     });
     expect(persistence.records.size).toBe(0);
+  });
+
+  it('rejects well-shaped persisted records with impossible phase history', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const semanticCapability = 'O'.repeat(43);
+    const issued = await coordinator.issue({
+      request: await request(semanticCapability),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    const redeemed = await coordinator.redeem({
+      capability: semanticCapability,
+      launchDocument,
+      nowMs: nowMs + 1,
+    });
+    if (redeemed.phase !== 'fragment_redeemed') {
+      throw new Error('Expected redeemed capability');
+    }
+
+    const impossibleRedeemedRecords = [
+      { ...redeemed, revision: 8 },
+      {
+        ...redeemed,
+        launchDocument: { ...redeemed.launchDocument, tabId: signerDocument.tabId + 1 },
+      },
+      { ...redeemed, redeemedAtMs: issued.request.body.expiresAtMs },
+    ];
+    for (const record of impossibleRedeemedRecords) {
+      persistence.records.set(semanticCapability, record);
+      await expect(coordinator.readStored(semanticCapability)).resolves.toEqual({
+        status: 'malformed',
+        key: semanticCapability,
+      });
+    }
+
+    persistence.records.set(semanticCapability, redeemed);
+    const claimed = await coordinator.claim({
+      capability: semanticCapability,
+      resumeDigestHex: redeemed.resumeDigestHex,
+      claimId,
+      signerDocument,
+      nowMs: nowMs + 2,
+    });
+    const impossibleClaimedRecords = [
+      { ...claimed, claimedAtMs: redeemed.redeemedAtMs - 1 },
+      {
+        ...claimed,
+        signerDocument: {
+          ...claimed.signerDocument,
+          documentId: claimed.launchDocument.documentId,
+        },
+      },
+    ];
+    for (const record of impossibleClaimedRecords) {
+      persistence.records.set(semanticCapability, record);
+      await expect(coordinator.readStored(semanticCapability)).resolves.toEqual({
+        status: 'malformed',
+        key: semanticCapability,
+      });
+    }
   });
 
   it('fails closed on read/list/remove errors and retries malformed cleanup', async () => {

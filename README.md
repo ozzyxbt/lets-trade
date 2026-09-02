@@ -14,14 +14,15 @@ endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlemen
 program, deterministic frozen-ALT/v0 builders, extension-private exact-bound
 transaction recovery state with a 24-hour usability cap, finalized extension
 preflight/composer views, a default-off trusted-signer protocol plus inert
-configured-build session/external-message runtime, default-off
-ALT/offer/lifecycle UI adapters, and a disposable native local-validator proof
-harness.
+configured-build session/external-message runtime, an undeployed inert
+two-document signer scaffold, default-off ALT/offer/lifecycle UI adapters, and a
+disposable native local-validator proof harness.
 
 The following required paths are not complete:
 
 - a separately authenticated Desk-controlled wallet transport; marketplace
-  page-world providers are rejected and all wallet/economic actions fail closed;
+  page-world providers are rejected, the signer scaffold contains no provider,
+  and all wallet/economic actions fail closed;
 - production-enabled trusted signing plus fully restart-recoverable create,
   accept, cancel, API-write, and indexer-convergence flows; the current UI
   adapters remain default-off and have no real wallet/provider invocation;
@@ -40,7 +41,8 @@ is outside this build's scope.
 
 - Marketplace DOM and page JavaScript are untrusted.
 - No wallet command crosses marketplace page world. Route signals are untrusted;
-  signing remains unavailable until the trusted transport in ADR A12 exists.
+  signing remains unavailable until ADR A12's deployment, authentication, and
+  browser-wallet evidence gates are complete.
 - An extracted mint is not economically actionable until RPC and allowlist checks
   succeed.
 - The backend is a discovery/projection service. It holds no wallet private keys,
@@ -64,9 +66,11 @@ current implementation checklist is in
 apps/extension       WXT MV3 side-panel extension
 apps/api             Fastify discovery/API service
 apps/indexer         event projection and reconciliation core
+apps/signer          undeployed inert two-document trusted-signer scaffold
 packages/domain      browser-safe schemas, state machine, and canonical encoding
 packages/db          Drizzle schema, migrations, and repositories
 packages/solana-client  PDA and transaction client utilities
+packages/deployment-verifier read-only localnet/devnet deployment observation
 packages/localnet-p0 disposable native Agave lifecycle/benchmark harness
 packages/wallet-transport default-off trusted signer protocol/coordinator primitives
 programs/desk_settlement Anchor settlement program
@@ -103,6 +107,7 @@ Common development commands:
 ```bash
 pnpm dev:api
 pnpm dev:indexer
+pnpm dev:signer
 pnpm --filter @desk/extension dev
 pnpm format:check
 pnpm lint
@@ -189,11 +194,10 @@ results establish reproducibility for the tested tree, not release readiness.
 
 `desk-swap` is the actual Git repository root and is published privately at
 `ozzyxbt/desk-swap`; GitHub discovers `.github/workflows/ci.yml` at that root.
-The exact current tree passed a local frozen install for all 13 workspace
-projects. Its base commit passed all jobs in
-[main run 33105952179](https://github.com/ozzyxbt/desk-swap/actions/runs/33105952179).
-The current trusted-signer runtime continuation passed the local gates recorded
-in the evidence file but is not covered by that workflow; its exact-tree audit
-request also timed out at the registry. A green pull-request workflow, including
-the dependency and secret scans, and a green `main` workflow after merge remain
-release gates.
+The exact current tree passed local lint, typecheck, tests, and build for the
+root plus 14 child projects (15 total), including the inert two-document signer
+and its focused real-Chromium fragment-hygiene test. The exact counts, current
+extension package digest, and narrower browser-evidence limits are recorded in
+the evidence file. This continuation still requires its own green pull-request
+workflow, including dependency and secret scans, followed by a green `main`
+workflow after merge.

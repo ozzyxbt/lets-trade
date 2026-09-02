@@ -31,29 +31,73 @@ blank value keeps `externally_connectable` absent. A configured value must be on
 separate exact HTTPS origin and adds only that match. Configured builds install a
 strict, inert external-message router backed by extension-private
 `chrome.storage.session`; default builds register no external listener. The
-router can claim an already-issued capability, durably acknowledge one prompt
-start, and retain an unverified completion for downstream recovery. It cannot
-issue a capability through external messages, discover or invoke a provider,
-validate a wallet signature, send a transaction, or enable an economic flag.
-Shared request/capability schemas and one-shot transitions live in
-`@desk/wallet-transport` for the hosted signer design described by ADR A12.
+router can durably redeem an already-issued secret fragment, consume one derived
+resume bearer into one clean-document claim, acknowledge one prompt start, and
+retain an unverified completion for downstream recovery. It cannot issue a
+capability through external messages, discover or invoke a provider, validate a
+wallet signature, send a transaction, or enable an economic flag. Shared
+request/capability schemas, persisted-state semantic validation, and one-shot
+transitions live in `@desk/wallet-transport` for the hosted signer design
+described by ADR A12.
 
 Session records are restricted to Chrome `TRUSTED_CONTEXTS`, validated as
 hostile input on every read, and bounded by inclusive request/recovery expiry.
-They survive an MV3 worker suspension, but Chrome clears `storage.session` on a
-browser restart, extension reload/update, or disable. A completion ACK means
-only that exact transport bytes were durably received. The existing
+They retain the capability, its derived resume digest, and exact launch/resume
+document bindings; the resume digest is a confidential one-time bearer until
+the atomic claim consumes it. They survive an MV3 worker suspension, but Chrome
+clears `storage.session` on a browser restart, extension reload/update, or
+disable. A completion ACK means only that exact transport bytes were durably
+received. The existing
 extension-world cryptographic, semantic, page, chain, and workflow validators
 must accept and persist those bytes before the downstream-only handoff may
 remove the session record.
 
+## Two-document signer bootstrap
+
+The repository now contains an inert, undeployed signer scaffold with two exact
+documents:
+
+1. `/extension-wallet/v1/` is an import-free and provider-free launch
+   bootstrap. It validates the byte-exact secret fragment, computes
+   `SHA-256(UTF-8(capability))`, and sends
+   `TRUSTED_SIGNER_SECRET_HELLO`. The runtime validates Chrome's exact
+   secret-bearing sender URL and reserved tab/document, then durably advances
+   `pending` to `fragment_redeemed`. Only its exact revisioned ACK permits a
+   full-document `location.replace` to the resume path.
+2. `/extension-wallet/v1/resume/` receives the extension ID plus the derived
+   digest. The digest is still a short-lived bearer. Its import-free bootstrap
+   synchronously captures and scrubs the fragment, verifies the exact clean
+   path, and only then dynamically loads the client. A capabilityless
+   `TRUSTED_SIGNER_RESUME` atomically consumes the sole matching
+   `fragment_redeemed` record from a different document. The response releases
+   the capability and bound request only in memory. Every resume replay,
+   including one from the same document, is rejected.
+
+Real Chromium demonstrates why this document split is required. Even after
+`history.replaceState`, browser-owned `MessageSender.url` and
+`PerformanceNavigationTiming.name` snapshots can retain the document's launch
+URL. The first document can therefore never load a provider, application
+module, analytics, or third-party code. The second document's resume digest is
+also confidential until its atomic claim; a future provider remains forbidden
+until that claim response is validated. Provider-time `webNavigation` proof
+uses the exact clean current resume URL, not the immutable secret-bearing sender
+snapshot.
+
+The focused real-Chromium test proves one HELLO, one resume, clean current URL,
+no capability in DOM/web storage/console/server requests, and no replay after
+back, forward, or reload. It intentionally does not prove browser restart,
+visited-history database deletion, every session-restore/BFCache behavior, or a
+real wallet/provider flow.
+
 The dormant extension-side controller now issues capabilities internally from
-an exact reviewed transaction or message workflow. The 256-bit capability is
-present only in session storage and the exact signer URL fragment; the later
-signer-document claim remains only in session storage. The outer local workflow
-persists only separately digest-bound, nonsecret lifecycle correlation. Results
-are pull-only: a second explicit user action recovers completion or cancellation,
-and no retry automatically prompts.
+an exact reviewed transaction or message workflow. The 256-bit capability,
+derived resume bearer, and signer-document claim may be persisted only in
+trusted-context session storage. The capability and resume bearer separately
+appear in their two exact URL fragments; capability and claim also cross
+transient validated response memory. The outer local workflow persists only
+separately digest-bound, nonsecret lifecycle correlation. Results are pull-only:
+a second explicit user action recovers completion or cancellation, and no retry
+automatically prompts.
 After the existing cryptographic, semantic, and live-state checks accept a
 completion, the workflow atomically persists the signed result with a
 `consumed_pending_ack` receipt before exact session ACK/deletion. Cancellation
@@ -65,13 +109,14 @@ This integration remains unusable for economic signing. The runtime now blocks
 `PROMPT_STARTED` on a serialized provider-time authorizer that reconstructs the
 exact outer workflow, rechecks its semantic/domain/action/ownership/ALT state,
 and finally proves the exact inactive marketplace document still exists while
-the exact signer document is the active visible top-level tab. Configured builds
-add `webNavigation` only for this browser-owned document proof; blank builds do
-not. The hook is still dormant: there is no deployed signer application or
-domain, authenticated wallet session, wallet adapter, or provider invocation,
-and the wallet-session assertion deliberately rejects. No adapter may call a
-provider, and neither immutable flag may change, until those remaining controls
-and real Chrome/Brave wallet E2E exist.
+the exact claimed resume document is the active visible top-level tab at the
+clean `/extension-wallet/v1/resume/` URL. Configured builds add `webNavigation`
+only for this browser-owned document proof; blank builds do not. The hook is
+still dormant: the local scaffold is not deployed, and there is no production
+signer domain, authenticated wallet session, wallet adapter, or provider
+invocation. The wallet-session assertion deliberately rejects. No adapter may
+call a provider, and neither immutable flag may change, until those remaining
+controls and real Chrome/Brave wallet E2E exist.
 
 ## Required replacement before enablement
 
@@ -87,11 +132,13 @@ the following:
 - retain and independently review the provider-time `PROMPT_STARTED` hook that
   re-authenticates the live outer marketplace tab/document, route/domain, and
   reviewed action before invoking the wallet adapter, then confirms the exact
-  signer tab/document is still the active visible top-level tab as its final
+  clean resume document is still the active visible top-level tab as its final
   pre-ACK check;
-- signer startup that reads the one-shot capability only from `location.hash`,
-  immediately removes the fragment with `history.replaceState` before loading
-  provider or third-party code, and emits no analytics/error/referrer copy;
+- retain the two-document bootstrap exactly: the first secret-bearing document
+  stays import-free/provider-free until a durable redemption ACK permits a
+  full-document replacement; the second document synchronously scrubs the
+  derived one-time resume bearer before imports; and no provider loads before
+  one successful, non-replayable resume claim;
 - exact reviewed message/transaction bytes delivered directly to that trusted
   endpoint, with no marketplace intermediary;
 - extension-world revalidation of message bytes, compiled transaction message,
@@ -99,11 +146,11 @@ the following:
   page/session binding, blockhash, finalized ownership, and frozen ALT both
   before and after the prompt;
 - adversarial tests showing a hostile marketplace cannot cause any underlying
-  wallet call, substitute payloads, observe signatures, or submit signed bytes.
+  wallet call, substitute payloads, observe signatures, or submit signed bytes;
 - real Chrome and Brave browser-wallet E2E that exercises the deployed signer,
   authenticated wallet session, raw-sign adapter, cancellation, crash recovery,
-  exact downstream handoff, and back/forward/history/session-restore attempts
-  that must not resurrect a usable capability.
+  exact downstream handoff, and back/forward/visited-history/browser-restart/
+  session-restore/BFCache attempts that must not resurrect usable authority.
 
 An official deep link is acceptable only if its protocol authenticates the
 wallet endpoint and binds the exact payload/response; merely opening a URL from

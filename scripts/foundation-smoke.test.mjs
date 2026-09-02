@@ -101,6 +101,9 @@ test('CI keeps install, quality, audit, and secret-scan gates', async () => {
     'solanafoundation/anchor:v0.32.1',
     'gitleaks/gitleaks-action@v2',
     'apps/extension/.output/',
+    'pnpm exec turbo run build --filter=@desk/signer',
+    'pnpm test:e2e:signer',
+    'apps/signer/test-results/',
     'include-hidden-files: true',
     'if-no-files-found: error',
   ]) {

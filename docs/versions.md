@@ -1,16 +1,18 @@
 # Toolchain versions
 
-Recorded on 2026-08-27 and verifier contract updated on 2026-08-30
-(Asia/Seoul) from the current build host. A tool is
-described as verified only when its command ran or when the build-session evidence
-listed in [release-evidence.md](./release-evidence.md) records a successful run.
+Original toolchain observations were recorded on 2026-08-27 (Asia/Seoul), the
+verifier contract was updated on 2026-08-30, and the signer workspace was
+updated on 2026-09-02 (Europe/Istanbul) from the current build host. A tool is
+described as verified only when its command ran or when the build-session
+evidence listed in [release-evidence.md](./release-evidence.md) records a
+successful run.
 
 ## Repository pins and observed state
 
 | Component         | Repository pin                                      | Observed state                                                                                                                                            |
 | ----------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Node.js           | `22.23.1` in `.nvmrc`; `>=22 <23` in `package.json` | `node --version` returned `v22.23.1`                                                                                                                      |
-| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 13 child projects                                  |
+| pnpm              | `9.0.5` in `package.json#packageManager`            | Cached executable returned `9.0.5`; a lockfile-backed frozen installation passed for the root plus all 14 child projects                                  |
 | Turborepo         | `2.10.10`                                           | Repo-local executable returned `2.10.10`                                                                                                                  |
 | TypeScript        | `5.9.3`                                             | Repo-local executable returned `Version 5.9.3`                                                                                                            |
 | ESLint            | `9.39.4`                                            | Repo-local executable returned `v9.39.4`                                                                                                                  |
@@ -40,16 +42,15 @@ separate compatibility bound for Solana 2.3's embedded SBF compiler:
 Both deterministic dependency inputs exist:
 
 - `pnpm-lock.yaml` uses lockfile format `9.0`. The workspace now contains the
-  root plus 13 child projects, including `@desk/deployment-verifier`,
-  `@desk/localnet-p0`, and `@desk/wallet-transport`. All 14 projects are
-  installed, and the pinned pnpm executable completed a frozen installation
-  with lockfile integrity enforced and WXT postinstall preparation successful.
-  [Main run 33105952179](https://github.com/ozzyxbt/desk-swap/actions/runs/33105952179)
-  passed the base code/config checkpoint. The current local production-audit
-  request timed out, and the prior moderate transitive UUID advisory remains
-  documented in the release evidence. This verifier source/manifest/lock change
-  needs its own green pull-request run before merge, followed by a green `main`
-  run.
+  root plus 14 child projects, including `@desk/deployment-verifier`,
+  `@desk/localnet-p0`, `@desk/wallet-transport`, and `@desk/signer`. All 15
+  projects are installed, and the pinned pnpm executable completed a frozen
+  installation with lockfile integrity enforced and WXT postinstall preparation
+  successful. The exact local gate matrix is recorded in the release evidence.
+  The current local production-audit request timed out, and the prior moderate
+  transitive UUID advisory remains documented there. The two-document signer
+  continuation needs its own green pull-request run before merge, followed by a
+  green `main` run.
 - `Cargo.lock` is present. Workspace-local Cargo successfully parsed it with
   `cargo metadata --locked --no-deps --format-version 1`.
 

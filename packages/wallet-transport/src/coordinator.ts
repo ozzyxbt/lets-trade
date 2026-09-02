@@ -1,5 +1,6 @@
 import {
   parseTrustedSignerOrigin,
+  trustedSignerResumeDigest,
   TrustedSignerCapabilitySchema,
   TrustedSignerExtensionIdSchema,
   validatePersistedTrustedSignerRequest,
@@ -10,9 +11,11 @@ import {
   completeTrustedSignerCapability,
   issueTrustedSignerCapability,
   markTrustedSignerPromptStarted,
+  redeemTrustedSignerLaunchFragment,
   recoverTrustedSignerCompletedResult,
   trustedSignerCapabilityPurgeAtMs,
   TrustedSignerCapabilityRecordSchema,
+  validateTrustedSignerCapabilityRecordState,
   verifyTrustedSignerCancelledHandoff,
   verifyTrustedSignerCompletedHandoff,
   type TrustedSignerCapabilityRecord,
@@ -96,6 +99,10 @@ export type TrustedSignerCapabilityIssueInput = Parameters<typeof issueTrustedSi
 export type TrustedSignerCapabilityClaimInput = Omit<
   Parameters<typeof claimTrustedSignerCapability>[0],
   'record'
+>;
+export type TrustedSignerCapabilityRedeemInput = Omit<
+  Parameters<typeof redeemTrustedSignerLaunchFragment>[0],
+  'record' | 'resumeDigestHex'
 >;
 export type TrustedSignerCapabilityPromptStartedInput = Omit<
   Parameters<typeof markTrustedSignerPromptStarted>[0],
@@ -200,10 +207,18 @@ export class TrustedSignerCapabilityCoordinator {
         parsed.data.request,
         this.#binding,
       );
+      if (
+        parsed.data.phase !== 'pending' &&
+        parsed.data.resumeDigestHex !==
+          (await trustedSignerResumeDigest(parsed.data.request.body.capability))
+      ) {
+        return { status: 'malformed', key };
+      }
+      const record = validateTrustedSignerCapabilityRecordState({ ...parsed.data, request });
       return {
         status: 'valid',
         key,
-        record: TrustedSignerCapabilityRecordSchema.parse({ ...parsed.data, request }),
+        record,
       };
     } catch {
       return { status: 'malformed', key };
@@ -269,6 +284,20 @@ export class TrustedSignerCapabilityCoordinator {
       });
       await this.#persistence.write(capability, record);
       return record;
+    });
+  }
+
+  async redeem(input: TrustedSignerCapabilityRedeemInput): Promise<TrustedSignerCapabilityRecord> {
+    const capability = TrustedSignerCapabilitySchema.parse(input.capability);
+    return this.#serialized(capability, async () => {
+      const record = await this.#readRequired(capability);
+      const next = redeemTrustedSignerLaunchFragment({
+        ...input,
+        record,
+        resumeDigestHex: await trustedSignerResumeDigest(capability),
+      });
+      if (next.revision !== record.revision) await this.#persistence.write(capability, next);
+      return next;
     });
   }
 

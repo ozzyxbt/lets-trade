@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Desk signer sender fixture",
+  "version": "0.0.0",
+  "description": "Test-only in-memory comparison of MessageSender and current-frame metadata.",
+  "minimum_chrome_version": "106",
+  "permissions": ["webNavigation"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "externally_connectable": {
+    "matches": ["http://127.0.0.1/*"]
+  }
+}

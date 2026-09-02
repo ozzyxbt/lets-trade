@@ -1,5 +1,5 @@
 import {
-  TRUSTED_SIGNER_PATH,
+  TRUSTED_SIGNER_RESUME_PATH,
   TrustedSignerDocumentIdentitySchema,
   type TrustedSignerDocumentIdentity,
 } from '@desk/wallet-transport';
@@ -50,7 +50,13 @@ function canonicalRouteKey(rawUrl: string): string {
 
 function assertTopLevelActiveDocument(
   frame: FrameObservation | null,
-  expected: Readonly<{ documentId: string; origin: string; routeKey?: string; pathname?: string }>,
+  expected: Readonly<{
+    documentId: string;
+    origin: string;
+    routeKey?: string;
+    pathname?: string;
+    exactUrl?: string;
+  }>,
 ): void {
   if (
     frame === null ||
@@ -67,7 +73,10 @@ function assertTopLevelActiveDocument(
   if (
     url.origin !== expected.origin ||
     (expected.routeKey !== undefined && canonicalRouteKey(frame.url) !== expected.routeKey) ||
-    (expected.pathname !== undefined && (url.pathname !== expected.pathname || url.search !== ''))
+    (expected.pathname !== undefined &&
+      (url.pathname !== expected.pathname || url.search !== '')) ||
+    (expected.exactUrl !== undefined &&
+      (frame.url !== expected.exactUrl || url.search !== '' || url.hash !== ''))
   ) {
     throw new Error('Trusted signer prompt document route changed');
   }
@@ -93,7 +102,7 @@ export async function assertTrustedSignerPromptBrowserAuthorization(input: {
     input.expectedSignerTabId < 0 ||
     signerDocument.tabId !== input.expectedSignerTabId ||
     signerDocument.frameId !== 0 ||
-    signerDocument.pathname !== TRUSTED_SIGNER_PATH
+    signerDocument.pathname !== TRUSTED_SIGNER_RESUME_PATH
   ) {
     throw new Error('Trusted signer prompt browser binding is invalid');
   }
@@ -125,7 +134,8 @@ export async function assertTrustedSignerPromptBrowserAuthorization(input: {
   assertTopLevelActiveDocument(signerFrame, {
     documentId: signerDocument.documentId,
     origin: signerDocument.origin,
-    pathname: TRUSTED_SIGNER_PATH,
+    pathname: TRUSTED_SIGNER_RESUME_PATH,
+    exactUrl: `${signerDocument.origin}${TRUSTED_SIGNER_RESUME_PATH}`,
   });
 
   // Keep this as the final browser await. Its populated tabs prove the signer
