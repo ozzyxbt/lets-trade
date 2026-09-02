@@ -1,6 +1,9 @@
 import {
   createTrustedSignerRequest,
+  TRUSTED_SIGNER_RESUME_PATH,
   trustedSignerLaunchUrl,
+  trustedSignerResumeDigest,
+  trustedSignerResumeUrl,
   TrustedSignerCapabilityRecordSchema,
   TrustedSignerExternalResponseSchema,
   type TrustedSignerExternalMessage,
@@ -80,13 +83,16 @@ class ExternalMessageEvent implements TrustedSignerExternalMessageEvent {
   }
 }
 
-async function request(): Promise<TrustedSignerRequest> {
+async function request(
+  requestCapability = CAPABILITY,
+  requestId = '11111111-1111-4111-8111-111111111111',
+): Promise<TrustedSignerRequest> {
   return createTrustedSignerRequest({
     protocol: 'desk-trusted-wallet',
     version: 1,
     operation: 'connect',
-    requestId: '11111111-1111-4111-8111-111111111111',
-    capability: CAPABILITY,
+    requestId,
+    capability: requestCapability,
     issuedAtMs: 1_000,
     expiresAtMs: 10_000,
     recoveryExpiresAtMs: 10_000,
@@ -133,7 +139,7 @@ async function signMessageRequest(): Promise<TrustedSignerRequest> {
   });
 }
 
-function sender(documentId = 'signer-document'): chrome.runtime.MessageSender {
+function launchSender(documentId = 'launch-document'): chrome.runtime.MessageSender {
   return {
     origin: SIGNER_ORIGIN,
     url: trustedSignerLaunchUrl({
@@ -148,28 +154,62 @@ function sender(documentId = 'signer-document'): chrome.runtime.MessageSender {
   };
 }
 
-function hello(): TrustedSignerExternalMessage {
+async function resumeSender(documentId = 'signer-document'): Promise<chrome.runtime.MessageSender> {
+  const resumeDigestHex = await trustedSignerResumeDigest(CAPABILITY);
+  return {
+    ...launchSender(documentId),
+    url: trustedSignerResumeUrl({
+      signerOrigin: SIGNER_ORIGIN,
+      extensionId: EXTENSION_ID,
+      resumeDigestHex,
+    }),
+  };
+}
+
+function secretHello(): TrustedSignerExternalMessage {
   return {
     protocol: 'desk-trusted-wallet',
     version: 1,
-    type: 'TRUSTED_SIGNER_HELLO',
+    type: 'TRUSTED_SIGNER_SECRET_HELLO',
     capability: CAPABILITY,
+  };
+}
+
+async function resume(): Promise<TrustedSignerExternalMessage> {
+  return {
+    protocol: 'desk-trusted-wallet',
+    version: 1,
+    type: 'TRUSTED_SIGNER_RESUME',
+    resumeDigestHex: await trustedSignerResumeDigest(CAPABILITY),
   };
 }
 
 async function dispatch(
   event: ExternalMessageEvent,
   message: unknown,
-  messageSender = sender(),
+  messageSender?: chrome.runtime.MessageSender,
 ): Promise<TrustedSignerExternalResponse> {
   const listener = [...event.listeners][0];
   if (!listener) throw new Error('Trusted signer listener is not installed');
+  const messageType =
+    typeof message === 'object' && message !== null && 'type' in message ? message.type : undefined;
+  const actualSender =
+    messageSender ??
+    (messageType === 'TRUSTED_SIGNER_SECRET_HELLO' ? launchSender() : await resumeSender());
   return new Promise((resolve) => {
-    const keepChannelOpen = listener(message, messageSender, (rawResponse) => {
+    const keepChannelOpen = listener(message, actualSender, (rawResponse) => {
       resolve(TrustedSignerExternalResponseSchema.parse(rawResponse));
     });
     expect(keepChannelOpen).toBe(true);
   });
+}
+
+async function claim(event: ExternalMessageEvent): Promise<TrustedSignerExternalResponse> {
+  const redeemed = await dispatch(event, secretHello(), launchSender());
+  if (redeemed.type !== 'TRUSTED_SIGNER_FRAGMENT_REDEEMED') {
+    throw new Error('Expected fragment redemption');
+  }
+  return dispatch(event, await resume(), await resumeSender());
 }
 
 async function installed(
@@ -287,7 +327,7 @@ describe('trusted signer extension runtime', () => {
     // Listener registration is synchronous even though readiness later fails.
     expect(event.listeners.size).toBe(1);
     await expect(runtime?.ready()).rejects.toThrow(/restrict storage/u);
-    await expect(dispatch(event, hello())).resolves.toMatchObject({
+    await expect(dispatch(event, secretHello())).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_ERROR',
       ok: false,
       code: 'PERSISTENCE_FAILED',
@@ -318,7 +358,7 @@ describe('trusted signer extension runtime', () => {
   it('strictly parses an external message before touching capability storage', async () => {
     const { storage, event } = await installed();
     const readsAfterStartup = storage.getCalls;
-    const response = await dispatch(event, { ...hello(), extra: 'rejected' });
+    const response = await dispatch(event, { ...secretHello(), extra: 'rejected' });
 
     expect(response).toEqual({
       protocol: 'desk-trusted-wallet',
@@ -347,7 +387,7 @@ describe('trusted signer extension runtime', () => {
     };
     now = expiredRequest.body.expiresAtMs;
 
-    await expect(dispatch(event, hello())).resolves.toMatchObject({
+    await expect(dispatch(event, secretHello())).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_ERROR',
       ok: false,
       code: 'CAPABILITY_UNAVAILABLE',
@@ -359,14 +399,14 @@ describe('trusted signer extension runtime', () => {
     const { runtime, storage, event } = await installed();
     const trustedRequest = await issue(runtime);
 
-    const response = await dispatch(event, hello());
+    const response = await claim(event);
 
     expect(response).toMatchObject({
       type: 'TRUSTED_SIGNER_CLAIMED',
       ok: true,
       capability: CAPABILITY,
       claimId: CLAIM_ID,
-      revision: 1,
+      revision: 2,
       request: trustedRequest,
     });
     expect(
@@ -374,7 +414,7 @@ describe('trusted signer extension runtime', () => {
         storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
       ).phase,
     ).toBe('claimed');
-    expect(sender().url).not.toContain(JSON.stringify(trustedRequest));
+    expect(launchSender().url).not.toContain(JSON.stringify(trustedRequest));
   });
 
   it('does not mistake an existing non-completed exact record for an ACKed absence', async () => {
@@ -390,12 +430,64 @@ describe('trusted signer extension runtime', () => {
     ).rejects.toThrow(/not terminal/u);
   });
 
+  it('reserves one live session per signer tab and inclusively purges it before reuse', async () => {
+    let now = 1_000;
+    const { runtime, storage } = await installed({ now: () => now });
+    await issue(runtime);
+    const replacementCapability = 'D'.repeat(43);
+    const replacementRequest = await request(
+      replacementCapability,
+      '33333333-3333-4333-8333-333333333333',
+    );
+    await expect(
+      runtime.issue({
+        request: replacementRequest,
+        expectedSignerTabId: TAB_ID,
+        nowMs: now,
+      }),
+    ).rejects.toThrow(/reservation/u);
+
+    now = 10_000;
+    const freshReplacementRequest = await createTrustedSignerRequest({
+      ...replacementRequest.body,
+      issuedAtMs: now,
+      expiresAtMs: 20_000,
+      recoveryExpiresAtMs: 20_000,
+    });
+    await expect(
+      runtime.issue({
+        request: freshReplacementRequest,
+        expectedSignerTabId: TAB_ID,
+        nowMs: now,
+      }),
+    ).resolves.toMatchObject({ phase: 'pending', expectedSignerTabId: TAB_ID });
+    expect(storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`]).toBeUndefined();
+  });
+
+  it('rejects a persisted resume digest or phase history that is not derived exactly', async () => {
+    const { runtime, storage, event } = await installed();
+    await issue(runtime);
+    const redeemed = await dispatch(event, secretHello(), launchSender());
+    expect(redeemed.type).toBe('TRUSTED_SIGNER_FRAGMENT_REDEEMED');
+    const key = `${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`;
+    const stored = TrustedSignerCapabilityRecordSchema.parse(storage.values[key]);
+    if (stored.phase !== 'fragment_redeemed') throw new Error('Expected redeemed record');
+    storage.values[key] = { ...stored, resumeDigestHex: '0'.repeat(64) };
+
+    await expect(dispatch(event, await resume(), await resumeSender())).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'CAPABILITY_UNAVAILABLE',
+    });
+    expect(storage.values[key]).toBeUndefined();
+  });
+
   it('fails closed without releasing a request when claim persistence fails', async () => {
     const { runtime, storage, event } = await installed();
     await issue(runtime);
     storage.failNextSet = true;
 
-    const response = await dispatch(event, hello());
+    const response = await dispatch(event, secretHello());
 
     expect(response).toMatchObject({
       type: 'TRUSTED_SIGNER_ERROR',
@@ -422,7 +514,14 @@ describe('trusted signer extension runtime', () => {
       }
     };
 
-    const responses = await Promise.all([dispatch(event, hello()), dispatch(event, hello())]);
+    const redeemed = await dispatch(event, secretHello(), launchSender());
+    expect(redeemed.type).toBe('TRUSTED_SIGNER_FRAGMENT_REDEEMED');
+    const resumeMessage = await resume();
+    const cleanSender = await resumeSender();
+    const responses = await Promise.all([
+      dispatch(event, resumeMessage, cleanSender),
+      dispatch(event, resumeMessage, cleanSender),
+    ]);
 
     expect(responses).toEqual([
       expect.objectContaining({
@@ -433,42 +532,90 @@ describe('trusted signer extension runtime', () => {
       expect.objectContaining({
         type: 'TRUSTED_SIGNER_ERROR',
         ok: false,
-        code: 'TRANSITION_REJECTED',
+        code: 'CAPABILITY_UNAVAILABLE',
       }),
     ]);
   });
 
-  it('requires Chrome 106 document identity and exact origin/path/tab/frame/lifecycle binding', async () => {
+  it('binds secret redemption, clean resume, and later transitions to their exact documents', async () => {
     const { runtime, event } = await installed();
-    await issue(runtime);
-    const valid = sender();
+    const trustedRequest = await issue(runtime);
+    const valid = await resumeSender();
+    await expect(dispatch(event, secretHello(), valid)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'UNTRUSTED_SENDER',
+    });
+    await expect(
+      dispatch(event, { ...secretHello(), capability: 'B'.repeat(43) }, launchSender()),
+    ).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'CAPABILITY_UNAVAILABLE',
+    });
+    const redeemed = await dispatch(event, secretHello(), launchSender());
+    expect(redeemed.type).toBe('TRUSTED_SIGNER_FRAGMENT_REDEEMED');
+    const claimed = await dispatch(event, await resume(), valid);
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+    await expect(dispatch(event, await resume(), valid)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'CAPABILITY_UNAVAILABLE',
+    });
+    const prompt: TrustedSignerExternalMessage = {
+      protocol: 'desk-trusted-wallet',
+      version: 1,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      capability: CAPABILITY,
+      requestId: trustedRequest.body.requestId,
+      requestDigestHex: trustedRequest.requestDigestHex,
+      claimId: claimed.claimId,
+    };
     const withoutDocument = { ...valid };
     delete withoutDocument.documentId;
     const hostileSenders: chrome.runtime.MessageSender[] = [
       { ...valid, origin: 'https://attacker.example' },
+      { ...valid, url: `https://attacker.example${TRUSTED_SIGNER_RESUME_PATH}` },
+      { ...valid, url: `${SIGNER_ORIGIN}/wrong` },
+      { ...valid, url: `${SIGNER_ORIGIN}/extension-wallet/v1/%72esume/` },
+      { ...valid, url: `${SIGNER_ORIGIN}${TRUSTED_SIGNER_RESUME_PATH}?request=leak` },
+      { ...valid, url: `${SIGNER_ORIGIN}${TRUSTED_SIGNER_RESUME_PATH}?` },
       {
         ...valid,
-        url: `${SIGNER_ORIGIN}/wrong#extension=${EXTENSION_ID}&capability=${CAPABILITY}`,
+        url: trustedSignerLaunchUrl({
+          signerOrigin: SIGNER_ORIGIN,
+          extensionId: EXTENSION_ID,
+          capability: CAPABILITY,
+        }),
       },
+      { ...valid, url: `${SIGNER_ORIGIN}${TRUSTED_SIGNER_RESUME_PATH}#capability=${CAPABILITY}` },
+      { ...valid, url: `${SIGNER_ORIGIN}${TRUSTED_SIGNER_RESUME_PATH}#` },
       { ...valid, tab: { id: TAB_ID + 1 } as chrome.tabs.Tab },
+      await resumeSender('replacement-document'),
       { ...valid, frameId: 1 },
       { ...valid, documentLifecycle: 'prerender' },
       withoutDocument,
     ];
 
     for (const hostileSender of hostileSenders) {
-      await expect(dispatch(event, hello(), hostileSender)).resolves.toMatchObject({
+      await expect(dispatch(event, prompt, hostileSender)).resolves.toMatchObject({
         type: 'TRUSTED_SIGNER_ERROR',
         ok: false,
         code: 'UNTRUSTED_SENDER',
       });
     }
+
+    await expect(dispatch(event, prompt, valid)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
+      ok: true,
+      revision: 3,
+    });
   });
 
   it('ACKs prompt start only after persistence and rejects every duplicate prompt request', async () => {
     const { runtime, storage, event } = await installed();
     const trustedRequest = await issue(runtime);
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const prompt: TrustedSignerExternalMessage = {
       protocol: 'desk-trusted-wallet',
@@ -483,7 +630,7 @@ describe('trusted signer extension runtime', () => {
     await expect(dispatch(event, prompt)).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
       ok: true,
-      revision: 2,
+      revision: 3,
     });
     expect(
       TrustedSignerCapabilityRecordSchema.parse(
@@ -507,7 +654,7 @@ describe('trusted signer extension runtime', () => {
       },
     });
     const trustedRequest = await issue(runtime, signMessageRequest());
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const prompt: TrustedSignerExternalMessage = {
       protocol: 'desk-trusted-wallet',
@@ -534,7 +681,7 @@ describe('trusted signer extension runtime', () => {
       request: trustedRequest,
       signerDocument: {
         origin: SIGNER_ORIGIN,
-        pathname: '/extension-wallet/v1/',
+        pathname: '/extension-wallet/v1/resume/',
         tabId: TAB_ID,
         documentId: 'signer-document',
         frameId: 0,
@@ -556,7 +703,7 @@ describe('trusted signer extension runtime', () => {
     let now = 1_000;
     const { runtime, storage, event } = await installed({ now: () => now });
     const trustedRequest = await issue(runtime);
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
 
     await expect(
@@ -581,7 +728,7 @@ describe('trusted signer extension runtime', () => {
     let now = 1_000;
     const { runtime, storage, event } = await installed({ now: () => now });
     const trustedRequest = await issue(runtime, signMessageRequest());
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     await dispatch(event, {
       protocol: 'desk-trusted-wallet',
@@ -616,7 +763,7 @@ describe('trusted signer extension runtime', () => {
     let now = 1_000;
     const first = await installed({ now: () => now });
     const trustedRequest = await issue(first.runtime);
-    const claimed = await dispatch(first.event, hello());
+    const claimed = await claim(first.event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const common = {
       protocol: 'desk-trusted-wallet' as const,
@@ -641,7 +788,7 @@ describe('trusted signer extension runtime', () => {
     ).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_COMPLETE_ACK',
       ok: true,
-      revision: 3,
+      revision: 4,
     });
     const stored = TrustedSignerCapabilityRecordSchema.parse(
       first.storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
@@ -743,7 +890,7 @@ describe('trusted signer extension runtime', () => {
   it('returns no completion ACK when durable persistence fails', async () => {
     const { runtime, storage, event } = await installed();
     const trustedRequest = await issue(runtime);
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const common = {
       protocol: 'desk-trusted-wallet' as const,
@@ -777,7 +924,7 @@ describe('trusted signer extension runtime', () => {
   it('persists cancellation, idempotently ACKs the same cancellation, and rejects a reload', async () => {
     const { runtime, storage, event } = await installed();
     const trustedRequest = await issue(runtime);
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const cancel: TrustedSignerExternalMessage = {
       protocol: 'desk-trusted-wallet',
@@ -793,7 +940,7 @@ describe('trusted signer extension runtime', () => {
     await expect(dispatch(event, cancel)).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_CANCEL_ACK',
       ok: true,
-      revision: 2,
+      revision: 3,
     });
     expect(
       TrustedSignerCapabilityRecordSchema.parse(
@@ -803,9 +950,11 @@ describe('trusted signer extension runtime', () => {
     await expect(dispatch(event, cancel)).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_CANCEL_ACK',
       ok: true,
-      revision: 2,
+      revision: 3,
     });
-    await expect(dispatch(event, cancel, sender('reloaded-document'))).resolves.toMatchObject({
+    await expect(
+      dispatch(event, cancel, await resumeSender('reloaded-document')),
+    ).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_ERROR',
       ok: false,
       code: 'UNTRUSTED_SENDER',
@@ -816,7 +965,7 @@ describe('trusted signer extension runtime', () => {
     let now = 1_000;
     const { runtime, storage, event } = await installed({ now: () => now });
     const trustedRequest = await issue(runtime);
-    const claimed = await dispatch(event, hello());
+    const claimed = await claim(event);
     if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
     const common = {
       protocol: 'desk-trusted-wallet' as const,

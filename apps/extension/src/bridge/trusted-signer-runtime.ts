@@ -1,5 +1,6 @@
 import {
   createSecretToken,
+  normalizeTrustedSignerLaunchSender,
   normalizeTrustedSignerSender,
   parseTrustedSignerOrigin,
   TRUSTED_SIGNER_PROTOCOL,
@@ -10,6 +11,7 @@ import {
   TrustedSignerCompleteAckSchema,
   TrustedSignerErrorResponseSchema,
   TrustedSignerExternalMessageSchema,
+  TrustedSignerFragmentRedeemedResponseSchema,
   TrustedSignerPromptStartedAckSchema,
   type TrustedSignerCapabilityRecord,
   type TrustedSignerDocumentIdentity,
@@ -30,6 +32,11 @@ const EXTENSION_ID_PATTERN = /^[a-p]{32}$/u;
 const REQUEST_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const REQUEST_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
+
+// Shared across accidental duplicate runtime instances in one MV3 worker.
+// Issuance and the two-document redeem/resume sequence use the same tab queue
+// so exactly one session record can ever reserve a signer tab.
+const SIGNER_TAB_QUEUES = new Map<number, Promise<void>>();
 
 export type TrustedSignerExternalListener = (
   raw: unknown,
@@ -170,6 +177,23 @@ function claimedResponse(record: TrustedSignerCapabilityRecord): TrustedSignerEx
   });
 }
 
+function fragmentRedeemedResponse(
+  record: TrustedSignerCapabilityRecord,
+): TrustedSignerExternalResponse {
+  if (record.phase !== 'fragment_redeemed') {
+    throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
+  }
+  return TrustedSignerFragmentRedeemedResponseSchema.parse({
+    protocol: TRUSTED_SIGNER_PROTOCOL,
+    version: TRUSTED_SIGNER_PROTOCOL_VERSION,
+    type: 'TRUSTED_SIGNER_FRAGMENT_REDEEMED',
+    ok: true,
+    capability: record.request.body.capability,
+    resumeDigestHex: record.resumeDigestHex,
+    revision: record.revision,
+  });
+}
+
 function promptStartedAck(record: TrustedSignerCapabilityRecord): TrustedSignerExternalResponse {
   if (record.phase !== 'prompt_started') {
     throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
@@ -286,12 +310,50 @@ export class TrustedSignerRuntime {
     return this.#awaitReady();
   }
 
+  async #serializedSignerTab<Result>(tabId: number, operation: () => Promise<Result>) {
+    if (!Number.isSafeInteger(tabId) || tabId < 0) {
+      throw new Error('Trusted signer tab ID is invalid');
+    }
+    const previous = SIGNER_TAB_QUEUES.get(tabId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(
+      () => gate,
+      () => gate,
+    );
+    SIGNER_TAB_QUEUES.set(tabId, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (SIGNER_TAB_QUEUES.get(tabId) === tail) SIGNER_TAB_QUEUES.delete(tabId);
+    }
+  }
+
+  async #strictStoredRecords(): Promise<TrustedSignerCapabilityRecord[]> {
+    const inspected = await this.#coordinator.listStored();
+    if (inspected.some((entry) => entry.status === 'malformed')) {
+      throw new Error('Trusted signer session storage contains a malformed record');
+    }
+    return inspected.flatMap((entry) => (entry.status === 'valid' ? [entry.record] : []));
+  }
+
   async issue(input: TrustedSignerRuntimeIssueInput): Promise<TrustedSignerCapabilityRecord> {
     await this.#awaitReady();
-    return this.#coordinator.issue({
-      ...input,
-      signerOrigin: this.#signerOrigin,
-      extensionId: this.#extensionId,
+    return this.#serializedSignerTab(input.expectedSignerTabId, async () => {
+      await this.#coordinator.purgeMalformedOrExpired(this.#now());
+      const records = await this.#strictStoredRecords();
+      if (records.some((record) => record.expectedSignerTabId === input.expectedSignerTabId)) {
+        throw new Error('Trusted signer tab already has a session reservation');
+      }
+      return this.#coordinator.issue({
+        ...input,
+        signerOrigin: this.#signerOrigin,
+        extensionId: this.#extensionId,
+      });
     });
   }
 
@@ -491,53 +553,110 @@ export class TrustedSignerRuntime {
     return inspected.record;
   }
 
-  #normalizeSender(
-    message: TrustedSignerExternalMessage,
+  #normalizeLaunchSender(
     record: TrustedSignerCapabilityRecord,
     sender: chrome.runtime.MessageSender,
-  ): TrustedSignerDocumentIdentity {
-    const expectedDocumentId =
-      record.phase === 'pending' ? undefined : record.signerDocument.documentId;
+  ) {
     try {
-      return normalizeTrustedSignerSender(senderInput(sender), {
+      return normalizeTrustedSignerLaunchSender(senderInput(sender), {
         signerOrigin: this.#signerOrigin,
         tabId: record.expectedSignerTabId,
         extensionId: this.#extensionId,
-        capability: message.capability,
-        ...(expectedDocumentId === undefined ? {} : { documentId: expectedDocumentId }),
+        capability: record.request.body.capability,
+        ...(record.phase === 'fragment_redeemed'
+          ? { documentId: record.launchDocument.documentId }
+          : {}),
       });
     } catch {
       throw new TrustedSignerRoutingError('UNTRUSTED_SENDER');
     }
   }
 
-  async #handleHello(
-    message: Extract<TrustedSignerExternalMessage, { type: 'TRUSTED_SIGNER_HELLO' }>,
+  #normalizeSender(
+    record: TrustedSignerCapabilityRecord,
     sender: chrome.runtime.MessageSender,
-  ): Promise<TrustedSignerExternalResponse> {
-    const current = await this.#requiredRecord(message.capability);
-    const signerDocument = this.#normalizeSender(message, current, sender);
-    if (current.phase === 'claimed') return this.#releaseClaimedRequest(current);
-    if (current.phase !== 'pending') {
+  ): TrustedSignerDocumentIdentity {
+    if (record.phase === 'pending' || record.phase === 'fragment_redeemed') {
       throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
     }
     try {
-      const claimed = await this.#coordinator.claim({
+      return normalizeTrustedSignerSender(senderInput(sender), {
+        signerOrigin: this.#signerOrigin,
+        tabId: record.expectedSignerTabId,
+        extensionId: this.#extensionId,
+        resumeDigestHex: record.resumeDigestHex,
+        documentId: record.signerDocument.documentId,
+      });
+    } catch {
+      throw new TrustedSignerRoutingError('UNTRUSTED_SENDER');
+    }
+  }
+
+  async #handleSecretHello(
+    message: Extract<TrustedSignerExternalMessage, { type: 'TRUSTED_SIGNER_SECRET_HELLO' }>,
+    sender: chrome.runtime.MessageSender,
+  ): Promise<TrustedSignerExternalResponse> {
+    const initial = await this.#requiredRecord(message.capability);
+    const launchDocument = this.#normalizeLaunchSender(initial, sender);
+    return this.#serializedSignerTab(initial.expectedSignerTabId, async () => {
+      const current = await this.#requiredRecord(message.capability);
+      const exactLaunchDocument = this.#normalizeLaunchSender(current, sender);
+      if (JSON.stringify(exactLaunchDocument) !== JSON.stringify(launchDocument)) {
+        throw new TrustedSignerRoutingError('UNTRUSTED_SENDER');
+      }
+      if (current.phase === 'fragment_redeemed') return fragmentRedeemedResponse(current);
+      if (current.phase !== 'pending') {
+        throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
+      }
+      const redeemed = await this.#coordinator.redeem({
         capability: message.capability,
+        launchDocument,
+        nowMs: this.#now(),
+      });
+      return fragmentRedeemedResponse(redeemed);
+    });
+  }
+
+  async #handleResume(
+    message: Extract<TrustedSignerExternalMessage, { type: 'TRUSTED_SIGNER_RESUME' }>,
+    sender: chrome.runtime.MessageSender,
+  ): Promise<TrustedSignerExternalResponse> {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) throw new TrustedSignerRoutingError('UNTRUSTED_SENDER');
+    return this.#serializedSignerTab(tabId, async () => {
+      const records = await this.#strictStoredRecords();
+      const matches = records.filter((record) => record.expectedSignerTabId === tabId);
+      if (matches.length !== 1) {
+        throw new TrustedSignerRoutingError('CAPABILITY_UNAVAILABLE');
+      }
+      const current = matches[0];
+      if (
+        !current ||
+        current.phase !== 'fragment_redeemed' ||
+        current.resumeDigestHex !== message.resumeDigestHex
+      ) {
+        throw new TrustedSignerRoutingError('CAPABILITY_UNAVAILABLE');
+      }
+      let signerDocument: TrustedSignerDocumentIdentity;
+      try {
+        signerDocument = normalizeTrustedSignerSender(senderInput(sender), {
+          signerOrigin: this.#signerOrigin,
+          tabId,
+          extensionId: this.#extensionId,
+          resumeDigestHex: current.resumeDigestHex,
+        });
+      } catch {
+        throw new TrustedSignerRoutingError('UNTRUSTED_SENDER');
+      }
+      const claimed = await this.#coordinator.claim({
+        capability: current.request.body.capability,
+        resumeDigestHex: message.resumeDigestHex,
         claimId: this.#createClaimId(),
         signerDocument,
         nowMs: this.#now(),
       });
       return this.#releaseClaimedRequest(claimed);
-    } catch (error) {
-      if (error instanceof TrustedSignerSessionPersistenceError) throw error;
-      // A simultaneous HELLO may have persisted the one permitted claim first.
-      // Recover only that exact document's already-persisted response.
-      const recovered = await this.#requiredRecord(message.capability);
-      this.#normalizeSender(message, recovered, sender);
-      if (recovered.phase === 'claimed') return this.#releaseClaimedRequest(recovered);
-      throw error;
-    }
+    });
   }
 
   async #handlePromptStarted(
@@ -545,7 +664,7 @@ export class TrustedSignerRuntime {
     sender: chrome.runtime.MessageSender,
   ): Promise<TrustedSignerExternalResponse> {
     const record = await this.#requiredRecord(message.capability);
-    const signerDocument = this.#normalizeSender(message, record, sender);
+    const signerDocument = this.#normalizeSender(record, sender);
     const next = await this.#coordinator.markPromptStarted({
       capability: message.capability,
       claimId: message.claimId,
@@ -565,7 +684,7 @@ export class TrustedSignerRuntime {
     sender: chrome.runtime.MessageSender,
   ): Promise<TrustedSignerExternalResponse> {
     const record = await this.#requiredRecord(message.capability);
-    const signerDocument = this.#normalizeSender(message, record, sender);
+    const signerDocument = this.#normalizeSender(record, sender);
     const next = await this.#coordinator.complete({
       capability: message.capability,
       claimId: message.claimId,
@@ -583,7 +702,7 @@ export class TrustedSignerRuntime {
     sender: chrome.runtime.MessageSender,
   ): Promise<TrustedSignerExternalResponse> {
     const record = await this.#requiredRecord(message.capability);
-    const signerDocument = this.#normalizeSender(message, record, sender);
+    const signerDocument = this.#normalizeSender(record, sender);
     if (record.phase === 'cancelled') {
       const nowMs = this.#now();
       const purgeAtMs =
@@ -619,8 +738,10 @@ export class TrustedSignerRuntime {
     sender: chrome.runtime.MessageSender,
   ): Promise<TrustedSignerExternalResponse> {
     switch (message.type) {
-      case 'TRUSTED_SIGNER_HELLO':
-        return this.#handleHello(message, sender);
+      case 'TRUSTED_SIGNER_SECRET_HELLO':
+        return this.#handleSecretHello(message, sender);
+      case 'TRUSTED_SIGNER_RESUME':
+        return this.#handleResume(message, sender);
       case 'TRUSTED_SIGNER_PROMPT_STARTED':
         return this.#handlePromptStarted(message, sender);
       case 'TRUSTED_SIGNER_COMPLETE':

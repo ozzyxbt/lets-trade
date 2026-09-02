@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-09-01. A checked item means the
+Status: current working-tree checkpoint, 2026-09-02. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -39,7 +39,8 @@ the extension is release-ready or deployed.
       foundations for offer validation and chain-derived lifecycle projection.
 - [x] Select and test the default-off trusted-channel scaffold: exact HTTPS
       external-connect origin, one-shot capability/request digest, exact Chrome
-      tab/document/top-frame binding, and a persist-before-prompt transition
+      tab/two-document/top-frame binding, durable secret-fragment redemption,
+      one-shot derived-digest resume, and a persist-before-prompt transition
       contract. It contains no provider call and does not activate signing.
 - [x] Add the configured-build-only external-message runtime and revisioned
       `chrome.storage.session` adapter: trusted-context-only storage, strict
@@ -57,18 +58,27 @@ the extension is release-ready or deployed.
 - [x] Add the dormant serialized provider-time `PROMPT_STARTED` authorizer:
       exact outer request/workflow reconstruction, fresh semantic/domain/action,
       ownership and ALT checks, exact workflow/capability CAS, inclusive TTL,
-      exact inactive marketplace document, and active-visible signer document.
-      Configured builds alone add `webNavigation`; blank builds remain unchanged.
-      The authenticated wallet-session gate still deliberately rejects.
+      exact inactive marketplace document, and active-visible claimed resume
+      document at its clean current URL. Configured builds alone add
+      `webNavigation`; blank builds remain unchanged. The authenticated
+      wallet-session gate still deliberately rejects.
+- [x] Add the undeployed two-document signer scaffold. Secret-bearing document A
+      is import-free/provider-free through durable `fragment_redeemed` and then
+      replaced by full navigation; document B synchronously scrubs its derived
+      one-time bearer before client import, consumes it through exactly one
+      `TRUSTED_SIGNER_RESUME`, and rejects replay. Focused real-Chromium evidence
+      covers browser-owned sender/Navigation Timing retention plus
+      back/forward/reload replay hygiene without a provider.
 - [x] Wire default-off UI adapters for finalized ALT step continuation, exact
       offer-envelope signing plus v4-shaped idempotent publication, and
       workflow-bound cancel/fill lifecycle-intent recording. Their buttons
       remain unreachable while the independent economic and trusted-transport
       gates are false.
-- [ ] Deploy and review the dedicated Desk signer origin, establish an
-      authenticated wallet session, and add its pinned raw-sign wallet adapter.
-      Bind that account session and adapter to the existing provider-time hook,
-      then pass the remaining
+- [ ] Deploy and review the dedicated Desk signer origin with the exact
+      two-document/header policy, establish an authenticated wallet session,
+      and add its pinned raw-sign wallet adapter. Bind that account session and
+      adapter to the existing provider-time hook, then pass browser
+      visited-history, restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,

@@ -1,4 +1,7 @@
-import type { TrustedSignerDocumentIdentity } from '@desk/wallet-transport';
+import {
+  TRUSTED_SIGNER_RESUME_PATH,
+  type TrustedSignerDocumentIdentity,
+} from '@desk/wallet-transport';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -14,7 +17,7 @@ const MARKETPLACE_ROUTE = 'https://collectorcrypt.com/assets/solana/example?view
 
 const signerDocument: TrustedSignerDocumentIdentity = {
   origin: 'https://signer.desk.example',
-  pathname: '/extension-wallet/v1/',
+  pathname: '/extension-wallet/v1/resume/',
   tabId: SIGNER_TAB_ID,
   documentId: SIGNER_DOCUMENT_ID,
   frameId: 0,
@@ -50,7 +53,7 @@ function browser(
       : overrides.marketplaceFrame;
   const signerFrame =
     overrides.signerFrame === undefined
-      ? frame('https://signer.desk.example/extension-wallet/v1/#redacted', SIGNER_DOCUMENT_ID)
+      ? frame(`https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}`, SIGNER_DOCUMENT_ID)
       : overrides.signerFrame;
   return {
     getFrame: async ({ tabId }) => (tabId === MARKETPLACE_TAB_ID ? marketplaceFrame : signerFrame),
@@ -91,7 +94,7 @@ async function authorize(api = browser()): Promise<void> {
 }
 
 describe('provider-time trusted signer browser authorization', () => {
-  it('accepts one exact inactive marketplace document and visible signer document', async () => {
+  it('accepts one exact inactive marketplace document and scrubbed visible signer document', async () => {
     await expect(authorize()).resolves.toBeUndefined();
   });
 
@@ -117,7 +120,7 @@ describe('provider-time trusted signer browser authorization', () => {
       'reloaded signer document',
       {
         signerFrame: frame(
-          'https://signer.desk.example/extension-wallet/v1/',
+          'https://signer.desk.example/extension-wallet/v1/resume/',
           'new-signer-document',
         ),
       },
@@ -125,6 +128,51 @@ describe('provider-time trusted signer browser authorization', () => {
     [
       'navigated signer document',
       { signerFrame: frame('https://signer.desk.example/other', SIGNER_DOCUMENT_ID) },
+    ],
+    [
+      'signer URL with old launch fragment',
+      {
+        signerFrame: frame(
+          `https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}#extension=${'a'.repeat(32)}&resume=${'a'.repeat(64)}`,
+          SIGNER_DOCUMENT_ID,
+        ),
+      },
+    ],
+    [
+      'signer URL with leaked hash',
+      {
+        signerFrame: frame(
+          `https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}#redacted`,
+          SIGNER_DOCUMENT_ID,
+        ),
+      },
+    ],
+    [
+      'signer URL with empty hash delimiter',
+      {
+        signerFrame: frame(
+          `https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}#`,
+          SIGNER_DOCUMENT_ID,
+        ),
+      },
+    ],
+    [
+      'signer URL with query',
+      {
+        signerFrame: frame(
+          `https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}?request=leak`,
+          SIGNER_DOCUMENT_ID,
+        ),
+      },
+    ],
+    [
+      'signer URL with empty query delimiter',
+      {
+        signerFrame: frame(
+          `https://signer.desk.example${TRUSTED_SIGNER_RESUME_PATH}?`,
+          SIGNER_DOCUMENT_ID,
+        ),
+      },
     ],
     ['inactive signer tab', { signerActive: false }],
     ['discarded signer tab', { signerDiscarded: true }],

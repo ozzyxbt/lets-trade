@@ -3,11 +3,18 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createTrustedSignerRequest,
+  normalizeTrustedSignerLaunchSender,
   normalizeTrustedSignerSender,
+  parseTrustedSignerLaunchFragment,
   parseTrustedSignerOrigin,
+  parseTrustedSignerResumeFragment,
+  TRUSTED_SIGNER_PATH,
+  TRUSTED_SIGNER_RESUME_PATH,
   TrustedSignerClaimedResponseSchema,
   TrustedSignerExternalResponseSchema,
   trustedSignerLaunchUrl,
+  trustedSignerResumeDigest,
+  trustedSignerResumeUrl,
   validateTrustedSignerRequest,
   type TrustedSignerRequestBody,
 } from './protocol.js';
@@ -81,17 +88,39 @@ describe('trusted signer origin and sender', () => {
     );
   });
 
-  it('binds an external message to the exact top-level Chrome document', () => {
-    const sender = {
+  it('round-trips only the exact canonical launch fragment', () => {
+    const launch = new URL(trustedSignerLaunchUrl({ signerOrigin, extensionId, capability }));
+    expect(parseTrustedSignerLaunchFragment(launch.hash)).toEqual({ extensionId, capability });
+
+    for (const noncanonical of [
+      '',
+      '#',
+      `extension=${extensionId}&capability=${capability}`,
+      `#capability=${capability}&extension=${extensionId}`,
+      `#extension=${extensionId}&capability=${capability}&extra=1`,
+      `#extension=${extensionId}&extension=${extensionId}&capability=${capability}`,
+      `#extension=${extensionId}&capability=${capability}&capability=${capability}`,
+      `#extension=%61${extensionId.slice(1)}&capability=${capability}`,
+      `#extension=${extensionId}&capability=%41${capability.slice(1)}`,
+      `#extension=${extensionId}&capability=${capability}&`,
+      `#extension=${extensionId}&capability=${capability}${'A'.repeat(256)}`,
+    ]) {
+      expect(() => parseTrustedSignerLaunchFragment(noncanonical)).toThrow();
+    }
+  });
+
+  it('binds launch and resume messages to their exact top-level Chrome documents', async () => {
+    const resumeDigestHex = await trustedSignerResumeDigest(capability);
+    const launchSender = {
       origin: signerOrigin,
       url: trustedSignerLaunchUrl({ signerOrigin, extensionId, capability }),
       tabId: 91,
-      documentId: 'signer-document-1',
+      documentId: 'launch-document-1',
       frameId: 0,
       documentLifecycle: 'active',
     };
     expect(
-      normalizeTrustedSignerSender(sender, {
+      normalizeTrustedSignerLaunchSender(launchSender, {
         signerOrigin,
         tabId: 91,
         extensionId,
@@ -101,19 +130,49 @@ describe('trusted signer origin and sender', () => {
       origin: signerOrigin,
       pathname: '/extension-wallet/v1/',
       tabId: 91,
+      documentId: 'launch-document-1',
+      frameId: 0,
+      documentLifecycle: 'active',
+    });
+
+    const resumeUrl = trustedSignerResumeUrl({
+      signerOrigin,
+      extensionId,
+      resumeDigestHex,
+    });
+    expect(parseTrustedSignerResumeFragment(new URL(resumeUrl).hash)).toEqual({
+      extensionId,
+      resumeDigestHex,
+    });
+    const sender = {
+      ...launchSender,
+      url: resumeUrl,
+      documentId: 'signer-document-1',
+    };
+    expect(
+      normalizeTrustedSignerSender(sender, {
+        signerOrigin,
+        tabId: 91,
+        extensionId,
+        resumeDigestHex,
+      }),
+    ).toEqual({
+      origin: signerOrigin,
+      pathname: TRUSTED_SIGNER_RESUME_PATH,
+      tabId: 91,
       documentId: 'signer-document-1',
       frameId: 0,
       documentLifecycle: 'active',
     });
     for (const hostile of [
       { ...sender, origin: 'https://collectorcrypt.com' },
+      { ...sender, url: `https://attacker.example${TRUSTED_SIGNER_RESUME_PATH}` },
       { ...sender, url: `${signerOrigin}/other/` },
-      { ...sender, url: `${signerOrigin}/extension-wallet/v1/?request=leak` },
-      { ...sender, url: `${signerOrigin}/extension-wallet/v1/#capability=${capability}` },
-      {
-        ...sender,
-        url: `${trustedSignerLaunchUrl({ signerOrigin, extensionId, capability })}&payload=leak`,
-      },
+      { ...sender, url: `${signerOrigin}/extension-wallet/v1/%72esume/` },
+      { ...sender, url: `${signerOrigin}${TRUSTED_SIGNER_RESUME_PATH}?request=leak` },
+      { ...sender, url: `${signerOrigin}${TRUSTED_SIGNER_RESUME_PATH}?` },
+      { ...sender, url: `${signerOrigin}${TRUSTED_SIGNER_RESUME_PATH}#` },
+      { ...sender, url: trustedSignerLaunchUrl({ signerOrigin, extensionId, capability }) },
       { ...sender, tabId: 92 },
       { ...sender, documentId: 'replacement-document' },
       { ...sender, frameId: 3 },
@@ -124,11 +183,13 @@ describe('trusted signer origin and sender', () => {
           signerOrigin,
           tabId: 91,
           extensionId,
-          capability,
+          resumeDigestHex,
           documentId: 'signer-document-1',
         }),
       ).toThrow();
     }
+
+    expect(TRUSTED_SIGNER_PATH).not.toBe(TRUSTED_SIGNER_RESUME_PATH);
   });
 });
 

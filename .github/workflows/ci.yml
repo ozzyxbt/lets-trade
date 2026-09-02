@@ -132,11 +132,17 @@ jobs:
       - name: Build extension workspace dependencies
         run: pnpm exec turbo run build --filter=@desk/extension
 
+      - name: Build inert signer shell
+        run: pnpm exec turbo run build --filter=@desk/signer
+
       - name: Install pinned Chrome for Testing runtime
         run: pnpm exec playwright install --with-deps chromium
 
       - name: Exercise unpacked MV3 extension
         run: xvfb-run --auto-servernum pnpm test:e2e:extension
+
+      - name: Exercise signer fragment hygiene
+        run: xvfb-run --auto-servernum pnpm test:e2e:signer
 
       - name: Upload Playwright failure evidence
         if: failure()
@@ -146,6 +152,8 @@ jobs:
           path: |
             apps/extension/test-results/
             apps/extension/playwright-report/
+            apps/signer/test-results/
+            apps/signer/playwright-report/
           if-no-files-found: warn
           retention-days: 7
 

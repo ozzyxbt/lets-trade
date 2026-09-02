@@ -10,6 +10,7 @@ import { z } from 'zod';
 export const TRUSTED_SIGNER_PROTOCOL = 'desk-trusted-wallet' as const;
 export const TRUSTED_SIGNER_PROTOCOL_VERSION = 1 as const;
 export const TRUSTED_SIGNER_PATH = '/extension-wallet/v1/' as const;
+export const TRUSTED_SIGNER_RESUME_PATH = '/extension-wallet/v1/resume/' as const;
 export const MAX_TRUSTED_SIGNER_REQUEST_TTL_MS = 120_000 as const;
 export const MAX_TRUSTED_SIGNER_RECOVERY_TTL_MS = 24 * 60 * 60 * 1_000;
 
@@ -33,6 +34,7 @@ const Base64Schema = z
     }
   }, 'Expected canonical RFC 4648 base64');
 const DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export const TrustedSignerResumeDigestSchema = DigestSchema;
 export const TrustedSignerCapabilitySchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const SecretTokenSchema = TrustedSignerCapabilitySchema;
 export const TrustedSignerExtensionIdSchema = z.string().regex(/^[a-p]{32}$/);
@@ -312,37 +314,53 @@ export async function validatePersistedTrustedSignerRequest(
   return canonical;
 }
 
-export const TrustedSignerDocumentIdentitySchema = z
+const TrustedSignerDocumentIdentityCommonShape = {
+  origin: z.string().url().max(256),
+  tabId: NonnegativeSafeIntegerSchema,
+  documentId: DocumentIdSchema,
+  frameId: z.literal(0),
+  documentLifecycle: z.literal('active'),
+} as const;
+
+export const TrustedSignerLaunchDocumentIdentitySchema = z
   .object({
-    origin: z.string().url().max(256),
+    ...TrustedSignerDocumentIdentityCommonShape,
     pathname: z.literal(TRUSTED_SIGNER_PATH),
-    tabId: NonnegativeSafeIntegerSchema,
-    documentId: DocumentIdSchema,
-    frameId: z.literal(0),
-    documentLifecycle: z.literal('active'),
   })
   .strict();
 
+export const TrustedSignerDocumentIdentitySchema = z
+  .object({
+    ...TrustedSignerDocumentIdentityCommonShape,
+    pathname: z.literal(TRUSTED_SIGNER_RESUME_PATH),
+  })
+  .strict();
+
+export type TrustedSignerLaunchDocumentIdentity = z.infer<
+  typeof TrustedSignerLaunchDocumentIdentitySchema
+>;
 export type TrustedSignerDocumentIdentity = z.infer<typeof TrustedSignerDocumentIdentitySchema>;
 
-export function normalizeTrustedSignerSender(
-  raw: {
-    origin?: string;
-    url?: string;
-    tabId?: number;
-    documentId?: string;
-    frameId?: number;
-    documentLifecycle?: string;
-  },
+type RawTrustedSignerSender = {
+  origin?: string;
+  url?: string;
+  tabId?: number;
+  documentId?: string;
+  frameId?: number;
+  documentLifecycle?: string;
+};
+
+function normalizedTrustedSignerDocument(
+  raw: RawTrustedSignerSender,
   expected: {
     signerOrigin: string;
     tabId: number;
-    extensionId: string;
-    capability: string;
     documentId?: string;
+    pathname: typeof TRUSTED_SIGNER_PATH | typeof TRUSTED_SIGNER_RESUME_PATH;
+    exactUrl: string;
     allowDevelopmentLoopback?: boolean;
   },
-): TrustedSignerDocumentIdentity {
+): TrustedSignerLaunchDocumentIdentity | TrustedSignerDocumentIdentity {
   const signerOrigin = parseTrustedSignerOrigin(
     expected.signerOrigin,
     expected.allowDevelopmentLoopback === undefined
@@ -351,18 +369,12 @@ export function normalizeTrustedSignerSender(
   );
   if (!raw.url) throw new Error('Trusted signer sender URL is unavailable');
   const url = new URL(raw.url);
-  const fragment = new URLSearchParams(url.hash.slice(1));
-  const fragmentEntries = [...fragment.entries()];
-  const extensionId = TrustedSignerExtensionIdSchema.parse(expected.extensionId);
-  const capability = SecretTokenSchema.parse(expected.capability);
   if (
     raw.origin !== signerOrigin ||
+    raw.url !== expected.exactUrl ||
     url.origin !== signerOrigin ||
-    url.pathname !== TRUSTED_SIGNER_PATH ||
+    url.pathname !== expected.pathname ||
     url.search !== '' ||
-    fragmentEntries.length !== 2 ||
-    fragment.get('extension') !== extensionId ||
-    fragment.get('capability') !== capability ||
     raw.tabId !== expected.tabId ||
     (expected.documentId !== undefined && raw.documentId !== expected.documentId) ||
     raw.frameId !== 0 ||
@@ -371,26 +383,91 @@ export function normalizeTrustedSignerSender(
   ) {
     throw new Error('External message did not come from the expected trusted signer document');
   }
-  return TrustedSignerDocumentIdentitySchema.parse({
+  const identity = {
     origin: signerOrigin,
-    pathname: url.pathname,
+    pathname: expected.pathname,
     tabId: raw.tabId,
     documentId: raw.documentId,
     frameId: raw.frameId,
     documentLifecycle: raw.documentLifecycle,
-  });
+  };
+  return expected.pathname === TRUSTED_SIGNER_PATH
+    ? TrustedSignerLaunchDocumentIdentitySchema.parse(identity)
+    : TrustedSignerDocumentIdentitySchema.parse(identity);
 }
 
-const ExternalCommonShape = {
+export function normalizeTrustedSignerLaunchSender(
+  raw: RawTrustedSignerSender,
+  expected: {
+    signerOrigin: string;
+    tabId: number;
+    extensionId: string;
+    capability: string;
+    documentId?: string;
+    allowDevelopmentLoopback?: boolean;
+  },
+): TrustedSignerLaunchDocumentIdentity {
+  return TrustedSignerLaunchDocumentIdentitySchema.parse(
+    normalizedTrustedSignerDocument(raw, {
+      signerOrigin: expected.signerOrigin,
+      tabId: expected.tabId,
+      ...(expected.documentId === undefined ? {} : { documentId: expected.documentId }),
+      pathname: TRUSTED_SIGNER_PATH,
+      exactUrl: trustedSignerLaunchUrl(expected),
+      ...(expected.allowDevelopmentLoopback === undefined
+        ? {}
+        : { allowDevelopmentLoopback: expected.allowDevelopmentLoopback }),
+    }),
+  );
+}
+
+export function normalizeTrustedSignerSender(
+  raw: RawTrustedSignerSender,
+  expected: {
+    signerOrigin: string;
+    tabId: number;
+    extensionId: string;
+    resumeDigestHex: string;
+    documentId?: string;
+    allowDevelopmentLoopback?: boolean;
+  },
+): TrustedSignerDocumentIdentity {
+  return TrustedSignerDocumentIdentitySchema.parse(
+    normalizedTrustedSignerDocument(raw, {
+      signerOrigin: expected.signerOrigin,
+      tabId: expected.tabId,
+      ...(expected.documentId === undefined ? {} : { documentId: expected.documentId }),
+      pathname: TRUSTED_SIGNER_RESUME_PATH,
+      exactUrl: trustedSignerResumeUrl(expected),
+      ...(expected.allowDevelopmentLoopback === undefined
+        ? {}
+        : { allowDevelopmentLoopback: expected.allowDevelopmentLoopback }),
+    }),
+  );
+}
+
+const ExternalBaseShape = {
   protocol: z.literal(TRUSTED_SIGNER_PROTOCOL),
   version: z.literal(TRUSTED_SIGNER_PROTOCOL_VERSION),
+} as const;
+
+const ExternalCommonShape = {
+  ...ExternalBaseShape,
   capability: SecretTokenSchema,
 } as const;
 
-export const TrustedSignerHelloSchema = z
+export const TrustedSignerSecretHelloSchema = z
   .object({
     ...ExternalCommonShape,
-    type: z.literal('TRUSTED_SIGNER_HELLO'),
+    type: z.literal('TRUSTED_SIGNER_SECRET_HELLO'),
+  })
+  .strict();
+
+export const TrustedSignerResumeSchema = z
+  .object({
+    ...ExternalBaseShape,
+    type: z.literal('TRUSTED_SIGNER_RESUME'),
+    resumeDigestHex: TrustedSignerResumeDigestSchema,
   })
   .strict();
 
@@ -455,13 +532,28 @@ export const TrustedSignerCancelSchema = z
   .strict();
 
 export const TrustedSignerExternalMessageSchema = z.discriminatedUnion('type', [
-  TrustedSignerHelloSchema,
+  TrustedSignerSecretHelloSchema,
+  TrustedSignerResumeSchema,
   TrustedSignerPromptStartedSchema,
   TrustedSignerCompleteSchema,
   TrustedSignerCancelSchema,
 ]);
 
 export type TrustedSignerExternalMessage = z.infer<typeof TrustedSignerExternalMessageSchema>;
+
+export const TrustedSignerFragmentRedeemedResponseSchema = z
+  .object({
+    ...ExternalCommonShape,
+    type: z.literal('TRUSTED_SIGNER_FRAGMENT_REDEEMED'),
+    ok: z.literal(true),
+    resumeDigestHex: TrustedSignerResumeDigestSchema,
+    revision: NonnegativeSafeIntegerSchema,
+  })
+  .strict();
+
+export type TrustedSignerFragmentRedeemedResponse = z.infer<
+  typeof TrustedSignerFragmentRedeemedResponseSchema
+>;
 
 const ExternalSuccessCommonShape = {
   ...ExternalCommonShape,
@@ -553,6 +645,7 @@ export type TrustedSignerErrorResponse = z.infer<typeof TrustedSignerErrorRespon
 
 export const TrustedSignerExternalResponseSchema = z
   .discriminatedUnion('type', [
+    TrustedSignerFragmentRedeemedResponseSchema,
     TrustedSignerClaimedResponseObjectSchema,
     TrustedSignerPromptStartedAckSchema,
     TrustedSignerCompleteAckSchema,
@@ -595,4 +688,74 @@ export function trustedSignerLaunchUrl(input: {
   const capability = SecretTokenSchema.parse(input.capability);
   const fragment = new URLSearchParams({ extension: extensionId, capability });
   return `${origin}${TRUSTED_SIGNER_PATH}#${fragment.toString()}`;
+}
+
+/** SHA-256 of the canonical 43-character base64url capability UTF-8 bytes. */
+export async function trustedSignerResumeDigest(capability: string): Promise<string> {
+  const canonical = TrustedSignerCapabilitySchema.parse(capability);
+  return bytesToHex(await sha256(new TextEncoder().encode(canonical)));
+}
+
+export function trustedSignerResumeUrl(input: {
+  signerOrigin: string;
+  extensionId: string;
+  resumeDigestHex: string;
+  allowDevelopmentLoopback?: boolean;
+}): string {
+  const origin = parseTrustedSignerOrigin(
+    input.signerOrigin,
+    input.allowDevelopmentLoopback === undefined
+      ? {}
+      : { allowDevelopmentLoopback: input.allowDevelopmentLoopback },
+  );
+  const extensionId = TrustedSignerExtensionIdSchema.parse(input.extensionId);
+  const resumeDigestHex = TrustedSignerResumeDigestSchema.parse(input.resumeDigestHex);
+  const fragment = new URLSearchParams({ extension: extensionId, resume: resumeDigestHex });
+  return `${origin}${TRUSTED_SIGNER_RESUME_PATH}#${fragment.toString()}`;
+}
+
+export type TrustedSignerLaunchFragment = Readonly<{
+  extensionId: string;
+  capability: string;
+}>;
+
+const MAX_TRUSTED_SIGNER_LAUNCH_FRAGMENT_LENGTH = 256;
+
+/**
+ * Parses only the canonical one-time bootstrap fragment emitted by
+ * trustedSignerLaunchUrl. The import-free launch document captures it
+ * synchronously, redeems it once, and then destroys that document with a full
+ * navigation to the separate resume path.
+ */
+export function parseTrustedSignerLaunchFragment(rawHash: string): TrustedSignerLaunchFragment {
+  if (!rawHash.startsWith('#') || rawHash.length > MAX_TRUSTED_SIGNER_LAUNCH_FRAGMENT_LENGTH) {
+    throw new Error('Trusted signer launch fragment is invalid');
+  }
+  const fragment = new URLSearchParams(rawHash.slice(1));
+  const extensionId = TrustedSignerExtensionIdSchema.parse(fragment.get('extension'));
+  const capability = SecretTokenSchema.parse(fragment.get('capability'));
+  const canonical = new URLSearchParams({ extension: extensionId, capability });
+  if (rawHash !== `#${canonical.toString()}`) {
+    throw new Error('Trusted signer launch fragment is not canonical');
+  }
+  return { extensionId, capability };
+}
+
+export type TrustedSignerResumeFragment = Readonly<{
+  extensionId: string;
+  resumeDigestHex: string;
+}>;
+
+export function parseTrustedSignerResumeFragment(rawHash: string): TrustedSignerResumeFragment {
+  if (!rawHash.startsWith('#') || rawHash.length > MAX_TRUSTED_SIGNER_LAUNCH_FRAGMENT_LENGTH) {
+    throw new Error('Trusted signer resume fragment is invalid');
+  }
+  const fragment = new URLSearchParams(rawHash.slice(1));
+  const extensionId = TrustedSignerExtensionIdSchema.parse(fragment.get('extension'));
+  const resumeDigestHex = TrustedSignerResumeDigestSchema.parse(fragment.get('resume'));
+  const canonical = new URLSearchParams({ extension: extensionId, resume: resumeDigestHex });
+  if (rawHash !== `#${canonical.toString()}`) {
+    throw new Error('Trusted signer resume fragment is not canonical');
+  }
+  return { extensionId, resumeDigestHex };
 }

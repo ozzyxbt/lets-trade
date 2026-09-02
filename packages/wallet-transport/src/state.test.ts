@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createTrustedSignerRequest,
+  trustedSignerResumeDigest,
   type TrustedSignerDocumentIdentity,
+  type TrustedSignerLaunchDocumentIdentity,
   type TrustedSignerRequestBody,
 } from './protocol.js';
 import {
@@ -12,6 +14,7 @@ import {
   completeTrustedSignerCapability,
   issueTrustedSignerCapability,
   markTrustedSignerPromptStarted,
+  redeemTrustedSignerLaunchFragment,
   recoverTrustedSignerCompletedResult,
   TrustedSignerCapabilityRecordSchema,
   verifyTrustedSignerCancelledHandoff,
@@ -23,11 +26,16 @@ const capability = 'A'.repeat(43);
 const claimId = 'B'.repeat(43);
 const signerDocument: TrustedSignerDocumentIdentity = {
   origin: 'https://signer.desk.example',
-  pathname: '/extension-wallet/v1/',
+  pathname: '/extension-wallet/v1/resume/',
   tabId: 91,
   documentId: 'signer-document-1',
   frameId: 0,
   documentLifecycle: 'active',
+};
+const launchDocument: TrustedSignerLaunchDocumentIdentity = {
+  ...signerDocument,
+  pathname: '/extension-wallet/v1/',
+  documentId: 'launch-document-1',
 };
 
 async function request() {
@@ -67,12 +75,20 @@ async function claimedRecord() {
     signerOrigin: signerDocument.origin,
     extensionId: 'a'.repeat(32),
   });
-  return claimTrustedSignerCapability({
+  const redeemed = redeemTrustedSignerLaunchFragment({
     record: pending,
     capability,
+    launchDocument,
+    resumeDigestHex: await trustedSignerResumeDigest(capability),
+    nowMs: nowMs + 1,
+  });
+  return claimTrustedSignerCapability({
+    record: redeemed,
+    capability,
+    resumeDigestHex: redeemed.resumeDigestHex,
     claimId,
     signerDocument,
-    nowMs: nowMs + 1,
+    nowMs: nowMs + 2,
   });
 }
 
@@ -88,7 +104,7 @@ function claimFields(record: Awaited<ReturnType<typeof claimedRecord>>) {
 describe('trusted signer capability state', () => {
   it('requires a persisted one-shot claim and prompt-start before completion', async () => {
     const claimed = await claimedRecord();
-    expect(claimed).toMatchObject({ phase: 'claimed', revision: 1, claimId });
+    expect(claimed).toMatchObject({ phase: 'claimed', revision: 2, claimId });
 
     expect(() =>
       completeTrustedSignerCapability({
@@ -112,7 +128,7 @@ describe('trusted signer capability state', () => {
       ...claimFields(claimed),
       nowMs: nowMs + 2,
     });
-    expect(prompted).toMatchObject({ phase: 'prompt_started', revision: 2 });
+    expect(prompted).toMatchObject({ phase: 'prompt_started', revision: 3 });
     const exactResult = {
       operation: 'signMessage' as const,
       address,
@@ -139,7 +155,7 @@ describe('trusted signer capability state', () => {
       result: exactResult,
       nowMs: nowMs + 3,
     });
-    expect(completed).toMatchObject({ phase: 'completed', revision: 3, result: exactResult });
+    expect(completed).toMatchObject({ phase: 'completed', revision: 4, result: exactResult });
     const afterWorkerRestart = TrustedSignerCapabilityRecordSchema.parse(
       JSON.parse(JSON.stringify(completed)),
     );
@@ -217,23 +233,43 @@ describe('trusted signer capability state', () => {
       signerOrigin: signerDocument.origin,
       extensionId: 'a'.repeat(32),
     });
+    const redeemed = redeemTrustedSignerLaunchFragment({
+      record: pending,
+      capability,
+      launchDocument,
+      resumeDigestHex: await trustedSignerResumeDigest(capability),
+      nowMs: nowMs + 1,
+    });
+    if (redeemed.phase !== 'fragment_redeemed') throw new Error('Expected redeemed capability');
     expect(() =>
       claimTrustedSignerCapability({
-        record: pending,
+        record: redeemed,
         capability,
+        resumeDigestHex: redeemed.resumeDigestHex,
         claimId,
         signerDocument: { ...signerDocument, tabId: 92 },
-        nowMs: nowMs + 1,
+        nowMs: nowMs + 2,
       }),
     ).toThrow(/different tab/u);
+    expect(() =>
+      claimTrustedSignerCapability({
+        record: redeemed,
+        capability,
+        resumeDigestHex: redeemed.resumeDigestHex,
+        claimId,
+        signerDocument: { ...signerDocument, documentId: launchDocument.documentId },
+        nowMs: nowMs + 2,
+      }),
+    ).toThrow(/document/u);
     const claimed = await claimedRecord();
     expect(() =>
       claimTrustedSignerCapability({
         record: claimed,
         capability,
+        resumeDigestHex: claimed.resumeDigestHex,
         claimId,
         signerDocument,
-        nowMs: nowMs + 2,
+        nowMs: nowMs + 3,
       }),
     ).toThrow(/already claimed/u);
     expect(() =>

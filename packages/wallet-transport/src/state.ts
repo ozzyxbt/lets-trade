@@ -3,10 +3,13 @@ import { z } from 'zod';
 import {
   MAX_TRUSTED_SIGNER_REQUEST_TTL_MS,
   TrustedSignerDocumentIdentitySchema,
+  TrustedSignerLaunchDocumentIdentitySchema,
   TrustedSignerRequestSchema,
+  TrustedSignerResumeDigestSchema,
   TrustedSignerResultSchema,
   validateTrustedSignerRequest,
   type TrustedSignerDocumentIdentity,
+  type TrustedSignerLaunchDocumentIdentity,
   type TrustedSignerRequest,
   type TrustedSignerResult,
 } from './protocol.js';
@@ -28,9 +31,24 @@ const PendingRecordSchema = z
   })
   .strict();
 
+const RedeemedRecordCommonShape = {
+  launchDocument: TrustedSignerLaunchDocumentIdentitySchema,
+  resumeDigestHex: TrustedSignerResumeDigestSchema,
+  redeemedAtMs: NonnegativeSafeIntegerSchema,
+} as const;
+
+const FragmentRedeemedRecordSchema = z
+  .object({
+    ...CommonRecordShape,
+    ...RedeemedRecordCommonShape,
+    phase: z.literal('fragment_redeemed'),
+  })
+  .strict();
+
 const ClaimedRecordSchema = z
   .object({
     ...CommonRecordShape,
+    ...RedeemedRecordCommonShape,
     phase: z.literal('claimed'),
     claimId: SecretTokenSchema,
     signerDocument: TrustedSignerDocumentIdentitySchema,
@@ -41,6 +59,7 @@ const ClaimedRecordSchema = z
 const PromptStartedRecordSchema = z
   .object({
     ...CommonRecordShape,
+    ...RedeemedRecordCommonShape,
     phase: z.literal('prompt_started'),
     claimId: SecretTokenSchema,
     signerDocument: TrustedSignerDocumentIdentitySchema,
@@ -52,6 +71,7 @@ const PromptStartedRecordSchema = z
 const CompletedRecordSchema = z
   .object({
     ...CommonRecordShape,
+    ...RedeemedRecordCommonShape,
     phase: z.literal('completed'),
     claimId: SecretTokenSchema,
     signerDocument: TrustedSignerDocumentIdentitySchema,
@@ -65,6 +85,7 @@ const CompletedRecordSchema = z
 const CancelledRecordSchema = z
   .object({
     ...CommonRecordShape,
+    ...RedeemedRecordCommonShape,
     phase: z.literal('cancelled'),
     claimId: SecretTokenSchema,
     signerDocument: TrustedSignerDocumentIdentitySchema,
@@ -77,6 +98,7 @@ const CancelledRecordSchema = z
 
 export const TrustedSignerCapabilityRecordSchema = z.discriminatedUnion('phase', [
   PendingRecordSchema,
+  FragmentRedeemedRecordSchema,
   ClaimedRecordSchema,
   PromptStartedRecordSchema,
   CompletedRecordSchema,
@@ -86,8 +108,88 @@ export const TrustedSignerCapabilityRecordSchema = z.discriminatedUnion('phase',
 export type TrustedSignerCapabilityRecord = z.infer<typeof TrustedSignerCapabilityRecordSchema>;
 type ClaimedTrustedSignerCapabilityRecord = Exclude<
   TrustedSignerCapabilityRecord,
-  { phase: 'pending' }
+  { phase: 'pending' | 'fragment_redeemed' }
 >;
+
+/**
+ * Rejects structurally valid but impossible persisted phase histories. Session
+ * storage is hostile input after every MV3 restart; a schema-only parse must
+ * never synthesize proof that the secret launch document was redeemed.
+ */
+export function validateTrustedSignerCapabilityRecordState(
+  rawRecord: unknown,
+): TrustedSignerCapabilityRecord {
+  const record = TrustedSignerCapabilityRecordSchema.parse(rawRecord);
+  const issuedAtMs = record.request.body.issuedAtMs;
+  const expiresAtMs = record.request.body.expiresAtMs;
+  const recoveryExpiresAtMs = record.request.body.recoveryExpiresAtMs;
+  if (record.phase === 'pending') {
+    if (record.revision !== 0) throw new Error('Pending trusted signer revision is impossible');
+    return record;
+  }
+  if (
+    record.launchDocument.tabId !== record.expectedSignerTabId ||
+    record.launchDocument.origin !== record.request.body.context.signerOrigin ||
+    record.redeemedAtMs < issuedAtMs ||
+    record.redeemedAtMs >= expiresAtMs
+  ) {
+    throw new Error('Trusted signer launch redemption history is impossible');
+  }
+  if (record.phase === 'fragment_redeemed') {
+    if (record.revision !== 1) throw new Error('Redeemed trusted signer revision is impossible');
+    return record;
+  }
+  if (
+    record.signerDocument.tabId !== record.expectedSignerTabId ||
+    record.signerDocument.origin !== record.request.body.context.signerOrigin ||
+    record.signerDocument.documentId === record.launchDocument.documentId ||
+    record.claimedAtMs < record.redeemedAtMs ||
+    record.claimedAtMs >= expiresAtMs
+  ) {
+    throw new Error('Trusted signer clean-document claim history is impossible');
+  }
+  if (record.phase === 'claimed') {
+    if (record.revision !== 2) throw new Error('Claimed trusted signer revision is impossible');
+    return record;
+  }
+  if (record.phase === 'prompt_started') {
+    if (
+      record.revision !== 3 ||
+      record.promptStartedAtMs < record.claimedAtMs ||
+      record.promptStartedAtMs >= expiresAtMs
+    ) {
+      throw new Error('Trusted signer prompt-start history is impossible');
+    }
+    return record;
+  }
+  if (record.phase === 'completed') {
+    if (
+      record.revision !== 4 ||
+      record.promptStartedAtMs < record.claimedAtMs ||
+      record.promptStartedAtMs >= expiresAtMs ||
+      record.completedAtMs < record.promptStartedAtMs ||
+      record.completedAtMs >= recoveryExpiresAtMs
+    ) {
+      throw new Error('Trusted signer completion history is impossible');
+    }
+    assertResultMatchesRequest(record.request, record.result);
+    return record;
+  }
+  const expectedRevision = record.promptStartedAtMs === null ? 3 : 4;
+  const previousAtMs = record.promptStartedAtMs ?? record.claimedAtMs;
+  const cancellationExpiresAtMs =
+    record.promptStartedAtMs === null ? expiresAtMs : recoveryExpiresAtMs;
+  if (
+    record.revision !== expectedRevision ||
+    (record.promptStartedAtMs !== null &&
+      (record.promptStartedAtMs < record.claimedAtMs || record.promptStartedAtMs >= expiresAtMs)) ||
+    record.cancelledAtMs < previousAtMs ||
+    record.cancelledAtMs >= cancellationExpiresAtMs
+  ) {
+    throw new Error('Trusted signer cancellation history is impossible');
+  }
+  return record;
+}
 
 function assertNow(nowMs: number): void {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
@@ -108,8 +210,8 @@ function assertUsable(record: TrustedSignerCapabilityRecord, nowMs: number): voi
 }
 
 function sameDocument(
-  left: TrustedSignerDocumentIdentity,
-  right: TrustedSignerDocumentIdentity,
+  left: TrustedSignerDocumentIdentity | TrustedSignerLaunchDocumentIdentity,
+  right: TrustedSignerDocumentIdentity | TrustedSignerLaunchDocumentIdentity,
 ): boolean {
   return (
     left.origin === right.origin &&
@@ -167,25 +269,72 @@ export async function issueTrustedSignerCapability(input: {
   });
 }
 
+export function redeemTrustedSignerLaunchFragment(input: {
+  record: TrustedSignerCapabilityRecord;
+  capability: string;
+  launchDocument: TrustedSignerLaunchDocumentIdentity;
+  resumeDigestHex: string;
+  nowMs: number;
+}): TrustedSignerCapabilityRecord {
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
+  assertUsable(record, input.nowMs);
+  const launchDocument = TrustedSignerLaunchDocumentIdentitySchema.parse(input.launchDocument);
+  const resumeDigestHex = TrustedSignerResumeDigestSchema.parse(input.resumeDigestHex);
+  if (record.phase === 'fragment_redeemed') {
+    if (
+      record.request.body.capability !== input.capability ||
+      record.resumeDigestHex !== resumeDigestHex ||
+      !sameDocument(record.launchDocument, launchDocument)
+    ) {
+      throw new Error('Trusted signer launch fragment redemption differs from its first document');
+    }
+    return record;
+  }
+  if (record.phase !== 'pending') {
+    throw new Error('Trusted signer launch fragment cannot be redeemed from the current phase');
+  }
+  if (
+    record.request.body.capability !== input.capability ||
+    launchDocument.tabId !== record.expectedSignerTabId ||
+    launchDocument.origin !== record.request.body.context.signerOrigin
+  ) {
+    throw new Error('Trusted signer launch fragment came from a different tab or origin');
+  }
+  return TrustedSignerCapabilityRecordSchema.parse({
+    ...record,
+    revision: record.revision + 1,
+    phase: 'fragment_redeemed',
+    launchDocument,
+    resumeDigestHex,
+    redeemedAtMs: input.nowMs,
+  });
+}
+
 export function claimTrustedSignerCapability(input: {
   record: TrustedSignerCapabilityRecord;
   capability: string;
+  resumeDigestHex: string;
   claimId: string;
   signerDocument: TrustedSignerDocumentIdentity;
   nowMs: number;
 }): TrustedSignerCapabilityRecord {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertUsable(record, input.nowMs);
-  if (record.phase !== 'pending') {
+  if (record.phase !== 'fragment_redeemed') {
     throw new Error('Trusted signer capability was already claimed');
+  }
+  if (input.nowMs < record.redeemedAtMs) {
+    throw new Error('Trusted signer transition time moved backwards');
   }
   const signerDocument = TrustedSignerDocumentIdentitySchema.parse(input.signerDocument);
   if (
     input.capability !== record.request.body.capability ||
+    TrustedSignerResumeDigestSchema.parse(input.resumeDigestHex) !== record.resumeDigestHex ||
     signerDocument.tabId !== record.expectedSignerTabId ||
-    signerDocument.origin !== record.request.body.context.signerOrigin
+    signerDocument.origin !== record.request.body.context.signerOrigin ||
+    signerDocument.documentId === record.launchDocument.documentId
   ) {
-    throw new Error('Trusted signer capability came from a different tab or origin');
+    throw new Error('Trusted signer capability came from a different tab, origin, or document');
   }
   return TrustedSignerCapabilityRecordSchema.parse({
     ...record,
@@ -205,7 +354,7 @@ export function markTrustedSignerPromptStarted(input: {
   signerDocument: TrustedSignerDocumentIdentity;
   nowMs: number;
 }): TrustedSignerCapabilityRecord {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertUsable(record, input.nowMs);
   if (record.phase !== 'claimed') {
     throw new Error('Trusted signer prompt cannot start from the current phase');
@@ -262,7 +411,7 @@ export function completeTrustedSignerCapability(input: {
   result: TrustedSignerResult;
   nowMs: number;
 }): TrustedSignerCapabilityRecord {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertNow(input.nowMs);
   if (input.nowMs >= record.request.body.recoveryExpiresAtMs) {
     throw new Error('Trusted signer completion reached its bounded recovery expiry');
@@ -301,7 +450,7 @@ export function recoverTrustedSignerCompletedResult(input: {
   requestDigestHex: string;
   nowMs: number;
 }): TrustedSignerResult {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertNow(input.nowMs);
   if (input.nowMs >= record.request.body.recoveryExpiresAtMs) {
     throw new Error('Completed trusted signer result reached its bounded recovery expiry');
@@ -348,7 +497,7 @@ export function verifyTrustedSignerCancelledHandoff(input: {
   promptStartedAtMs: number | null;
   nowMs: number;
 }): void {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertNow(input.nowMs);
   if (input.nowMs >= trustedSignerCapabilityPurgeAtMs(record)) {
     throw new Error('Cancelled trusted signer handoff reached its bounded recovery expiry');
@@ -368,7 +517,7 @@ export function verifyTrustedSignerCancelledHandoff(input: {
 }
 
 export function trustedSignerCapabilityPurgeAtMs(rawRecord: TrustedSignerCapabilityRecord): number {
-  const record = TrustedSignerCapabilityRecordSchema.parse(rawRecord);
+  const record = validateTrustedSignerCapabilityRecordState(rawRecord);
   return record.phase === 'completed' ||
     record.phase === 'prompt_started' ||
     (record.phase === 'cancelled' && record.promptStartedAtMs !== null)
@@ -385,7 +534,7 @@ export function cancelTrustedSignerCapability(input: {
   reason: 'USER_REJECTED' | 'WALLET_UNAVAILABLE' | 'WALLET_ERROR';
   nowMs: number;
 }): TrustedSignerCapabilityRecord {
-  const record = TrustedSignerCapabilityRecordSchema.parse(input.record);
+  const record = validateTrustedSignerCapabilityRecordState(input.record);
   assertNow(input.nowMs);
   if (record.phase !== 'claimed' && record.phase !== 'prompt_started') {
     throw new Error('Trusted signer cancellation cannot change a terminal capability');
