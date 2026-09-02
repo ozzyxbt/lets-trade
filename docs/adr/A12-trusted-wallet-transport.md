@@ -163,6 +163,17 @@ capabilities issued internally by an exact reviewed transaction or message
 workflow; external messages cannot issue, recover, hand off, prompt a provider,
 send, or change an activation flag.
 
+The extension also contains an uninstalled proof-of-control session-state
+substrate. It signs a canonical transcript over the expected account, isolated
+signer origin, exact marketplace and side-panel documents, route, mint, chain,
+nonce and bounded session expiry. A dedicated trusted-context-only session
+store retains pending/active/terminal state for at most 15 minutes; active state
+is accepted only after a durable one-shot Ed25519 transition and its proof is
+re-verified after MV3 worker recreation. Revisioned revoke/supersede, hostile
+storage, cross-instance races and inclusive expiry are unit-tested. This is not
+a live wallet session: it is not installed in the background, has no runtime
+creation path, and its prelaunch snapshot cannot authorize a provider call.
+
 The extension-side handoff controller and both reviewed workflow types now
 implement and unit-test session-only issuance, nonsecret outer correlation,
 pull-only completion/cancellation recovery, and explicit abandonment of an
@@ -174,8 +185,9 @@ delete the matching session record, so a worker crash can retry cleanup without
 another prompt or losing a durably accepted result. These paths are dormant
 because both immutable activation flags remain false. The repository contains
 an inert, undeployed two-document signer scaffold, but there is still no
-deployed signer origin, authenticated wallet session, wallet adapter, provider
-invocation, or real-wallet evidence.
+deployed signer origin, live provider-established wallet session, request-bound
+provider-time session use claim, wallet adapter, provider invocation, or
+real-wallet evidence.
 
 The dormant configured runtime also installs a serialized provider-time
 `PROMPT_STARTED` authorizer. It resolves one exact launched outer workflow,
@@ -186,9 +198,9 @@ exists and the exact claimed resume document is the active visible top-level tab
 at the clean `/extension-wallet/v1/resume/` URL. The capability queue is
 released while the workflow lock is held and exact-CASed again afterward,
 avoiding lock inversion with pull recovery. A fresh inclusive request-expiry
-check runs before persistence/ACK. This hook does not authenticate a wallet
-account; its wallet-session gate deliberately rejects and both activation flags
-remain false.
+check runs before persistence/ACK. This hook does not authenticate a live wallet
+account or consume a request-bound session claim; its wallet-session gate
+deliberately rejects and both activation flags remain false.
 
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:

@@ -105,6 +105,16 @@ uses the corresponding `cancelled_pending_ack` receipt. This makes ACK cleanup
 crash-retryable. An unresolved session-missing launch can only be explicitly
 abandoned and freshly reviewed; it cannot silently re-prompt.
 
+A separate dormant proof-of-control session core now canonicalizes a bounded
+address/context challenge and models session-only `pending`, `active`,
+`revoked`, and `superseded` state. It re-verifies the Ed25519 proof after an
+MV3 worker recreation, rejects replay and exact-boundary expiry, and keeps its
+15-minute-maximum record in a dedicated `TRUSTED_CONTEXTS` storage namespace.
+This core is not installed in the background, exposes no runtime command or
+provider, and its active-state check is explicitly prelaunch-only. It has no
+request-bound provider-time use claim, so the unconditional wallet-session
+gates below must continue to reject.
+
 This integration remains unusable for economic signing. The runtime now blocks
 `PROMPT_STARTED` on a serialized provider-time authorizer that reconstructs the
 exact outer workflow, rechecks its semantic/domain/action/ownership/ALT state,
@@ -113,8 +123,9 @@ the exact claimed resume document is the active visible top-level tab at the
 clean `/extension-wallet/v1/resume/` URL. Configured builds add `webNavigation`
 only for this browser-owned document proof; blank builds do not. The hook is
 still dormant: the local scaffold is not deployed, and there is no production
-signer domain, authenticated wallet session, wallet adapter, or provider
-invocation. The wallet-session assertion deliberately rejects. No adapter may
+signer domain, live provider-established wallet session, request-bound session
+use claim, wallet adapter, or provider invocation. The wallet-session assertion
+deliberately rejects. No adapter may
 call a provider, and neither immutable flag may change, until those remaining
 controls and real Chrome/Brave wallet E2E exist.
 
