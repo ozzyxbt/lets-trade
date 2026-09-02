@@ -62,6 +62,14 @@ the extension is release-ready or deployed.
       document at its clean current URL. Configured builds alone add
       `webNavigation`; blank builds remain unchanged. The authenticated
       wallet-session gate still deliberately rejects.
+- [x] Add the dormant authenticated-wallet proof/state substrate: canonical
+      exact-address/origin/route/mint/chain/document challenge bytes, bounded
+      challenge/session TTLs, Ed25519 re-verification after worker recreation,
+      one-shot activation, revisioned revoke/supersede, and a dedicated
+      trusted-context-only `chrome.storage.session` adapter. Focused unit tests
+      cover replay, cross-instance races, hostile state, write failure and
+      inclusive expiry. It is not installed in background and cannot authorize
+      a provider prompt.
 - [x] Add the undeployed two-document signer scaffold. Secret-bearing document A
       is import-free/provider-free through durable `fragment_redeemed` and then
       replaced by full navigation; document B synchronously scrubs its derived
@@ -75,9 +83,10 @@ the extension is release-ready or deployed.
       remain unreachable while the independent economic and trusted-transport
       gates are false.
 - [ ] Deploy and review the dedicated Desk signer origin with the exact
-      two-document/header policy, establish an authenticated wallet session,
-      and add its pinned raw-sign wallet adapter. Bind that account session and
-      adapter to the existing provider-time hook, then pass browser
+      two-document/header policy, establish the live wallet-confirmation UI and
+      provider-backed account session, add a request-bound provider-time use
+      claim, and add its pinned raw-sign wallet adapter. Bind that account
+      session and adapter to the existing provider-time hook, then pass browser
       visited-history, restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.

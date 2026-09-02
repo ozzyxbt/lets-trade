@@ -83,10 +83,14 @@ Undeployed two-document Desk signer scaffold
               | A: secret, import-free/provider-free -> durable SECRET_HELLO ACK
               | full-document replace
               | B: derived one-time resume bearer -> synchronous scrub -> one RESUME
-              | [no provider, authenticated wallet session, send, or activation]
+              | [no provider, live wallet session, send, or activation]
+
+Dormant proof-of-control session-state core [not installed in background]
+              | canonical address/page/document proof; session-only <= 15 min
+              | pending -> active -> revoked/superseded; no provider-time use claim
 
 Future raw-sign wallet adapter [activation blocker]
-              | provider-time outer hook present; authenticated wallet session absent
+              | provider-time outer hook present; live session/use claim absent
               +-----------------------------------------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
@@ -160,6 +164,15 @@ case; it is not browser-wallet, devnet, deployment, audit, or release evidence.
 | B-01 | Malicious note, offer spam, or notification abuse                                |   Medium | Text limits, rate limits, reporting/moderation policy, opt-in notifications                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Abuse/rate/notification tests                                                     | Product + API              | Required, unverified                                                                                                                                        |
 | B-02 | Advisory price manipulates ranking or appears guaranteed                         |   Medium | Trusted-source metadata/freshness; missing value as `—`; estimates disclosure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Ranking/freshness/copy tests                                                      | Product + API              | Required, unverified                                                                                                                                        |
 | B-03 | Branding implies marketplace affiliation or physical services                    |   Medium | Mandatory non-affiliation and no-custody copy; review gate                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | UX/content review                                                                 | Product + Legal            | Required, unverified                                                                                                                                        |
+
+For E-07, the dormant wallet-session core adds bounded public proof material:
+the canonical challenge transcript, wallet signature and exact route/mint/
+document bindings. Active proof state is limited to 15 minutes in its own
+`TRUSTED_CONTEXTS` `chrome.storage.session` namespace so a recreated MV3 worker
+can re-verify it. It is never copied to `storage.local`/`sync`, logs, telemetry,
+DOM, URLs or remote services; persistence errors discard raw causes. Revoked or
+superseded tombstones drop proof bytes, and browser/extension restart clears
+session storage. This is local state hygiene, not wallet-provider provenance.
 
 ### Native-local evidence scope
 
@@ -249,9 +262,11 @@ plus the pre-prompt, post-prompt, and pre-send checks specified by
 [ADR A12](adr/A12-trusted-wallet-transport.md). The current dormant
 provider-time `PROMPT_STARTED` path now serializes and re-authorizes the exact
 outer marketplace tab/document, route/domain, reviewed action and finalized
-state, then proves the claimed clean resume document is active and visible. It
-still has no authenticated wallet session, deployed signer origin/provider, or
-real-wallet E2E. Both immutable activation flags must remain literal `false`
+state, then proves the claimed clean resume document is active and visible. A
+dormant local state core can re-verify a bounded proof of key control, but it is
+not installed and has no request-bound provider-time use claim. There is still
+no live provider-established wallet session, deployed signer origin/provider,
+or real-wallet E2E. Both immutable activation flags must remain literal `false`
 until those remaining controls exist and pass a fresh review.
 
 ### Chain projection
@@ -340,7 +355,12 @@ Native-local P0 candidate (narrow harness scope only):
       exact live outer workflow/document, route/domain/action/finalized state,
       inclusive TTL, and active-visible clean resume document before durable
       ACK.
-- [ ] The deployed signer origin, authenticated wallet session, raw-sign
+- [x] The uninstalled wallet-session state core canonicalizes and re-verifies a
+      short-lived exact account/page/document proof in trusted-context-only
+      session storage, with replay, revoke, supersede, hostile-state and worker-
+      recreation tests. It has no provider-time use authority.
+- [ ] The deployed signer origin, live provider-established wallet session,
+      request-bound provider-time use claim, raw-sign
       adapter, visited-history/browser-restart/crash/session-restore/BFCache
       evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
       Activation is forbidden until this passes.
