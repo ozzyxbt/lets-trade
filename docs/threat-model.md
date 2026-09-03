@@ -87,10 +87,11 @@ Undeployed two-document Desk signer scaffold
 
 Dormant proof-of-control session-state core [not installed in background]
               | canonical address/page/document proof; session-only <= 15 min
-              | pending -> active -> revoked/superseded; no provider-time use claim
+              | pending -> active -> use_claimed; one exact economic request
+              | irreversible/burn-on-ambiguity; raw claim/capability secrets omitted
 
 Future raw-sign wallet adapter [activation blocker]
-              | provider-time outer hook present; live session/use claim absent
+              | provider-time outer hook present; live session/claim cross-check absent
               +-----------------------------------------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
@@ -169,10 +170,15 @@ For E-07, the dormant wallet-session core adds bounded public proof material:
 the canonical challenge transcript, wallet signature and exact route/mint/
 document bindings. Active proof state is limited to 15 minutes in its own
 `TRUSTED_CONTEXTS` `chrome.storage.session` namespace so a recreated MV3 worker
-can re-verify it. It is never copied to `storage.local`/`sync`, logs, telemetry,
-DOM, URLs or remote services; persistence errors discard raw causes. Revoked or
-superseded tombstones drop proof bytes, and browser/extension restart clears
-session storage. This is local state hygiene, not wallet-provider provenance.
+can re-verify it. A one-shot provider-use record may retain exact nonsecret
+request/document correlation and SHA-256 digests of the raw capability and
+claim, never either raw secret. Claim persistence is irreversible: replay,
+revocation, replacement and ambiguous post-commit retry cannot restore usable
+authority before logical expiry. The proof and claim are never copied to
+`storage.local`/`sync`, logs, telemetry, DOM, URLs or remote services;
+persistence errors discard raw causes. Revoked or superseded tombstones drop
+proof bytes, and browser/extension restart clears session storage. This is
+local state hygiene and request consumption, not wallet-provider provenance.
 
 ### Native-local evidence scope
 
@@ -263,10 +269,11 @@ plus the pre-prompt, post-prompt, and pre-send checks specified by
 provider-time `PROMPT_STARTED` path now serializes and re-authorizes the exact
 outer marketplace tab/document, route/domain, reviewed action and finalized
 state, then proves the claimed clean resume document is active and visible. A
-dormant local state core can re-verify a bounded proof of key control, but it is
-not installed and has no request-bound provider-time use claim. There is still
-no live provider-established wallet session, deployed signer origin/provider,
-or real-wallet E2E. Both immutable activation flags must remain literal `false`
+dormant local state core can re-verify a bounded proof of key control and burn
+it into one exact request-bound use claim, but it is not installed or connected
+to the hook's live transport capability. There is still no live
+provider-established wallet session, deployed signer origin/provider, or
+real-wallet E2E. Both immutable activation flags must remain literal `false`
 until those remaining controls exist and pass a fresh review.
 
 ### Chain projection
@@ -358,11 +365,13 @@ Native-local P0 candidate (narrow harness scope only):
 - [x] The uninstalled wallet-session state core canonicalizes and re-verifies a
       short-lived exact account/page/document proof in trusted-context-only
       session storage, with replay, revoke, supersede, hostile-state and worker-
-      recreation tests. It has no provider-time use authority.
+      recreation tests. It also irreversibly persists one exact request-bound
+      provider-use claim with adversarial race, expiry, clock and ambiguous-
+      write coverage. The isolated claim has no provider-time use authority.
 - [ ] The deployed signer origin, live provider-established wallet session,
-      request-bound provider-time use claim, raw-sign
-      adapter, visited-history/browser-restart/crash/session-restore/BFCache
-      evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
+      live transport-capability cross-check for the dormant request-bound claim,
+      raw-sign adapter, visited-history/browser-restart/crash/session-restore/
+      BFCache evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
       Activation is forbidden until this passes.
 
 Before any devnet demo is represented as complete:

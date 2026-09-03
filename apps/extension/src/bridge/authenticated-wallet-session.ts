@@ -1,21 +1,34 @@
-import { bytesToBase64, bytesToHex, sha256 } from '@desk/domain';
+import { bytesToBase64, bytesToHex, sha256, SolanaAddressSchema } from '@desk/domain';
+import {
+  MAX_TRUSTED_SIGNER_REQUEST_TTL_MS,
+  TRUSTED_SIGNER_PATH,
+  TrustedSignerCapabilitySchema,
+  TrustedSignerContextSchema,
+  TrustedSignerDocumentIdentitySchema,
+  validateTrustedSignerRequest,
+  type TrustedSignerDocumentIdentity,
+  type TrustedSignerRequest,
+} from '@desk/wallet-transport';
 import { z } from 'zod';
 
 import {
   sameWalletContextBinding,
   verifyWalletConfirmationProof,
   walletConfirmationChallengeFromTranscript,
+  WalletContextBindingSchema,
   WalletConfirmationTranscriptSchema,
   type WalletConfirmationTranscript,
   type WalletContextBinding,
 } from './wallet-session';
 import {
+  AuthenticatedDocumentBindingSchema,
   sameAuthenticatedDocument,
   type AuthenticatedDocumentBinding,
 } from './authenticated-document';
 
 const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const DigestSchema = z.string().regex(/^[0-9a-f]{64}$/u);
+const DocumentIdSchema = z.string().min(1).max(256);
 const PersistenceEntriesSchema = z.array(
   z.object({ key: z.string(), value: z.unknown() }).strict(),
 );
@@ -44,6 +57,14 @@ const PendingRecordSchema = z
   })
   .strict();
 
+const WalletSessionProofSchema = z
+  .object({
+    address: z.string().min(1).max(64),
+    signedMessageBase64: z.string().min(4).max(16_384),
+    signatureBase64: z.string().min(4).max(128),
+  })
+  .strict();
+
 const ActiveRecordSchema = z
   .object({
     version: z.literal(1),
@@ -52,13 +73,7 @@ const ActiveRecordSchema = z
     transcript: WalletConfirmationTranscriptSchema,
     challengeDigestHex: DigestSchema,
     activatedAtMs: NonnegativeSafeIntegerSchema,
-    proof: z
-      .object({
-        address: z.string().min(1).max(64),
-        signedMessageBase64: z.string().min(4).max(16_384),
-        signatureBase64: z.string().min(4).max(128),
-      })
-      .strict(),
+    proof: WalletSessionProofSchema,
   })
   .strict()
   .superRefine((record, context) => {
@@ -77,6 +92,118 @@ const ActiveRecordSchema = z
         code: z.ZodIssueCode.custom,
         path: ['proof', 'address'],
         message: 'Wallet session proof address differs from its transcript',
+      });
+    }
+  });
+
+const ProviderPromptUseClaimSchema = z
+  .object({
+    requestId: z.string().uuid(),
+    requestDigestHex: DigestSchema,
+    operation: z.enum(['signMessage', 'signTransaction']),
+    reviewAction: z.enum([
+      'offer',
+      'api_intent',
+      'alt_lifecycle',
+      'create_prep',
+      'cancel',
+      'atomic_fill',
+    ]),
+    payloadDigestHex: DigestSchema,
+    requestIssuedAtMs: NonnegativeSafeIntegerSchema,
+    requestExpiresAtMs: NonnegativeSafeIntegerSchema,
+    requestContext: TrustedSignerContextSchema,
+    capabilityDigestHex: DigestSchema,
+    claimIdDigestHex: DigestSchema,
+    signerDocument: TrustedSignerDocumentIdentitySchema,
+    claimedAtMs: NonnegativeSafeIntegerSchema,
+    claimDigestHex: DigestSchema,
+  })
+  .strict()
+  .superRefine((claim, context) => {
+    const actionMatchesOperation =
+      (claim.operation === 'signMessage' &&
+        (claim.reviewAction === 'offer' || claim.reviewAction === 'api_intent')) ||
+      (claim.operation === 'signTransaction' &&
+        (claim.reviewAction === 'alt_lifecycle' ||
+          claim.reviewAction === 'create_prep' ||
+          claim.reviewAction === 'cancel' ||
+          claim.reviewAction === 'atomic_fill'));
+    if (!actionMatchesOperation) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['reviewAction'],
+        message: 'Wallet session use review action differs from its operation',
+      });
+    }
+    if (
+      claim.requestExpiresAtMs <= claim.requestIssuedAtMs ||
+      claim.requestExpiresAtMs - claim.requestIssuedAtMs > MAX_TRUSTED_SIGNER_REQUEST_TTL_MS
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['requestExpiresAtMs'],
+        message: 'Wallet session use request has an invalid short-lived validity window',
+      });
+    }
+  });
+
+const UseClaimedRecordSchema = z
+  .object({
+    version: z.literal(1),
+    revision: z.literal(2),
+    phase: z.literal('use_claimed'),
+    previousRevision: z.literal(1),
+    previousPhase: z.literal('active'),
+    transcript: WalletConfirmationTranscriptSchema,
+    challengeDigestHex: DigestSchema,
+    activatedAtMs: NonnegativeSafeIntegerSchema,
+    proof: WalletSessionProofSchema,
+    useClaim: ProviderPromptUseClaimSchema,
+  })
+  .strict()
+  .superRefine((record, context) => {
+    const { transcript, useClaim } = record;
+    if (
+      record.activatedAtMs < transcript.issuedAtMs ||
+      record.activatedAtMs >= transcript.expiresAtMs ||
+      useClaim.requestIssuedAtMs < record.activatedAtMs ||
+      useClaim.claimedAtMs < useClaim.requestIssuedAtMs ||
+      useClaim.claimedAtMs >= useClaim.requestExpiresAtMs ||
+      useClaim.claimedAtMs >= transcript.sessionExpiresAtMs
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['useClaim', 'claimedAtMs'],
+        message: 'Wallet session use claim history is impossible',
+      });
+    }
+    if (record.proof.address !== transcript.expectedAddress) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['proof', 'address'],
+        message: 'Wallet session proof address differs from its transcript',
+      });
+    }
+    if (
+      useClaim.requestContext.extensionId !== transcript.extensionId ||
+      useClaim.requestContext.signerOrigin !== transcript.signerOrigin ||
+      useClaim.requestContext.signerPath !== TRUSTED_SIGNER_PATH ||
+      useClaim.requestContext.marketplaceOrigin !== transcript.binding.origin ||
+      useClaim.requestContext.marketplaceRouteKey !== transcript.binding.routeKey ||
+      useClaim.requestContext.marketplaceDocumentId !==
+        transcript.authenticatedDocument.documentId ||
+      useClaim.requestContext.targetMint !== transcript.binding.targetMint ||
+      useClaim.requestContext.chain !== transcript.binding.chain ||
+      useClaim.signerDocument.origin !== transcript.signerOrigin ||
+      useClaim.signerDocument.tabId === transcript.binding.tabId ||
+      useClaim.signerDocument.documentId === transcript.authenticatedDocument.documentId ||
+      useClaim.signerDocument.documentId === transcript.sidePanelDocumentId
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['useClaim', 'requestContext'],
+        message: 'Wallet session use claim differs from its authenticated document context',
       });
     }
   });
@@ -187,6 +314,7 @@ const SupersededRecordSchema = z
 export const AuthenticatedWalletSessionRecordSchema = z.union([
   PendingRecordSchema,
   ActiveRecordSchema,
+  UseClaimedRecordSchema,
   RevokedRecordSchema,
   SupersededRecordSchema,
 ]);
@@ -201,6 +329,10 @@ export type PendingAuthenticatedWalletSessionRecord = Extract<
 export type ActiveAuthenticatedWalletSessionRecord = Extract<
   AuthenticatedWalletSessionRecord,
   { phase: 'active' }
+>;
+export type UseClaimedAuthenticatedWalletSessionRecord = Extract<
+  AuthenticatedWalletSessionRecord,
+  { phase: 'use_claimed' }
 >;
 
 export interface AuthenticatedWalletSessionPersistence {
@@ -239,6 +371,12 @@ export type AuthenticatedWalletSessionConfig = Readonly<{
   signerOrigin: string;
 }>;
 
+export type AuthenticatedWalletSessionCoordinatorOptions = Readonly<{
+  createConfirmationId?: () => string;
+  createNonceBase64?: () => string;
+  now?: () => number;
+}>;
+
 export type IssueAuthenticatedWalletSessionInput = Readonly<{
   expectedAddress: string;
   binding: WalletContextBinding;
@@ -268,28 +406,40 @@ export type RequireActiveWalletSessionPrelaunchInput = Readonly<{
   nowMs: number;
 }>;
 
+export type ClaimProviderPromptUseInput = Readonly<{
+  confirmationId: string;
+  expectedAddress: string;
+  binding: WalletContextBinding;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+  sidePanelDocumentId: string;
+  request: TrustedSignerRequest;
+  claimId: string;
+  signerDocument: TrustedSignerDocumentIdentity;
+  nowMs: number;
+}>;
+
 export type RevokeAuthenticatedWalletSessionInput = Readonly<{
   confirmationId: string;
   reason: AuthenticatedWalletSessionRevocationReason;
   nowMs: number;
 }>;
 
-const AUTHORITY_QUEUES = new Map<string, Promise<void>>();
+let AUTHORITY_QUEUE: Promise<void> = Promise.resolve();
 
-async function serialized<T>(authorityKey: string, task: () => Promise<T>): Promise<T> {
-  const previous = AUTHORITY_QUEUES.get(authorityKey) ?? Promise.resolve();
+async function serialized<T>(task: () => Promise<T>): Promise<T> {
+  const previous = AUTHORITY_QUEUE;
   let release = (): void => undefined;
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
   const tail = previous.catch(() => undefined).then(() => current);
-  AUTHORITY_QUEUES.set(authorityKey, tail);
+  AUTHORITY_QUEUE = tail;
   await previous.catch(() => undefined);
   try {
     return await task();
   } finally {
     release();
-    if (AUTHORITY_QUEUES.get(authorityKey) === tail) AUTHORITY_QUEUES.delete(authorityKey);
+    if (AUTHORITY_QUEUE === tail) AUTHORITY_QUEUE = Promise.resolve();
   }
 }
 
@@ -301,9 +451,68 @@ function parseNow(nowMs: number): number {
   return parsed.data;
 }
 
+type ProviderPromptUseClaim = z.infer<typeof ProviderPromptUseClaimSchema>;
+type ProviderPromptUseClaimWithoutDigest = Omit<ProviderPromptUseClaim, 'claimDigestHex'>;
+
 async function challengeDigestHex(transcript: WalletConfirmationTranscript): Promise<string> {
   const challenge = walletConfirmationChallengeFromTranscript(transcript);
   return bytesToHex(await sha256(challenge.message));
+}
+
+async function secretDigestHex(secret: string): Promise<string> {
+  return bytesToHex(await sha256(new TextEncoder().encode(secret)));
+}
+
+async function providerPromptUseClaimDigestHex(input: {
+  confirmationId: string;
+  challengeDigestHex: string;
+  activatedAtMs: number;
+  useClaim: ProviderPromptUseClaimWithoutDigest;
+}): Promise<string> {
+  const { useClaim } = input;
+  const canonical = JSON.stringify({
+    protocol: 'desk-wallet-session-provider-use',
+    version: 1,
+    confirmationId: input.confirmationId,
+    sessionRevision: 2,
+    previousRevision: 1,
+    previousPhase: 'active',
+    challengeDigestHex: input.challengeDigestHex,
+    activatedAtMs: input.activatedAtMs,
+    requestId: useClaim.requestId,
+    requestDigestHex: useClaim.requestDigestHex,
+    operation: useClaim.operation,
+    reviewAction: useClaim.reviewAction,
+    payloadDigestHex: useClaim.payloadDigestHex,
+    requestIssuedAtMs: useClaim.requestIssuedAtMs,
+    requestExpiresAtMs: useClaim.requestExpiresAtMs,
+    requestContext: {
+      extensionId: useClaim.requestContext.extensionId,
+      signerOrigin: useClaim.requestContext.signerOrigin,
+      signerPath: useClaim.requestContext.signerPath,
+      marketplaceOrigin: useClaim.requestContext.marketplaceOrigin,
+      marketplaceRouteKey: useClaim.requestContext.marketplaceRouteKey,
+      marketplaceDocumentId: useClaim.requestContext.marketplaceDocumentId,
+      targetMint: useClaim.requestContext.targetMint,
+      chain: useClaim.requestContext.chain,
+    },
+    capabilityDigestHex: useClaim.capabilityDigestHex,
+    claimIdDigestHex: useClaim.claimIdDigestHex,
+    signerDocument: {
+      origin: useClaim.signerDocument.origin,
+      pathname: useClaim.signerDocument.pathname,
+      tabId: useClaim.signerDocument.tabId,
+      documentId: useClaim.signerDocument.documentId,
+      frameId: useClaim.signerDocument.frameId,
+      documentLifecycle: useClaim.signerDocument.documentLifecycle,
+    },
+    claimedAtMs: useClaim.claimedAtMs,
+  });
+  return bytesToHex(
+    await sha256(
+      new TextEncoder().encode(`Desk authenticated wallet provider use claim\n${canonical}`),
+    ),
+  );
 }
 
 function recordExpiry(record: AuthenticatedWalletSessionRecord): number {
@@ -312,10 +521,15 @@ function recordExpiry(record: AuthenticatedWalletSessionRecord): number {
     : record.transcript.sessionExpiresAtMs;
 }
 
-function isLiveRecord(
+type ScopeOccupyingAuthenticatedWalletSessionRecord =
+  | PendingAuthenticatedWalletSessionRecord
+  | ActiveAuthenticatedWalletSessionRecord
+  | UseClaimedAuthenticatedWalletSessionRecord;
+
+function isScopeOccupyingRecord(
   record: AuthenticatedWalletSessionRecord,
-): record is PendingAuthenticatedWalletSessionRecord | ActiveAuthenticatedWalletSessionRecord {
-  return record.phase === 'pending' || record.phase === 'active';
+): record is ScopeOccupyingAuthenticatedWalletSessionRecord {
+  return record.phase === 'pending' || record.phase === 'active' || record.phase === 'use_claimed';
 }
 
 function sameMarketplaceDocumentScope(
@@ -389,7 +603,7 @@ export async function validateAuthenticatedWalletSessionRecord(
   if (digest !== record.challengeDigestHex) {
     throw new AuthenticatedWalletSessionError('Wallet session challenge digest changed');
   }
-  if (record.phase === 'active') {
+  if (record.phase === 'active' || record.phase === 'use_claimed') {
     if (nowMs < record.activatedAtMs) {
       throw new AuthenticatedWalletSessionClockError('Wallet session activation is in the future');
     }
@@ -400,6 +614,25 @@ export async function validateAuthenticatedWalletSessionRecord(
       result: record.proof,
       nowMs: record.activatedAtMs,
     });
+  }
+  if (record.phase === 'use_claimed') {
+    if (nowMs < record.useClaim.claimedAtMs) {
+      throw new AuthenticatedWalletSessionClockError('Wallet session use claim is in the future');
+    }
+    const { claimDigestHex, ...useClaimWithoutDigest } = record.useClaim;
+    const digest = await providerPromptUseClaimDigestHex({
+      confirmationId: record.transcript.confirmationId,
+      challengeDigestHex: record.challengeDigestHex,
+      activatedAtMs: record.activatedAtMs,
+      useClaim: useClaimWithoutDigest,
+    });
+    if (digest !== claimDigestHex) {
+      throw new AuthenticatedWalletSessionError('Wallet session provider use claim digest changed');
+    }
+    // This record intentionally keeps no capability secret or complete request.
+    // A future provider-time authorizer must also match the requestId and
+    // requestDigestHex correlation, secret digests, and exact signer document
+    // against the live trusted-signer capability record.
   }
   if (record.phase === 'revoked' && nowMs < record.revokedAtMs) {
     throw new AuthenticatedWalletSessionClockError('Wallet session revocation is in the future');
@@ -413,62 +646,77 @@ export async function validateAuthenticatedWalletSessionRecord(
 /**
  * Dormant, provider-free state for a proof-of-control wallet session.
  *
- * This coordinator intentionally exposes no provider invocation and no prompt
- * authorization claim. `requireActivePrelaunch` is a snapshot only; a future
- * provider-time integration must add a serialized, request-bound use claim so
- * revocation cannot race a wallet prompt.
+ * This coordinator intentionally exposes no provider invocation. A provider
+ * prompt use can be claimed exactly once and is persisted before return, but a
+ * future provider-time integration must still cross-check the corresponding
+ * trusted-signer capability record before treating that claim as authority.
+ * `requireActivePrelaunch` remains a non-authorizing snapshot only.
  */
 export class AuthenticatedWalletSessionCoordinator {
   readonly #persistence: AuthenticatedWalletSessionPersistence;
   readonly #config: AuthenticatedWalletSessionConfig;
-  readonly #authorityKey: string;
   readonly #createConfirmationId: () => string;
   readonly #createNonceBase64: () => string;
+  readonly #now: () => number;
 
   constructor(
     persistence: AuthenticatedWalletSessionPersistence,
     config: AuthenticatedWalletSessionConfig,
-    randomness: Readonly<{
-      createConfirmationId?: () => string;
-      createNonceBase64?: () => string;
-    }> = {},
+    options: AuthenticatedWalletSessionCoordinatorOptions = {},
   ) {
     this.#persistence = persistence;
     this.#config = config;
-    this.#authorityKey = `${config.extensionId}\n${config.signerOrigin}`;
-    this.#createConfirmationId = randomness.createConfirmationId ?? (() => crypto.randomUUID());
+    this.#createConfirmationId = options.createConfirmationId ?? (() => crypto.randomUUID());
     this.#createNonceBase64 =
-      randomness.createNonceBase64 ??
+      options.createNonceBase64 ??
       (() => {
         const bytes = crypto.getRandomValues(new Uint8Array(32));
         return bytesToBase64(bytes);
       });
+    this.#now = options.now ?? (() => Date.now());
   }
 
-  async #currentRecords(nowMs: number): Promise<AuthenticatedWalletSessionRecord[]> {
+  async #currentRecords(nowMs: number): Promise<{
+    records: AuthenticatedWalletSessionRecord[];
+    occupiedConfirmationIds: Set<string>;
+  }> {
     const parsedEntries = PersistenceEntriesSchema.safeParse(await this.#persistence.list());
     if (!parsedEntries.success) {
       throw new AuthenticatedWalletSessionError('Wallet session storage listing is malformed');
     }
     const entries = parsedEntries.data;
     const records: AuthenticatedWalletSessionRecord[] = [];
+    const occupiedConfirmationIds = new Set<string>();
     let removedInvalid = false;
     for (const entry of entries) {
       try {
         const confirmationId = AuthenticatedWalletSessionIdSchema.parse(entry.key);
-        const record = await validateAuthenticatedWalletSessionRecord(entry.value, {
-          ...this.#config,
-          nowMs,
-        });
-        if (record.transcript.confirmationId !== confirmationId) {
+        const structurallyValidRecord = AuthenticatedWalletSessionRecordSchema.parse(entry.value);
+        if (structurallyValidRecord.transcript.confirmationId !== confirmationId) {
           throw new AuthenticatedWalletSessionError(
             'Wallet session storage key differs from its transcript',
           );
         }
+        if (
+          structurallyValidRecord.transcript.extensionId !== this.#config.extensionId ||
+          structurallyValidRecord.transcript.signerOrigin !== this.#config.signerOrigin
+        ) {
+          // The physical storage namespace is shared by all configured signer
+          // authorities. A strict, key-matching foreign record is retained for
+          // its owner to validate/purge, but still reserves its UUID so issue()
+          // can never overwrite it.
+          occupiedConfirmationIds.add(confirmationId);
+          continue;
+        }
+        const record = await validateAuthenticatedWalletSessionRecord(structurallyValidRecord, {
+          ...this.#config,
+          nowMs,
+        });
         if (nowMs >= recordExpiry(record)) {
           await this.#persistence.remove(entry.key);
           continue;
         }
+        occupiedConfirmationIds.add(confirmationId);
         records.push(record);
       } catch (error) {
         if (error instanceof AuthenticatedWalletSessionClockError) throw error;
@@ -481,17 +729,17 @@ export class AuthenticatedWalletSessionCoordinator {
         'Wallet session storage contained malformed proof state and was purged',
       );
     }
-    return records;
+    return { records, occupiedConfirmationIds };
   }
 
   async issue(
     input: IssueAuthenticatedWalletSessionInput,
   ): Promise<PendingAuthenticatedWalletSessionRecord> {
-    return serialized(this.#authorityKey, async () => {
+    return serialized(async () => {
       const nowMs = parseNow(input.issuedAtMs);
-      const records = await this.#currentRecords(nowMs);
+      const { records, occupiedConfirmationIds } = await this.#currentRecords(nowMs);
       const confirmationId = AuthenticatedWalletSessionIdSchema.parse(this.#createConfirmationId());
-      if (records.some((record) => record.transcript.confirmationId === confirmationId)) {
+      if (occupiedConfirmationIds.has(confirmationId)) {
         throw new AuthenticatedWalletSessionError('Wallet session identifier already exists');
       }
       const challenge = walletConfirmationChallengeFromTranscript({
@@ -511,7 +759,7 @@ export class AuthenticatedWalletSessionCoordinator {
         nonceBase64: this.#createNonceBase64(),
       });
       const sameScope = records
-        .filter(isLiveRecord)
+        .filter(isScopeOccupyingRecord)
         .filter((record) => sameMarketplaceDocumentScope(record.transcript, challenge.transcript));
       if (sameScope.length > 1) {
         throw new AuthenticatedWalletSessionError(
@@ -520,6 +768,11 @@ export class AuthenticatedWalletSessionCoordinator {
       }
       const current = sameScope[0];
       if (current !== undefined) {
+        if (current.phase === 'use_claimed') {
+          throw new AuthenticatedWalletSessionError(
+            'A wallet session provider use already occupies this marketplace document',
+          );
+        }
         await this.#persistence.write(
           current.transcript.confirmationId,
           supersededRecord(current, confirmationId, nowMs),
@@ -540,7 +793,7 @@ export class AuthenticatedWalletSessionCoordinator {
   async activate(
     input: ActivateAuthenticatedWalletSessionInput,
   ): Promise<ActiveAuthenticatedWalletSessionRecord> {
-    return serialized(this.#authorityKey, async () => {
+    return serialized(async () => {
       const nowMs = parseNow(input.nowMs);
       const confirmationId = AuthenticatedWalletSessionIdSchema.parse(input.confirmationId);
       const raw = await this.#persistence.read(confirmationId);
@@ -561,10 +814,10 @@ export class AuthenticatedWalletSessionCoordinator {
           'Wallet session confirmation came from a different side-panel document',
         );
       }
-      const records = await this.#currentRecords(nowMs);
+      const { records } = await this.#currentRecords(nowMs);
       const liveSameScope = records.filter(
         (record) =>
-          isLiveRecord(record) &&
+          isScopeOccupyingRecord(record) &&
           sameMarketplaceDocumentScope(record.transcript, current.transcript),
       );
       if (
@@ -604,12 +857,12 @@ export class AuthenticatedWalletSessionCoordinator {
   async requireActivePrelaunch(
     input: RequireActiveWalletSessionPrelaunchInput,
   ): Promise<AuthenticatedWalletSessionPrelaunchSnapshot> {
-    return serialized(this.#authorityKey, async () => {
+    return serialized(async () => {
       const nowMs = parseNow(input.nowMs);
-      const records = await this.#currentRecords(nowMs);
+      const { records } = await this.#currentRecords(nowMs);
       const scoped = records.filter(
         (record) =>
-          isLiveRecord(record) &&
+          isScopeOccupyingRecord(record) &&
           record.transcript.binding.tabId === input.binding.tabId &&
           sameAuthenticatedDocument(
             record.transcript.authenticatedDocument,
@@ -650,10 +903,197 @@ export class AuthenticatedWalletSessionCoordinator {
     });
   }
 
+  /**
+   * Irreversibly consumes an active proof for one exact economic signer
+   * request. Persistence completes before this returns. The returned record is
+   * not, by itself, permission to invoke a provider: the provider-time boundary
+   * must additionally match its request correlation to the live transport
+   * capability record.
+   */
+  async claimProviderPromptUse(
+    input: ClaimProviderPromptUseInput,
+  ): Promise<UseClaimedAuthenticatedWalletSessionRecord> {
+    return serialized(async () => {
+      const nowMs = parseNow(input.nowMs);
+      const confirmationId = AuthenticatedWalletSessionIdSchema.parse(input.confirmationId);
+      const expectedAddress = SolanaAddressSchema.parse(input.expectedAddress);
+      const binding = WalletContextBindingSchema.parse(input.binding);
+      const authenticatedDocument = AuthenticatedDocumentBindingSchema.parse(
+        input.authenticatedDocument,
+      );
+      const sidePanelDocumentId = DocumentIdSchema.parse(input.sidePanelDocumentId);
+      const claimId = TrustedSignerCapabilitySchema.parse(input.claimId);
+      const signerDocument = TrustedSignerDocumentIdentitySchema.parse(input.signerDocument);
+      const request = await validateTrustedSignerRequest(input.request, {
+        nowMs,
+        signerOrigin: this.#config.signerOrigin,
+        extensionId: this.#config.extensionId,
+        allowDevelopmentLoopback: true,
+      });
+      if (request.body.operation === 'connect') {
+        throw new AuthenticatedWalletSessionError(
+          'Wallet discovery cannot consume an authenticated wallet session',
+        );
+      }
+      const reviewAction = request.body.reviewAction;
+      if (reviewAction === 'wallet_confirmation') {
+        throw new AuthenticatedWalletSessionError(
+          'Wallet confirmation cannot consume or renew its own authenticated session',
+        );
+      }
+
+      const raw = await this.#persistence.read(confirmationId);
+      if (raw === null) {
+        throw new AuthenticatedWalletSessionError('Wallet session is unavailable for provider use');
+      }
+      const current = await validateAuthenticatedWalletSessionRecord(raw, {
+        ...this.#config,
+        nowMs,
+      });
+      if (current.transcript.confirmationId !== confirmationId || current.phase !== 'active') {
+        throw new AuthenticatedWalletSessionError(
+          'Wallet session provider use was already claimed or is unavailable',
+        );
+      }
+
+      const { records } = await this.#currentRecords(nowMs);
+      const scoped = records.filter(
+        (record) =>
+          isScopeOccupyingRecord(record) &&
+          sameMarketplaceDocumentScope(record.transcript, current.transcript),
+      );
+      if (
+        scoped.length !== 1 ||
+        scoped[0]?.phase !== 'active' ||
+        scoped[0].transcript.confirmationId !== confirmationId
+      ) {
+        throw new AuthenticatedWalletSessionError(
+          'Wallet session is not the unique active proof for this marketplace document',
+        );
+      }
+
+      const transcript = current.transcript;
+      const requestContext = request.body.context;
+      if (
+        transcript.expectedAddress !== expectedAddress ||
+        transcript.sidePanelDocumentId !== sidePanelDocumentId ||
+        !sameWalletContextBinding(transcript.binding, binding) ||
+        !sameAuthenticatedDocument(transcript.authenticatedDocument, authenticatedDocument) ||
+        request.body.expectedAddress !== expectedAddress ||
+        requestContext.extensionId !== transcript.extensionId ||
+        requestContext.signerOrigin !== transcript.signerOrigin ||
+        requestContext.signerPath !== TRUSTED_SIGNER_PATH ||
+        requestContext.marketplaceOrigin !== transcript.binding.origin ||
+        requestContext.marketplaceRouteKey !== transcript.binding.routeKey ||
+        requestContext.marketplaceDocumentId !== transcript.authenticatedDocument.documentId ||
+        requestContext.targetMint !== transcript.binding.targetMint ||
+        requestContext.chain !== transcript.binding.chain ||
+        signerDocument.origin !== transcript.signerOrigin ||
+        signerDocument.tabId === transcript.binding.tabId ||
+        signerDocument.documentId === transcript.authenticatedDocument.documentId ||
+        signerDocument.documentId === transcript.sidePanelDocumentId
+      ) {
+        throw new AuthenticatedWalletSessionError(
+          'Provider use request differs from the exact authenticated wallet session',
+        );
+      }
+      if (
+        request.body.issuedAtMs < current.activatedAtMs ||
+        nowMs < request.body.issuedAtMs ||
+        nowMs >= request.body.expiresAtMs ||
+        nowMs >= transcript.sessionExpiresAtMs
+      ) {
+        throw new AuthenticatedWalletSessionError(
+          'Provider use request is outside the authenticated session validity window',
+        );
+      }
+
+      const [capabilityDigestHex, claimIdDigestHex] = await Promise.all([
+        secretDigestHex(request.body.capability),
+        secretDigestHex(claimId),
+      ]);
+      const claimedAtMs = parseNow(this.#now());
+      if (claimedAtMs < nowMs) {
+        throw new AuthenticatedWalletSessionClockError(
+          'Wallet session provider use clock moved backwards before persistence',
+        );
+      }
+      if (claimedAtMs >= request.body.expiresAtMs || claimedAtMs >= transcript.sessionExpiresAtMs) {
+        throw new AuthenticatedWalletSessionError(
+          'Provider use expired before its durable claim could be constructed',
+        );
+      }
+      const useClaimWithoutDigest = {
+        requestId: request.body.requestId,
+        requestDigestHex: request.requestDigestHex,
+        operation: request.body.operation,
+        reviewAction,
+        payloadDigestHex: request.body.payloadDigestHex,
+        requestIssuedAtMs: request.body.issuedAtMs,
+        requestExpiresAtMs: request.body.expiresAtMs,
+        requestContext,
+        capabilityDigestHex,
+        claimIdDigestHex,
+        signerDocument,
+        claimedAtMs,
+      } satisfies ProviderPromptUseClaimWithoutDigest;
+      const claimDigestHex = await providerPromptUseClaimDigestHex({
+        confirmationId,
+        challengeDigestHex: current.challengeDigestHex,
+        activatedAtMs: current.activatedAtMs,
+        useClaim: useClaimWithoutDigest,
+      });
+      const next = UseClaimedRecordSchema.parse({
+        version: 1,
+        revision: 2,
+        phase: 'use_claimed',
+        previousRevision: 1,
+        previousPhase: 'active',
+        transcript,
+        challengeDigestHex: current.challengeDigestHex,
+        activatedAtMs: current.activatedAtMs,
+        proof: current.proof,
+        useClaim: { ...useClaimWithoutDigest, claimDigestHex },
+      });
+      const immediatelyBeforeWriteMs = parseNow(this.#now());
+      if (immediatelyBeforeWriteMs < claimedAtMs) {
+        throw new AuthenticatedWalletSessionClockError(
+          'Wallet session provider use clock moved backwards before persistence',
+        );
+      }
+      if (
+        immediatelyBeforeWriteMs >= request.body.expiresAtMs ||
+        immediatelyBeforeWriteMs >= transcript.sessionExpiresAtMs
+      ) {
+        throw new AuthenticatedWalletSessionError(
+          'Provider use expired before its durable claim could be persisted',
+        );
+      }
+      await this.#persistence.write(confirmationId, next);
+      const immediatelyAfterWriteMs = parseNow(this.#now());
+      if (immediatelyAfterWriteMs < immediatelyBeforeWriteMs) {
+        throw new AuthenticatedWalletSessionClockError(
+          'Wallet session provider use clock moved backwards during persistence',
+        );
+      }
+      if (
+        immediatelyAfterWriteMs >= request.body.expiresAtMs ||
+        immediatelyAfterWriteMs >= transcript.sessionExpiresAtMs
+      ) {
+        // The irreversible record deliberately remains burned. Rolling it back
+        // after an expired or ambiguous write could authorize a second prompt.
+        throw new AuthenticatedWalletSessionError(
+          'Provider use expired while its durable claim was being persisted',
+        );
+      }
+      return next;
+    });
+  }
+
   async revoke(
     input: RevokeAuthenticatedWalletSessionInput,
   ): Promise<AuthenticatedWalletSessionRecord> {
-    return serialized(this.#authorityKey, async () => {
+    return serialized(async () => {
       const nowMs = parseNow(input.nowMs);
       const confirmationId = AuthenticatedWalletSessionIdSchema.parse(input.confirmationId);
       const raw = await this.#persistence.read(confirmationId);
@@ -673,7 +1113,12 @@ export class AuthenticatedWalletSessionCoordinator {
         await this.#persistence.remove(confirmationId);
         throw new AuthenticatedWalletSessionError('Wallet session expired before revocation');
       }
-      if (!isLiveRecord(current)) return current;
+      if (current.phase === 'use_claimed') {
+        throw new AuthenticatedWalletSessionError(
+          'Wallet session provider use is irreversible and cannot be revoked',
+        );
+      }
+      if (!isScopeOccupyingRecord(current)) return current;
       const next = revokedRecord(current, input.reason, nowMs);
       await this.#persistence.write(confirmationId, next);
       return next;
@@ -681,7 +1126,7 @@ export class AuthenticatedWalletSessionCoordinator {
   }
 
   async purgeMalformedOrExpired(nowMsInput: number): Promise<void> {
-    await serialized(this.#authorityKey, async () => {
+    await serialized(async () => {
       const nowMs = parseNow(nowMsInput);
       const parsedEntries = PersistenceEntriesSchema.safeParse(await this.#persistence.list());
       if (!parsedEntries.success) {
@@ -691,14 +1136,22 @@ export class AuthenticatedWalletSessionCoordinator {
       for (const entry of entries) {
         try {
           const confirmationId = AuthenticatedWalletSessionIdSchema.parse(entry.key);
-          const record = await validateAuthenticatedWalletSessionRecord(entry.value, {
+          const structurallyValidRecord = AuthenticatedWalletSessionRecordSchema.parse(entry.value);
+          if (structurallyValidRecord.transcript.confirmationId !== confirmationId) {
+            await this.#persistence.remove(entry.key);
+            continue;
+          }
+          if (
+            structurallyValidRecord.transcript.extensionId !== this.#config.extensionId ||
+            structurallyValidRecord.transcript.signerOrigin !== this.#config.signerOrigin
+          ) {
+            continue;
+          }
+          const record = await validateAuthenticatedWalletSessionRecord(structurallyValidRecord, {
             ...this.#config,
             nowMs,
           });
-          if (
-            record.transcript.confirmationId !== confirmationId ||
-            nowMs >= recordExpiry(record)
-          ) {
+          if (nowMs >= recordExpiry(record)) {
             await this.#persistence.remove(entry.key);
           }
         } catch (error) {
