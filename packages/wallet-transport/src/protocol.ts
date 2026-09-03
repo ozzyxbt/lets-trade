@@ -482,6 +482,7 @@ export const TrustedSignerPromptStartedSchema = z
   .object({
     ...ClaimedExternalCommonShape,
     type: z.literal('TRUSTED_SIGNER_PROMPT_STARTED'),
+    expectedRevision: z.literal(2),
   })
   .strict();
 
@@ -571,6 +572,7 @@ const TrustedSignerClaimedResponseObjectSchema = z
   .object({
     ...ExternalClaimedCommonShape,
     type: z.literal('TRUSTED_SIGNER_CLAIMED'),
+    revision: z.literal(2),
   })
   .strict();
 
@@ -593,10 +595,40 @@ const ExternalTransitionAckCommonShape = {
   requestDigestHex: DigestSchema,
 } as const;
 
+export const TrustedSignerPromptAuthorizationReceiptSchema = z
+  .object({
+    promptStartedAtMs: NonnegativeSafeIntegerSchema,
+    authorizedAtMs: NonnegativeSafeIntegerSchema,
+    providerExpiresAtMs: PositiveSafeIntegerSchema,
+  })
+  .strict()
+  .superRefine((receipt, context) => {
+    if (receipt.promptStartedAtMs > receipt.authorizedAtMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['authorizedAtMs'],
+        message: 'Prompt authorization cannot predate the durable prompt start',
+      });
+    }
+    if (receipt.authorizedAtMs >= receipt.providerExpiresAtMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['providerExpiresAtMs'],
+        message: 'Prompt authorization must precede provider expiry',
+      });
+    }
+  });
+
+export type TrustedSignerPromptAuthorizationReceipt = z.infer<
+  typeof TrustedSignerPromptAuthorizationReceiptSchema
+>;
+
 export const TrustedSignerPromptStartedAckSchema = z
   .object({
     ...ExternalTransitionAckCommonShape,
     type: z.literal('TRUSTED_SIGNER_PROMPT_STARTED_ACK'),
+    revision: z.literal(3),
+    receipt: TrustedSignerPromptAuthorizationReceiptSchema,
   })
   .strict();
 

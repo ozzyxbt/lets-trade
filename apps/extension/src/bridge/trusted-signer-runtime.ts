@@ -20,7 +20,8 @@ import {
   type TrustedSignerExternalMessage,
   type TrustedSignerExternalResponse,
   type TrustedSignerCommitPromptStarted,
-  type TrustedSignerPromptStartAcknowledgement,
+  type TrustedSignerPromptAuthorizationReceipt,
+  type TrustedSignerPromptStartedResult,
   type TrustedSignerRequest,
 } from '@desk/wallet-transport';
 import { z } from 'zod';
@@ -71,7 +72,7 @@ export type TrustedSignerPromptStartedAuthorizer = (input: {
   expectedSignerTabId: number;
   nowMs: number;
   commitPromptStarted: TrustedSignerCommitPromptStarted;
-}) => TrustedSignerPromptStartAcknowledgement | Promise<TrustedSignerPromptStartAcknowledgement>;
+}) => TrustedSignerPromptAuthorizationReceipt | Promise<TrustedSignerPromptAuthorizationReceipt>;
 
 type CoordinatorIssueInput = Parameters<TrustedSignerCapabilityCoordinator['issue']>[0];
 export type TrustedSignerRuntimeIssueInput = Omit<
@@ -208,8 +209,15 @@ function fragmentRedeemedResponse(
   });
 }
 
-function promptStartedAck(record: TrustedSignerCapabilityRecord): TrustedSignerExternalResponse {
+function promptStartedAck(result: TrustedSignerPromptStartedResult): TrustedSignerExternalResponse {
+  const { record, receipt } = result;
   if (record.phase !== 'prompt_started') {
+    throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
+  }
+  if (
+    receipt.promptStartedAtMs !== record.promptStartedAtMs ||
+    receipt.providerExpiresAtMs > record.request.body.expiresAtMs
+  ) {
     throw new TrustedSignerRoutingError('TRANSITION_REJECTED');
   }
   return TrustedSignerPromptStartedAckSchema.parse({
@@ -222,6 +230,7 @@ function promptStartedAck(record: TrustedSignerCapabilityRecord): TrustedSignerE
     requestDigestHex: record.request.requestDigestHex,
     claimId: record.claimId,
     revision: record.revision,
+    receipt,
   });
 }
 
@@ -691,7 +700,7 @@ export class TrustedSignerRuntime {
   ): Promise<TrustedSignerExternalResponse> {
     const record = await this.#requiredRecord(message.capability);
     const signerDocument = this.#normalizeSender(record, sender);
-    const next = await this.#coordinator.markPromptStarted({
+    const result = await this.#coordinator.markPromptStarted({
       capability: message.capability,
       claimId: message.claimId,
       requestId: message.requestId,
@@ -702,7 +711,7 @@ export class TrustedSignerRuntime {
     // Duplicate PROMPT_STARTED messages are deliberately rejected by the
     // coordinator. Returning another ACK could authorize a second provider
     // prompt after response loss or worker restart.
-    return promptStartedAck(next);
+    return promptStartedAck(result);
   }
 
   async #handleComplete(

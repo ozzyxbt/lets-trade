@@ -1,8 +1,8 @@
 # A12: Require a trusted wallet transport outside marketplace page world
 
-- Status: Accepted; dormant workflow/session correlation implemented, blocks economic activation
+- Status: Accepted; dormant workflow/session and signer pre-provider gates implemented, blocks economic activation
 - Date: 2026-08-27
-- Last updated: 2026-09-03
+- Last updated: 2026-09-04
 
 ## Context
 
@@ -76,7 +76,12 @@ origin, reviewed wallet adapter, and real-wallet evidence.
 The candidate desktop design uses a dedicated Desk HTTPS origin and Chrome
 external messaging. It does not use `window.postMessage`, a marketplace content
 script bridge, an externally reachable extension page, or a transaction in a
-URL.
+URL. The existing `/extension-wallet/v1/` paths and wire protocol version remain
+`v1`; the revisions below are state-transition revisions, not a protocol-version
+change. Because the transport is still undeployed and dormant, the stricter
+message shapes replace the prior schema in lockstep; this is not a
+backward-compatible mixed-peer rollout. Any future deployed transition must be
+atomic or increment the wire version.
 
 1. A build may name one exact `WXT_PUBLIC_TRUSTED_SIGNER_ORIGIN`. A blank value,
    including every default package, omits `externally_connectable` entirely. A
@@ -120,14 +125,18 @@ URL.
    reserved tab, a different exact top-level document, and the sole
    valid `fragment_redeemed` record with that digest. The atomic
    `fragment_redeemed` to `claimed` transition consumes the bearer once, returns
-   the capability and complete bound request in memory, and rejects every
-   later resume replay, including replay by the same document. Chromium may
+   the capability and complete bound request in memory as revision 2, and
+   rejects every later resume replay, including replay by the same document. Chromium may
    retain the resume-bearing launch URL in the second document's immutable
    sender and Navigation Timing snapshots, so provider activation is forbidden
    until the claim response is validated. Provider-time browser proof uses
    `webNavigation` to require the exact current URL to be the clean resume path.
 5. The signer must receive an acknowledged, revisioned `prompt_started`
-   transition before invoking a wallet. After that transition, reload, worker
+   transition before invoking a wallet. The request carries
+   `expectedRevision: 2`; only the exact correlated revision-3 ACK is accepted.
+   Its strict authorization receipt must satisfy
+   `promptStartedAtMs <= authorizedAtMs < providerExpiresAtMs`. After that
+   transition, reload, worker
    restart, response loss, timeout, or any duplicate message can never produce
    another prompt. A completion must echo the capability, claim, request ID, and
    full request digest from the same signer document. Its strict parsed result
@@ -240,6 +249,29 @@ its prompt claim instead of exposing a crash-strandable empty record. The hook
 still cannot authenticate a live wallet account because no confirmation creation
 path or provider adapter exists, and both activation flags remain false.
 
+The signer client now has the matching dormant local gate. Before dynamic import,
+the import-free resume bootstrap installs lifecycle guards and passes a frozen
+exact-`Document` guard to the client. Before its first asynchronous
+`TRUSTED_SIGNER_RESUME`, the client binds that guard into an identity-only
+witness. Prompt dispatch, ACK receipt, and immediate pre-provider entry require
+that same top-level, opener-free, visible, focused document and a monotonic local
+clock chain within both request and receipt deadlines; blur, hide, freeze,
+pagehide, and BFCache restoration invalidate the witness, including while the
+application chunk loads. A one-shot latch burns the prompt attempt before
+dispatch. A valid ACK mints only an opaque RAM authority backed by a
+module-private `WeakMap`, and the permit is burned before final checks and
+synchronous callback entry. The main/UI does not request this authority, so the
+path remains unreachable.
+
+The generic helper guarantees only that callback entry occurs in the same
+JavaScript stack after the final check; it cannot prove that an arbitrary
+callback immediately calls the intended provider method. Before activation it
+must be replaced by, or internally bound to, a pinned concrete adapter with no
+`await`, `.then`, import, provider discovery, storage, network operation, or user
+callback between the final check and provider invocation. An AST-level policy
+test and real-wallet E2E must enforce that invariant. No provider, SDK, signing,
+or deployment is added by this gate.
+
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:
 Chrome clears session storage on browser restart, extension reload/update, or
@@ -295,9 +327,12 @@ authority.
   remains the active visible top-level tab on both sides of the capability
   commit. Activation still requires binding this hook to the future
   authenticated wallet-account session and deployed adapter;
-- require that future signer client to validate the exact ACK correlation,
-  current clean document, and request/session deadline when the ACK arrives and
-  again immediately before any provider call;
+- retain the implemented signer-side exact revision/correlation/receipt,
+  same-document/lifecycle, and request/provider-deadline checks at prompt
+  dispatch, ACK receipt, and immediate pre-provider entry; replace or bind the
+  generic synchronous callback helper to the pinned concrete provider method,
+  with no asynchronous/import/discovery/storage/network/user-callback gap, and
+  enforce that invariant with an AST test and real-wallet E2E;
 - retain the two-document bootstrap boundary: the first secret-bearing document
   must remain import-free and provider-free, redemption must be durably
   acknowledged before cross-document replacement, the second document must

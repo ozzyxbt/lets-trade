@@ -154,3 +154,48 @@ test('redeems in the secret document and resumes once from a scrubbed resume doc
 
   await page.close();
 });
+
+test('rejects lifecycle loss while the resume application chunk is still loading', async ({
+  browserContext,
+  controlPage,
+  extensionId,
+  signerServer,
+}) => {
+  const before = await senderObservation(controlPage);
+  const page = await browserContext.newPage();
+  let releaseMainChunk!: () => void;
+  let signalMainChunkRequested!: () => void;
+  const mainChunkGate = new Promise<void>((resolve) => {
+    releaseMainChunk = resolve;
+  });
+  const mainChunkRequested = new Promise<void>((resolve) => {
+    signalMainChunkRequested = resolve;
+  });
+  await page.route('**/assets/main-*.js', async (route) => {
+    signalMainChunkRequested();
+    await mainChunkGate;
+    await route.continue();
+  });
+
+  const resumeDigestHex = sha256Utf8(CAPABILITY);
+  const navigation = page.goto(
+    `${signerServer.origin}${TRUSTED_SIGNER_RESUME_PATH}#extension=${extensionId}&resume=${resumeDigestHex}`,
+  );
+  try {
+    await mainChunkRequested;
+    await page.evaluate(() => {
+      globalThis.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    });
+  } finally {
+    releaseMainChunk();
+  }
+  await navigation;
+
+  await expect(page).toHaveURL(`${signerServer.origin}${TRUSTED_SIGNER_RESUME_PATH}`);
+  await expect(page.locator('html')).toHaveAttribute('data-signer-state', 'unavailable');
+  await expect(page.locator('#desk-signer-status')).toContainText('unavailable');
+  await expect
+    .poll(async () => (await senderObservation(controlPage)).resumeCount)
+    .toBe(before.resumeCount);
+  await page.close();
+});

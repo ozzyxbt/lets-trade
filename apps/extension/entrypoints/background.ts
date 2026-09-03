@@ -1406,6 +1406,7 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
   let claimedSessionExpiresAtMs: number | null = null;
   let finalBrowserAuthorizedAtMs: number | null = null;
   let capabilityPromptStartedAtMs: number | null = null;
+  let providerExpiresAtMs: number | null = null;
   let capabilityPromptStartedCommitted = false;
   let browserAuthorizationChecks = 0;
 
@@ -1523,9 +1524,10 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
         'Authenticated wallet prompt correlation is invalid.',
       );
     }
+    const exactProviderExpiresAtMs = Math.min(input.request.body.expiresAtMs, sessionExpiresAtMs);
     const committed = await input.commitPromptStarted({
       notBeforeMs,
-      expiresAtMs: Math.min(input.request.body.expiresAtMs, sessionExpiresAtMs),
+      expiresAtMs: exactProviderExpiresAtMs,
     });
     if (
       committed.phase !== 'prompt_started' ||
@@ -1545,6 +1547,7 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
       );
     }
     capabilityPromptStartedAtMs = committed.promptStartedAtMs;
+    providerExpiresAtMs = exactProviderExpiresAtMs;
     capabilityPromptStartedCommitted = true;
   };
 
@@ -1591,6 +1594,7 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
     !capabilityPromptStartedCommitted ||
     capabilityPromptStartedAtMs === null ||
     finalBrowserAuthorizedAtMs === null ||
+    providerExpiresAtMs === null ||
     browserAuthorizationChecks !== 2
   ) {
     throw new WalletBoundaryError(
@@ -1599,9 +1603,11 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
     );
   }
   return {
-    // Carry the second, post-commit browser/session proof into the
-    // coordinator's final ACK clock gate so rollback cannot hide elapsed time.
-    acknowledgementNotBeforeMs: finalBrowserAuthorizedAtMs,
+    promptStartedAtMs: capabilityPromptStartedAtMs,
+    // Carry the second, post-commit browser/session proof and exact provider
+    // expiry into the coordinator's final ACK gate.
+    authorizedAtMs: finalBrowserAuthorizedAtMs,
+    providerExpiresAtMs,
   };
 };
 

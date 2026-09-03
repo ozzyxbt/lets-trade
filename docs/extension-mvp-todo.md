@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-09-03. A checked item means the
+Status: current working-tree checkpoint, 2026-09-04. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -123,13 +123,29 @@ the extension is release-ready or deployed.
       Reviewed workflows now reach wallet authority only through the configured
       trusted-signer launch/recovery protocol, and the wallet-transport policy
       exports no callable provider operation.
+- [x] Add the dormant signer-side strict ACK and pre-provider gate without
+      changing the `/extension-wallet/v1/` paths or `v1` wire version. The
+      signer accepts only `CLAIMED` revision 2, sends one `PROMPT_STARTED` with
+      `expectedRevision: 2`, and accepts only the exact correlated revision-3
+      ACK whose receipt satisfies
+      `promptStartedAtMs <= authorizedAtMs < providerExpiresAtMs`. A clean
+      import-free bootstrap guard starts before dynamic import, then binds a
+      same-document/top-level/no-opener/visible/focused witness before RESUME;
+      lifecycle loss, including during chunk loading, permanently invalidates
+      it. Local clocks stay monotonic through prompt send, ACK, and immediate
+      pre-provider checks; the prompt attempt is latched once, and its opaque
+      `WeakMap`-backed RAM permit is burned before synchronous callback entry.
+      The main/UI does not request this permit, and no provider/SDK/signing path
+      was added.
 - [ ] Deploy and review the dedicated Desk signer origin with the exact
       two-document/header policy, establish the live wallet-confirmation UI and
       provider-backed account session, and add its pinned raw-sign wallet
-      adapter. The signer must validate exact ACK
-      correlation, the clean current document, and both deadlines on ACK receipt
-      and immediately before the provider call. Then pass browser
-      visited-history, restart/crash/session-restore/BFCache and the remaining
+      adapter. Replace or internally bind the generic callback helper to that
+      concrete adapter so no `await`, `.then`, import, provider discovery,
+      storage, network operation, or user callback can occur between the final
+      check and actual provider method; enforce this with an AST policy test and
+      real-wallet E2E. Then pass browser visited-history,
+      restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,
