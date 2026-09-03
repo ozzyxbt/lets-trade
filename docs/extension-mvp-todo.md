@@ -76,9 +76,14 @@ the extension is release-ready or deployed.
       documents and request/session expiry. Raw capability and claim secrets are
       not persisted. Focused tests cover duplicate and cross-instance replay,
       claim/revoke/supersede races, hostile state, clock rollback, exact expiry,
-      ambiguous writes and worker recreation. The claim is not wired to the
-      provider-time hook and is not authority without the matching live
-      transport capability.
+      ambiguous writes and worker recreation.
+- [x] Add the dormant provider-free prompt-correlation seam. The runtime projects
+      the raw claim ID only from its validated claimed-to-prompt-started snapshot,
+      and a separate helper atomically burns one exact revision-1 prelaunch
+      session snapshot into the existing request-bound use claim. It performs no
+      provider call and is not installed in background. A durable claim remains
+      non-authorizing until the outer workflow checks, final browser proof, and
+      transport capability CAS also succeed.
 - [x] Add the undeployed two-document signer scaffold. Secret-bearing document A
       is import-free/provider-free through durable `fragment_redeemed` and then
       replaced by full navigation; document B synchronously scrubs its derived
@@ -93,10 +98,10 @@ the extension is release-ready or deployed.
       gates are false.
 - [ ] Deploy and review the dedicated Desk signer origin with the exact
       two-document/header policy, establish the live wallet-confirmation UI and
-      provider-backed account session, wire the dormant request-bound use claim
-      to an exact live transport-capability check, and add its pinned raw-sign
-      wallet adapter. Bind that account session and adapter to the existing
-      provider-time hook, then pass browser
+      provider-backed account session, persist an exact nonsecret prelaunch
+      session reference in each outer workflow, install the dormant correlation
+      helper at the existing provider-time hook, and add its pinned raw-sign
+      wallet adapter. Then pass browser
       visited-history, restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.

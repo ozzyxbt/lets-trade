@@ -118,10 +118,15 @@ expiry, and keeps its 15-minute-maximum record in a dedicated
 `TRUSTED_CONTEXTS` storage namespace. A claimed record continues to occupy its
 document scope and cannot be revoked or replaced before expiry. This core is
 not installed in the background and exposes no runtime command or provider.
-Its prelaunch snapshot remains non-authorizing, and the durable claim is not
-provider authority without an exact live trusted-signer capability
-cross-check, so the unconditional wallet-session gates below must continue to
-reject.
+Its prelaunch snapshot remains non-authorizing. A provider-free correlation
+helper can now consume that exact revision-1 snapshot using the request, raw
+claim ID, signer document, reserved signer tab, and transition time projected
+from the runtime's validated claimed-to-prompt-started capability snapshot. It
+delegates directly to the atomic durable claim and never reads or invokes a
+provider. The helper is deliberately not installed in background, and even its
+successful receipt is not authority until the outer workflow, browser proof,
+and exact transport CAS all succeed, so the unconditional wallet-session gates
+below must continue to reject.
 
 This integration remains unusable for economic signing. The runtime now blocks
 `PROMPT_STARTED` on a serialized provider-time authorizer that reconstructs the
@@ -131,11 +136,11 @@ the exact claimed resume document is the active visible top-level tab at the
 clean `/extension-wallet/v1/resume/` URL. Configured builds add `webNavigation`
 only for this browser-owned document proof; blank builds do not. The hook is
 still dormant: the local scaffold is not deployed, and there is no production
-signer domain, live provider-established wallet session, runtime wiring from
-the dormant use-claim core to the live transport capability, wallet adapter,
-or provider invocation. The wallet-session assertion deliberately rejects. No adapter may
-call a provider, and neither immutable flag may change, until those remaining
-controls and real Chrome/Brave wallet E2E exist.
+signer domain, live provider-established wallet session, restart-safe outer
+workflow reference to an exact prelaunch session, installed correlation helper,
+wallet adapter, or provider invocation. The wallet-session assertion deliberately
+rejects. No adapter may call a provider, and neither immutable flag may change,
+until those remaining controls and real Chrome/Brave wallet E2E exist.
 
 ## Required replacement before enablement
 

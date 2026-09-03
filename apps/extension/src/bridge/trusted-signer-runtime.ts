@@ -61,6 +61,7 @@ export interface InstallTrustedSignerRuntimeInput {
 
 export type TrustedSignerPromptStartedAuthorizer = (input: {
   request: TrustedSignerRequest;
+  claimId: string;
   signerDocument: TrustedSignerDocumentIdentity;
   expectedSignerTabId: number;
   nowMs: number;
@@ -281,6 +282,7 @@ export class TrustedSignerRuntime {
         authorizePromptStart: async ({ next }) => {
           await input.authorizePromptStarted({
             request: next.request,
+            claimId: next.claimId,
             signerDocument: next.signerDocument,
             expectedSignerTabId: next.expectedSignerTabId,
             nowMs: next.promptStartedAtMs,
