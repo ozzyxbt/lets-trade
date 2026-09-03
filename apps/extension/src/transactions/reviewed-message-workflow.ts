@@ -16,9 +16,18 @@ import {
   type AuthenticatedDocumentBinding,
 } from '../bridge/authenticated-document';
 import {
+  AuthenticatedWalletSessionReferenceSchema,
+  authenticatedWalletSessionReferenceFromSnapshot,
+  authenticatedWalletSessionSnapshotFromReference,
+} from '../bridge/authenticated-wallet-session-reference';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../bridge/authenticated-wallet-session';
+import {
   markTrustedSignerCancelledPendingAck,
   markTrustedSignerConsumedPendingAck,
+  TrustedSignerLaunchAuthorizationReceiptSchema,
+  TrustedSignerLaunchBoundsSchema,
   TrustedSignerOuterCorrelationSchema,
+  TrustedSignerPersistenceReceiptSchema,
   type CancelledPendingAckTrustedSignerOuterCorrelation,
   type ConsumedPendingAckTrustedSignerOuterCorrelation,
   type TrustedSignerCancellation,
@@ -27,6 +36,7 @@ import {
 } from '../bridge/trusted-signer-handoff';
 import { TrustedSignerTerminalOutcomeUnavailableError } from '../bridge/trusted-signer-runtime';
 import { assertWalletMessageSignatureAuthentic } from '../bridge/transaction-integrity';
+import { WalletContextBindingSchema, type WalletContextBinding } from '../bridge/wallet-session';
 import { WorkflowSerialExecutor } from './workflow-execution';
 import {
   assertTrustedSignerRequestMatchesWorkflow,
@@ -34,9 +44,9 @@ import {
   type TrustedSignerWorkflowExpectation,
 } from './trusted-signer-workflow';
 
-export const REVIEWED_MESSAGE_WORKFLOW_VERSION = 3 as const;
+export const REVIEWED_MESSAGE_WORKFLOW_VERSION = 4 as const;
 export const MAX_REVIEWED_MESSAGE_WORKFLOW_TTL_MS = 24 * 60 * 60_000;
-const STORAGE_PREFIX = 'desk:reviewed-message:v3:';
+const STORAGE_PREFIX = 'desk:reviewed-message:v4:';
 const STORAGE_FAMILY_PREFIX = 'desk:reviewed-message:';
 
 export type ReviewedMessageSigningCommand =
@@ -71,6 +81,7 @@ const PromptClaimSchema = z
     phase: z.literal('prelaunch'),
     requestId: z.string().uuid(),
     requestedAtMs: NonnegativeSafeIntegerSchema,
+    walletSession: AuthenticatedWalletSessionReferenceSchema,
   })
   .strict();
 const CompletionSchema = z
@@ -157,6 +168,7 @@ type ReviewedMessageTrustedSignerCommonInput = Readonly<{
 
 export type LaunchReviewedMessageTrustedSignerInput = ReviewedMessageTrustedSignerCommonInput &
   Readonly<{
+    walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
     /** Re-authenticate the exact active reviewed document immediately before navigation. */
     assertLaunchContext: (authenticatedDocument: AuthenticatedDocumentBinding) => Promise<void>;
   }>;
@@ -181,6 +193,7 @@ export type ReviewedMessageTrustedSignerPromptStartContext = Readonly<{
   command: ReviewedMessageSigningCommand;
   authenticatedDocument: AuthenticatedDocumentBinding;
   validated: ValidatedReviewedMessage;
+  walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
   expectedSignerTabId: number;
 }>;
 
@@ -188,14 +201,20 @@ export type AuthorizeReviewedMessageTrustedSignerPromptStartInput = Readonly<{
   requestId: string;
   requestDigestHex: string;
   request: unknown;
+  /** Runtime clock captured for this exact PROMPT_STARTED attempt. */
+  providerTimeMs: number;
   /** Re-check live protocol, linked workflow, signer ownership, and page state. */
   assertCurrentWorkflowContext: (
     context: ReviewedMessageTrustedSignerPromptStartContext,
   ) => Promise<void>;
-  /** Must be the final browser/session proof; no await follows this callback. */
+  /** Irreversibly claim the exact persisted wallet session before browser authorization. */
+  claimWalletSessionUse: (context: ReviewedMessageTrustedSignerPromptStartContext) => Promise<void>;
+  /** Browser/session proof run immediately before and after the capability commit. */
   assertFinalBrowserContext: (
     context: ReviewedMessageTrustedSignerPromptStartContext,
   ) => Promise<void>;
+  /** Irreversibly commits the capability burn under the outer workflow lock. */
+  commitPromptStarted: () => Promise<void>;
 }>;
 
 export interface ReviewedMessageWorkflowStorage {
@@ -218,6 +237,18 @@ export class ReviewedMessageWorkflowError extends Error {
 function parseCommand(raw: unknown): ReviewedMessageSigningCommand {
   const offer = ReviewedOfferSigningCommandSchema.safeParse(raw);
   return offer.success ? offer.data : ReviewedApiIntentSigningCommandSchema.parse(raw);
+}
+
+function reviewedMessageWalletContextBinding(
+  command: ReviewedMessageSigningCommand,
+): WalletContextBinding {
+  return WalletContextBindingSchema.parse({
+    tabId: command.tabId,
+    origin: command.origin,
+    routeKey: command.routeKey,
+    targetMint: command.targetMint,
+    chain: command.chain,
+  });
 }
 
 function stableJson(value: unknown): string {
@@ -268,15 +299,28 @@ async function promptClaimBindingDigest(
   claim: ReviewedMessagePromptClaim,
 ): Promise<string> {
   return digestUtf8(
-    stableJson(['desk:reviewed-message-prompt-claim:v1', workflowBindingDigest, claim]),
+    stableJson(['desk:reviewed-message-prompt-claim:v2', workflowBindingDigest, claim]),
   );
 }
 
 export function createReviewedMessagePromptPrelaunchClaim(input: {
+  record: ReviewedMessageWorkflowRecord;
   requestId: string;
   requestedAtMs: number;
+  walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
 }): ReviewedMessagePromptClaim {
-  return PromptClaimSchema.parse({ phase: 'prelaunch', ...input });
+  return PromptClaimSchema.parse({
+    phase: 'prelaunch',
+    requestId: input.requestId,
+    requestedAtMs: input.requestedAtMs,
+    walletSession: authenticatedWalletSessionReferenceFromSnapshot({
+      session: input.walletSession,
+      expectedAddress: input.record.expectedAddress,
+      binding: reviewedMessageWalletContextBinding(input.record.command),
+      authenticatedDocument: input.record.authenticatedDocument,
+      nowMs: input.requestedAtMs,
+    }),
+  });
 }
 
 export async function bindReviewedMessageTrustedSignerHandoff(input: {
@@ -341,7 +385,9 @@ export async function parseReviewedMessageWorkflowRecord(
     (record.promptClaim && record.completion) ||
     (record.promptClaim !== null &&
       (record.promptClaim.requestedAtMs < record.createdAtMs ||
-        record.promptClaim.requestedAtMs > record.updatedAtMs))
+        record.promptClaim.requestedAtMs < record.promptClaim.walletSession.prelaunchVerifiedAtMs ||
+        record.promptClaim.requestedAtMs > record.updatedAtMs ||
+        record.promptClaim.requestedAtMs >= record.promptClaim.walletSession.sessionExpiresAtMs))
   ) {
     throw new ReviewedMessageWorkflowError(
       'MESSAGE_WORKFLOW_TAMPERED',
@@ -405,7 +451,12 @@ export async function parseReviewedMessageWorkflowRecord(
     } else if (
       record.promptClaim === null ||
       record.promptClaim.requestId !== handoff.requestId ||
+      handoff.issuedAtMs < record.promptClaim.walletSession.prelaunchVerifiedAtMs ||
       handoff.issuedAtMs < record.promptClaim.requestedAtMs ||
+      handoff.issuedAtMs >= record.promptClaim.walletSession.sessionExpiresAtMs ||
+      handoff.expiresAtMs > record.promptClaim.walletSession.sessionExpiresAtMs ||
+      (handoff.phase === 'launch_attempted' &&
+        handoff.launchAttemptedAtMs >= record.promptClaim.walletSession.sessionExpiresAtMs) ||
       record.completion !== null
     ) {
       throw new ReviewedMessageWorkflowError(
@@ -490,26 +541,27 @@ export async function createReviewedMessageWorkflowRecord(input: {
   return parseReviewedMessageWorkflowRecord(record, nowMs);
 }
 
-type LegacyReviewedMessagePromptClaim = Readonly<{
-  requestId: string;
-  requestedAtMs: number;
-}>;
-
 export async function updateReviewedMessageWorkflowRecord(
   current: ReviewedMessageWorkflowRecord,
   changes: Partial<Pick<ReviewedMessageWorkflowRecord, 'completion'>> & {
-    promptClaim?: ReviewedMessagePromptClaim | LegacyReviewedMessagePromptClaim | null;
+    promptClaim?: ReviewedMessagePromptClaim | null;
     trustedSignerHandoff?: TrustedSignerOuterCorrelation | null;
   },
   nowMs: number,
 ): Promise<ReviewedMessageWorkflowRecord> {
+  if (!Number.isSafeInteger(nowMs) || nowMs < current.updatedAtMs) {
+    throw new ReviewedMessageWorkflowError(
+      'MESSAGE_WORKFLOW_CHANGED',
+      'Reviewed message workflow clock moved backwards before update.',
+    );
+  }
   const { promptClaim, trustedSignerHandoff, ...otherChanges } = changes;
   const normalizedPromptClaim =
     promptClaim === undefined
       ? current.promptClaim
       : promptClaim === null
         ? null
-        : PromptClaimSchema.parse({ phase: 'prelaunch', ...promptClaim });
+        : PromptClaimSchema.parse(promptClaim);
   const normalizedPromptClaimBindingDigest =
     normalizedPromptClaim === null
       ? null
@@ -626,11 +678,22 @@ export class ReviewedMessageWorkflowStore {
     return `${STORAGE_PREFIX}${SigningIdSchema.parse(signingId)}`;
   }
 
+  #assertCanonicalStorageKey(key: string, record: ReviewedMessageWorkflowRecord): void {
+    if (key !== this.#key(record.signingId)) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_TAMPERED',
+        'Reviewed message storage key differs from its embedded signing ID.',
+      );
+    }
+  }
+
   async get(signingId: string): Promise<ReviewedMessageWorkflowRecord | null> {
     const key = this.#key(signingId);
     const values = await this.#storage.get(key);
     if (!(key in values)) return null;
-    return parseReviewedMessageWorkflowRecord(values[key], this.#now());
+    const record = await parseReviewedMessageWorkflowRecord(values[key], this.#now());
+    this.#assertCanonicalStorageKey(key, record);
+    return record;
   }
 
   /** Provider-time lookup with no request-id-only or digest-only fallback. */
@@ -654,7 +717,7 @@ export class ReviewedMessageWorkflowStore {
       let record: ReviewedMessageWorkflowRecord;
       try {
         record = await parseReviewedMessageWorkflowRecord(raw, this.#now());
-        if (key !== this.#key(record.signingId)) throw new Error('Aliased workflow storage key');
+        this.#assertCanonicalStorageKey(key, record);
       } catch {
         throw new ReviewedMessageWorkflowError(
           'MESSAGE_WORKFLOW_CHANGED',
@@ -708,6 +771,35 @@ export class ReviewedMessageWorkflowStore {
       throw new ReviewedMessageWorkflowError(
         'MESSAGE_WORKFLOW_CHANGED',
         'Reviewed message workflow creation must start without side-effect state.',
+      );
+    }
+    await this.#storage.set({ [this.#key(record.signingId)]: parsed });
+  }
+
+  /**
+   * First-write form used by trusted-signer launch. The deterministic workflow
+   * ID is never persisted in an empty prompt-eligible state: absence becomes a
+   * fully digest-bound prelaunch claim in one storage write.
+   */
+  async createPromptClaimed(record: ReviewedMessageWorkflowRecord): Promise<void> {
+    if ((await this.get(record.signingId)) !== null) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_COLLISION',
+        'Reviewed message workflow already exists.',
+      );
+    }
+    const parsed = await parseReviewedMessageWorkflowRecord(record, this.#now());
+    if (
+      parsed.revision !== 1 ||
+      parsed.promptClaim === null ||
+      parsed.promptClaimBindingDigest === null ||
+      parsed.trustedSignerHandoff !== null ||
+      parsed.trustedSignerHandoffBindingDigest !== null ||
+      parsed.completion !== null
+    ) {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_CHANGED',
+        'Claimed reviewed message workflow creation has invalid side-effect state.',
       );
     }
     await this.#storage.set({ [this.#key(record.signingId)]: parsed });
@@ -839,6 +931,7 @@ export class ReviewedMessageWorkflowStore {
       if (!key.startsWith(STORAGE_PREFIX)) continue;
       try {
         const record = await parseReviewedMessageWorkflowRecord(raw, this.#now());
+        this.#assertCanonicalStorageKey(key, record);
         const terminalReceipt =
           record.trustedSignerHandoff?.phase === 'consumed_pending_ack' ||
           record.trustedSignerHandoff?.phase === 'cancelled_pending_ack';
@@ -874,13 +967,14 @@ export class ReviewedMessageWorkflowStore {
       if (!key.startsWith(STORAGE_FAMILY_PREFIX)) continue;
       if (!key.startsWith(STORAGE_PREFIX)) {
         // Obsolete exact-family records may retain messages, signatures, or
-        // old signer claims and cannot enter the v3 nonsecret handoff model.
+        // old signer claims and cannot enter the v4 nonsecret handoff model.
         await this.#storage.remove(key);
         removed += 1;
         continue;
       }
       try {
-        await parseReviewedMessageWorkflowRecord(raw, this.#now());
+        const record = await parseReviewedMessageWorkflowRecord(raw, this.#now());
+        this.#assertCanonicalStorageKey(key, record);
       } catch {
         await this.#storage.remove(key);
         removed += 1;
@@ -1003,18 +1097,20 @@ export class ReviewedMessageSigningCoordinator {
 
   async #loadOrCreateTrustedSignerWorkflow(
     input: ReviewedMessageTrustedSignerCommonInput,
-  ): Promise<ReviewedMessageWorkflowRecord> {
-    let record = await this.#store.get(input.signingId);
+    requestedAtMs: number,
+  ): Promise<Readonly<{ record: ReviewedMessageWorkflowRecord; isNew: boolean }>> {
+    const record = await this.#store.get(input.signingId);
     if (record === null) {
-      record = await createReviewedMessageWorkflowRecord({
-        ...input,
-        nowMs: this.#now(),
-      });
-      await this.#store.create(record);
-      return record;
+      return {
+        record: await createReviewedMessageWorkflowRecord({
+          ...input,
+          nowMs: requestedAtMs,
+        }),
+        isNew: true,
+      };
     }
     await this.#assertExactTrustedSignerInput(record, input);
-    return record;
+    return { record, isNew: false };
   }
 
   /**
@@ -1042,11 +1138,23 @@ export class ReviewedMessageSigningCoordinator {
         );
       }
       const correlation = current.trustedSignerHandoff;
+      const promptClaim = current.promptClaim;
       const integration = this.#requireTrustedSignerIntegration();
-      if (correlation?.phase !== 'launch_attempted') {
+      if (correlation?.phase !== 'launch_attempted' || promptClaim === null) {
         throw new ReviewedMessageWorkflowError(
           'MESSAGE_WORKFLOW_CHANGED',
           'Trusted signer prompt authorization lacks its exact launched reviewed message.',
+        );
+      }
+      if (
+        !Number.isSafeInteger(input.providerTimeMs) ||
+        input.providerTimeMs < correlation.launchAttemptedAtMs ||
+        input.providerTimeMs >= correlation.expiresAtMs ||
+        input.providerTimeMs >= promptClaim.walletSession.sessionExpiresAtMs
+      ) {
+        throw new ReviewedMessageWorkflowError(
+          'MESSAGE_WORKFLOW_CHANGED',
+          'Trusted signer provider-time clock is outside the exact launched request.',
         );
       }
       await this.#store.assertUnchanged(current);
@@ -1067,17 +1175,32 @@ export class ReviewedMessageSigningCoordinator {
         expectation,
         signerOrigin: integration.signerOrigin,
         extensionId: integration.extensionId,
+        requestExpiresAtMs: promptClaim.walletSession.sessionExpiresAtMs,
         resourceExpiresAtMs: current.expiresAtMs,
       });
-      const context: ReviewedMessageTrustedSignerPromptStartContext = {
+      const walletSession = authenticatedWalletSessionSnapshotFromReference({
+        reference: promptClaim.walletSession,
+        address: current.expectedAddress,
+        binding: reviewedMessageWalletContextBinding(current.command),
+        authenticatedDocument: current.authenticatedDocument,
+      });
+      const context: ReviewedMessageTrustedSignerPromptStartContext = Object.freeze({
         signingId: current.signingId,
         command: current.command,
-        authenticatedDocument: current.authenticatedDocument,
+        authenticatedDocument: walletSession.authenticatedDocument,
         validated,
+        walletSession,
         expectedSignerTabId: correlation.expectedSignerTabId,
-      };
+      });
       await input.assertCurrentWorkflowContext(context);
       await this.#store.assertUnchanged(current);
+      await input.claimWalletSessionUse(context);
+      await this.#store.assertUnchanged(current);
+      await input.assertFinalBrowserContext(context);
+      // Keep the outer record locked until the exact capability CAS, durable
+      // prompt-start write, post-write deadline check, and a fresh browser
+      // proof after persistence have completed.
+      await input.commitPromptStarted();
       await input.assertFinalBrowserContext(context);
     });
   }
@@ -1182,6 +1305,7 @@ export class ReviewedMessageSigningCoordinator {
     authenticatedDocument: AuthenticatedDocumentBinding;
     validated: ValidatedReviewedMessage;
     expiresAtMs: number;
+    walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
     requestSignature: () => Promise<{
       address: string;
       signedMessageBase64: string;
@@ -1225,15 +1349,18 @@ export class ReviewedMessageSigningCoordinator {
           'A prior reviewed message prompt was interrupted. Acknowledge it before retrying.',
         );
       }
+      const requestedAtMs = this.#now();
       const claimed = await updateReviewedMessageWorkflowRecord(
         record,
         {
-          promptClaim: {
+          promptClaim: createReviewedMessagePromptPrelaunchClaim({
+            record,
             requestId: crypto.randomUUID(),
-            requestedAtMs: this.#now(),
-          },
+            requestedAtMs,
+            walletSession: input.walletSession,
+          }),
         },
-        this.#now(),
+        requestedAtMs,
       );
       await this.#store.replace(record, claimed);
 
@@ -1309,9 +1436,30 @@ export class ReviewedMessageSigningCoordinator {
   async launchTrustedSigner(
     input: LaunchReviewedMessageTrustedSignerInput,
   ): Promise<Readonly<{ status: 'launched' }>> {
+    let walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
+    try {
+      walletSession = structuredClone(input.walletSession);
+    } catch {
+      throw new ReviewedMessageWorkflowError(
+        'MESSAGE_WORKFLOW_TAMPERED',
+        'Authenticated wallet session input could not be captured safely.',
+      );
+    }
     return this.#serial.run(input.signingId, async () => {
       const { controller, signerOrigin, extensionId } = this.#requireTrustedSignerIntegration();
-      const record = await this.#loadOrCreateTrustedSignerWorkflow(input);
+      const requestedAtMs = this.#now();
+      // Validate the immutable snapshot before a never-seen deterministic ID
+      // can create an empty persisted record. Reuse this exact timestamp for
+      // the durable claim so expiry/rollback cannot wedge that ID in between.
+      authenticatedWalletSessionReferenceFromSnapshot({
+        session: walletSession,
+        expectedAddress: input.command.address,
+        binding: reviewedMessageWalletContextBinding(input.command),
+        authenticatedDocument: input.authenticatedDocument,
+        nowMs: requestedAtMs,
+      });
+      const loaded = await this.#loadOrCreateTrustedSignerWorkflow(input, requestedAtMs);
+      const { record } = loaded;
       if (record.trustedSignerHandoff !== null) {
         throw new ReviewedMessageWorkflowError(
           'TRUSTED_SIGNER_RECOVERY_REQUIRED',
@@ -1328,13 +1476,19 @@ export class ReviewedMessageSigningCoordinator {
         record,
         {
           promptClaim: createReviewedMessagePromptPrelaunchClaim({
+            record,
             requestId: crypto.randomUUID(),
-            requestedAtMs: this.#now(),
+            requestedAtMs,
+            walletSession,
           }),
         },
-        this.#now(),
+        requestedAtMs,
       );
-      await this.#store.replace(record, claimed);
+      if (loaded.isNew) {
+        await this.#store.createPromptClaimed(claimed);
+      } else {
+        await this.#store.replace(record, claimed);
+      }
       const expectation = messageTrustedSignerExpectation(
         claimed.command,
         input.validated,
@@ -1345,18 +1499,56 @@ export class ReviewedMessageSigningCoordinator {
         started = await controller.start({
           requestId: claimed.promptClaim!.requestId,
           context: expectation.context,
+          requestExpiresAtMs: claimed.promptClaim!.walletSession.sessionExpiresAtMs,
           resourceExpiresAtMs: claimed.expiresAtMs,
           operation: expectation.operation,
-          persistOuterCorrelation: async (correlation) => {
+          persistOuterCorrelation: async (correlation, rawBounds) => {
+            const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+            if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer outer issuance bounds differ from the exact request.',
+              );
+            }
             const current = await this.#store.assertUnchanged(claimed);
+            const writeAtMs = this.#now();
+            if (
+              writeAtMs < bounds.notBeforeMs ||
+              writeAtMs < current.updatedAtMs ||
+              writeAtMs >= bounds.expiresAtMs
+            ) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer outer issuance clock is outside the exact launch bounds.',
+              );
+            }
             const issued = await updateReviewedMessageWorkflowRecord(
               current,
               { trustedSignerHandoff: correlation },
-              this.#now(),
+              writeAtMs,
             );
             await this.#store.replace(current, issued);
+            const persistedAtMs = this.#now();
+            if (
+              persistedAtMs < writeAtMs ||
+              persistedAtMs < bounds.notBeforeMs ||
+              persistedAtMs >= bounds.expiresAtMs
+            ) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer outer issuance expired while persistence completed.',
+              );
+            }
+            return TrustedSignerPersistenceReceiptSchema.parse({ persistedAtMs });
           },
-          persistLaunchAttempted: async (correlation) => {
+          persistLaunchAttempted: async (correlation, rawBounds) => {
+            const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+            if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer launch-marker bounds differ from the exact request.',
+              );
+            }
             const current = await this.#store.get(input.signingId);
             if (
               current?.trustedSignerHandoff?.phase !== 'issued' ||
@@ -1367,17 +1559,48 @@ export class ReviewedMessageSigningCoordinator {
                 'Trusted signer issuance changed before durable launch marking.',
               );
             }
+            const writeAtMs = this.#now();
+            if (
+              writeAtMs < bounds.notBeforeMs ||
+              writeAtMs < current.updatedAtMs ||
+              writeAtMs >= bounds.expiresAtMs
+            ) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer launch-marker clock is outside the exact launch bounds.',
+              );
+            }
             const launched = await updateReviewedMessageWorkflowRecord(
               current,
               { trustedSignerHandoff: correlation },
-              this.#now(),
+              writeAtMs,
             );
             await this.#store.replace(current, launched);
+            const persistedAtMs = this.#now();
+            if (
+              persistedAtMs < writeAtMs ||
+              persistedAtMs < bounds.notBeforeMs ||
+              persistedAtMs >= bounds.expiresAtMs
+            ) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer launch marker expired while persistence completed.',
+              );
+            }
+            return TrustedSignerPersistenceReceiptSchema.parse({ persistedAtMs });
           },
-          assertBeforeLaunch: async (correlation, request) => {
+          assertBeforeLaunch: async (correlation, request, rawBounds) => {
+            const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+            if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer final authorization bounds differ from the exact request.',
+              );
+            }
             const current = await this.#store.get(input.signingId);
             if (
               current?.trustedSignerHandoff?.phase !== 'launch_attempted' ||
+              current.promptClaim === null ||
               stableJson(current.trustedSignerHandoff) !== stableJson(correlation)
             ) {
               throw new ReviewedMessageWorkflowError(
@@ -1397,12 +1620,25 @@ export class ReviewedMessageSigningCoordinator {
               expectation: currentExpectation,
               signerOrigin,
               extensionId,
+              requestExpiresAtMs: current.promptClaim.walletSession.sessionExpiresAtMs,
               resourceExpiresAtMs: current.expiresAtMs,
             });
             // These are deliberately the final two awaited checks before the
             // controller's synchronous clock check and tabs.update call.
             await input.assertLaunchContext(current.authenticatedDocument);
             await this.#store.assertUnchanged(current);
+            const authorizedAtMs = this.#now();
+            if (
+              authorizedAtMs < bounds.notBeforeMs ||
+              authorizedAtMs < current.updatedAtMs ||
+              authorizedAtMs >= bounds.expiresAtMs
+            ) {
+              throw new ReviewedMessageWorkflowError(
+                'MESSAGE_WORKFLOW_CHANGED',
+                'Trusted signer final authorization clock is outside the exact launch bounds.',
+              );
+            }
+            return TrustedSignerLaunchAuthorizationReceiptSchema.parse({ authorizedAtMs });
           },
         });
       } catch (error) {

@@ -14,9 +14,10 @@ endpoints, finalized HTTP indexer backfill, a compact-signature Anchor settlemen
 program, deterministic frozen-ALT/v0 builders, extension-private exact-bound
 transaction recovery state with a 24-hour usability cap, finalized extension
 preflight/composer views, a default-off trusted-signer protocol plus inert
-configured-build session/external-message runtime, an undeployed inert
-two-document signer scaffold, default-off ALT/offer/lifecycle UI adapters, and a
-disposable native local-validator proof harness.
+configured-build session/external-message runtime, versioned workflow-bound
+proof-session correlation, an undeployed inert two-document signer scaffold,
+default-off ALT/offer/lifecycle UI adapters, and a disposable native
+local-validator proof harness.
 
 The following required paths are not complete:
 

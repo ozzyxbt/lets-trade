@@ -13,6 +13,15 @@ import {
   authenticatedDocumentFromTrustedDocumentId,
   type AuthenticatedDocumentBinding,
 } from '../src/bridge/authenticated-document';
+import { claimAuthenticatedWalletPromptUse } from '../src/bridge/authenticated-wallet-session-prompt-authorization';
+import {
+  AuthenticatedWalletSessionCoordinator,
+  type AuthenticatedWalletSessionPrelaunchSnapshot,
+} from '../src/bridge/authenticated-wallet-session';
+import {
+  AuthenticatedWalletSessionStore,
+  restrictAuthenticatedWalletSessionStorage,
+} from '../src/bridge/authenticated-wallet-session-store';
 import {
   invokeTrustedWalletTransport,
   TRUSTED_WALLET_TRANSPORT_AVAILABLE,
@@ -601,7 +610,7 @@ async function assertReviewedRouteBinding(
   return { binding, state };
 }
 
-async function assertAuthenticatedReviewedPage(
+async function assertTrustedWalletTransportReviewedPage(
   command: ReviewedPageCommand,
   expectedDocument?: AuthenticatedDocumentBinding,
 ): Promise<{
@@ -609,19 +618,53 @@ async function assertAuthenticatedReviewedPage(
   state: TabState;
   authenticatedDocument: AuthenticatedDocumentBinding;
 }> {
-  await assertReviewedPageBinding(command, expectedDocument);
+  const reviewedPage = await assertReviewedPageBinding(command, expectedDocument);
   if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
     throw new WalletBoundaryError(
       'TRUSTED_WALLET_TRANSPORT_REQUIRED',
       'Wallet authority requires an extension-controlled trusted signer origin.',
     );
   }
-  // Enabling a transport is insufficient by itself. Its authenticated account
-  // session must be implemented and bound to this exact reviewed page first.
-  throw new WalletBoundaryError(
-    'AUTHENTICATED_WALLET_REQUIRED',
-    'No authenticated trusted-origin wallet session exists for this reviewed page.',
-  );
+  return reviewedPage;
+}
+
+async function requireAuthenticatedReviewedPage(
+  command: ReviewedPageCommand,
+  expectedDocument: AuthenticatedDocumentBinding | undefined,
+  sidePanelDocumentId: string,
+): Promise<{
+  binding: WalletContextBinding;
+  state: TabState;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+  walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
+}> {
+  const reviewedPage = await assertTrustedWalletTransportReviewedPage(command, expectedDocument);
+  const sessions = await requireAuthenticatedWalletSessionCoordinator();
+  try {
+    const walletSession = await sessions.requireActivePrelaunch({
+      expectedAddress: command.address,
+      binding: reviewedPage.binding,
+      authenticatedDocument: reviewedPage.authenticatedDocument,
+      sidePanelDocumentId,
+      nowMs: Date.now(),
+    });
+    return { ...reviewedPage, walletSession };
+  } catch {
+    throw new WalletBoundaryError(
+      'AUTHENTICATED_WALLET_REQUIRED',
+      'No current exact-bound authenticated wallet session exists for this reviewed page.',
+    );
+  }
+}
+
+function requireSidePanelDocumentId(value: string | null): string {
+  if (value === null) {
+    throw new WalletBoundaryError(
+      'UNTRUSTED_COMMAND_SOURCE',
+      'Wallet commands require the authenticated Desk side-panel document.',
+    );
+  }
+  return value;
 }
 
 type TrustedSignedTransactionResult = Readonly<{
@@ -708,7 +751,7 @@ async function handleReviewedTransaction(
     binding,
     state: initialState,
     authenticatedDocument,
-  } = await assertAuthenticatedReviewedPage(message, expectedDocument);
+  } = await assertTrustedWalletTransportReviewedPage(message, expectedDocument);
 
   const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
   const controller = new AbortController();
@@ -802,7 +845,7 @@ async function handleReviewedTransaction(
     allowPaused: message.review.action === 'cancel',
   });
   await assertActiveWalletBinding(binding, authenticatedDocument);
-  await assertAuthenticatedReviewedPage(message, authenticatedDocument);
+  await assertTrustedWalletTransportReviewedPage(message, authenticatedDocument);
   if (message.review.action === 'atomic_fill') {
     const postOwnership = await handleOwnershipCheck(message.address);
     if (!postOwnership.owned) {
@@ -841,6 +884,7 @@ function reviewedMessageWorkflowExpiryMs(
 
 async function handleReviewedMessageSigning(
   message: ReviewedOfferSigningCommand | ReviewedApiIntentSigningCommand,
+  sidePanelDocumentId: string,
 ): Promise<unknown> {
   const { authenticatedDocument } = await assertReviewedPageBinding(message);
   const validated: ValidatedReviewedMessage & { offerHash?: string; intent?: unknown } =
@@ -911,9 +955,10 @@ async function handleReviewedMessageSigning(
     }
     completion = recovered.completion;
   } else {
-    const { binding, state } = await assertAuthenticatedReviewedPage(
+    const { binding, state, walletSession } = await requireAuthenticatedReviewedPage(
       message,
       authenticatedDocument,
+      sidePanelDocumentId,
     );
     if (!state.context?.economicActionsEnabled) {
       return commandError(
@@ -935,9 +980,10 @@ async function handleReviewedMessageSigning(
       authenticatedDocument,
       validated,
       expiresAtMs,
+      walletSession,
       assertLaunchContext: async (expectedDocument) => {
         await assertLivePrerequisites(expectedDocument);
-        await assertAuthenticatedReviewedPage(message, expectedDocument);
+        await assertTrustedWalletTransportReviewedPage(message, expectedDocument);
       },
     });
     return commandError(
@@ -972,6 +1018,50 @@ let reviewedMessageSigningCoordinator: ReviewedMessageSigningCoordinator | undef
 const reviewedMessageWorkflowStore = new ReviewedMessageWorkflowStore();
 let trustedSignerHandoffController: TrustedSignerHandoffController | null = null;
 let trustedSignerOrigin: string | null = null;
+let authenticatedWalletSessionCoordinator: AuthenticatedWalletSessionCoordinator | null = null;
+let authenticatedWalletSessionReadiness: Promise<void> | null = null;
+let authenticatedWalletSessionReadinessFailed = false;
+
+function installAuthenticatedWalletSessionCoordinator(signerOrigin: string): void {
+  const coordinator = new AuthenticatedWalletSessionCoordinator(
+    new AuthenticatedWalletSessionStore(chrome.storage.session),
+    {
+      extensionId: chrome.runtime.id,
+      signerOrigin,
+    },
+  );
+  authenticatedWalletSessionCoordinator = coordinator;
+  authenticatedWalletSessionReadinessFailed = false;
+  authenticatedWalletSessionReadiness = restrictAuthenticatedWalletSessionStorage(
+    chrome.storage.session,
+  )
+    .then(() => coordinator.purgeMalformedOrExpired(Date.now()))
+    .then(() => undefined)
+    .catch(() => {
+      // Observe startup failure immediately. Every later session operation
+      // sees the same fail-closed state without exposing persistence details.
+      authenticatedWalletSessionReadinessFailed = true;
+    });
+}
+
+async function requireAuthenticatedWalletSessionCoordinator(): Promise<AuthenticatedWalletSessionCoordinator> {
+  const coordinator = authenticatedWalletSessionCoordinator;
+  const readiness = authenticatedWalletSessionReadiness;
+  if (coordinator === null || readiness === null) {
+    throw new WalletBoundaryError(
+      'AUTHENTICATED_WALLET_REQUIRED',
+      'Authenticated wallet sessions require the configured trusted signer integration.',
+    );
+  }
+  await readiness;
+  if (authenticatedWalletSessionReadinessFailed) {
+    throw new WalletBoundaryError(
+      'AUTHENTICATED_WALLET_REQUIRED',
+      'Authenticated wallet session persistence is unavailable.',
+    );
+  }
+  return coordinator;
+}
 
 function trustedSignerHandoffIntegration():
   | Readonly<{
@@ -1079,7 +1169,7 @@ function getWorkflowExecutor(): TransactionWorkflowExecutor {
       ) {
         await assertReviewedPageBinding(command, authenticatedDocument);
       } else {
-        await assertAuthenticatedReviewedPage(command, authenticatedDocument);
+        await assertTrustedWalletTransportReviewedPage(command, authenticatedDocument);
       }
     },
     assertFinalizedActionState: async (command, _phase, minContextSlot) => {
@@ -1465,17 +1555,6 @@ function assertProviderTimeMarketplaceState(
   }
 }
 
-async function assertAuthenticatedTrustedSignerProviderSession(): Promise<never> {
-  // The provider-time hook is deliberately wired before activation so a
-  // configured build fails closed instead of treating signer-origin transport
-  // identity as wallet-account authority. Replace this blocker only with a
-  // separately reviewed, exact account/session proof.
-  throw new WalletBoundaryError(
-    'AUTHENTICATED_WALLET_REQUIRED',
-    'No authenticated trusted-origin wallet session exists for provider-time authorization.',
-  );
-}
-
 const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer = async (input) => {
   if (input.request.body.operation === 'connect') {
     throw new WalletBoundaryError(
@@ -1489,13 +1568,35 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
       'Provider-time wallet authorization remains disabled for this build.',
     );
   }
-  await assertAuthenticatedTrustedSignerProviderSession();
+
+  let walletSessionClaimedAtMs: number | null = null;
+  let walletSessionPersistedAtMs: number | null = null;
+  let claimedSessionExpiresAtMs: number | null = null;
+  let finalBrowserAuthorizedAtMs: number | null = null;
+  let capabilityPromptStartedAtMs: number | null = null;
+  let capabilityPromptStartedCommitted = false;
+  let browserAuthorizationChecks = 0;
 
   const assertFinalBrowserContext = async (
     command: ReviewedPageCommand,
     authenticatedDocument: AuthenticatedDocumentBinding,
     expectedSignerTabId: number,
+    sessionExpiresAtMs: number,
   ): Promise<void> => {
+    if (
+      walletSessionClaimedAtMs === null ||
+      walletSessionPersistedAtMs === null ||
+      claimedSessionExpiresAtMs === null ||
+      claimedSessionExpiresAtMs !== sessionExpiresAtMs ||
+      browserAuthorizationChecks > 1 ||
+      (browserAuthorizationChecks === 0 && capabilityPromptStartedAtMs !== null) ||
+      (browserAuthorizationChecks === 1 && capabilityPromptStartedAtMs === null)
+    ) {
+      throw new WalletBoundaryError(
+        'AUTHENTICATED_WALLET_REQUIRED',
+        'Authenticated wallet prompt correlation is invalid.',
+      );
+    }
     assertProviderTimeMarketplaceState(command, authenticatedDocument);
     await assertTrustedSignerPromptBrowserAuthorization({
       browser: {
@@ -1512,15 +1613,107 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
       signerDocument: input.signerDocument,
       expectedSignerTabId,
     });
-    // No browser/network await follows these final synchronous gates before
-    // returning to the coordinator's exact capability CAS and durable ACK.
+    // The first proof establishes the commit bounds. The second proof runs
+    // after the irreversible capability write and is the final browser await
+    // before the configured authorizer returns to the coordinator.
     assertProviderTimeMarketplaceState(command, authenticatedDocument);
-    if (Date.now() >= input.request.body.expiresAtMs) {
+    const finalNowMs = Date.now();
+    if (
+      !Number.isSafeInteger(finalNowMs) ||
+      finalNowMs < input.nowMs ||
+      finalNowMs < walletSessionClaimedAtMs ||
+      finalNowMs < walletSessionPersistedAtMs ||
+      (capabilityPromptStartedAtMs !== null && finalNowMs < capabilityPromptStartedAtMs) ||
+      finalNowMs >= input.request.body.expiresAtMs ||
+      finalNowMs >= sessionExpiresAtMs
+    ) {
       throw new WalletBoundaryError(
         'WALLET_PROMPT_EXPIRED',
-        'The reviewed trusted signer request expired before provider authorization.',
+        'The reviewed request or authenticated wallet session expired before authorization.',
       );
     }
+    finalBrowserAuthorizedAtMs = finalNowMs;
+    browserAuthorizationChecks += 1;
+  };
+
+  const claimWalletSessionUse = async (context: {
+    walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
+    expectedSignerTabId: number;
+  }): Promise<void> => {
+    if (
+      input.expectedSignerTabId !== context.expectedSignerTabId ||
+      walletSessionClaimedAtMs !== null ||
+      walletSessionPersistedAtMs !== null ||
+      claimedSessionExpiresAtMs !== null
+    ) {
+      throw new WalletBoundaryError(
+        'AUTHENTICATED_WALLET_REQUIRED',
+        'Authenticated wallet prompt correlation is invalid.',
+      );
+    }
+    const sessions = await requireAuthenticatedWalletSessionCoordinator();
+    try {
+      const authorization = await claimAuthenticatedWalletPromptUse(sessions, {
+        session: context.walletSession,
+        request: input.request,
+        claimId: input.claimId,
+        signerDocument: input.signerDocument,
+        expectedSignerTabId: context.expectedSignerTabId,
+        nowMs: input.nowMs,
+      });
+      walletSessionClaimedAtMs = authorization.record.useClaim.claimedAtMs;
+      walletSessionPersistedAtMs = authorization.persistedAtMs;
+      claimedSessionExpiresAtMs = authorization.record.transcript.sessionExpiresAtMs;
+    } catch {
+      throw new WalletBoundaryError(
+        'AUTHENTICATED_WALLET_REQUIRED',
+        'Authenticated wallet prompt correlation is invalid.',
+      );
+    }
+  };
+
+  const commitCapabilityPromptStarted = async (): Promise<void> => {
+    const notBeforeMs = finalBrowserAuthorizedAtMs;
+    const sessionExpiresAtMs = claimedSessionExpiresAtMs;
+    if (
+      capabilityPromptStartedCommitted ||
+      capabilityPromptStartedAtMs !== null ||
+      browserAuthorizationChecks !== 1 ||
+      notBeforeMs === null ||
+      walletSessionClaimedAtMs === null ||
+      walletSessionPersistedAtMs === null ||
+      sessionExpiresAtMs === null ||
+      notBeforeMs < walletSessionClaimedAtMs ||
+      notBeforeMs < walletSessionPersistedAtMs
+    ) {
+      throw new WalletBoundaryError(
+        'AUTHENTICATED_WALLET_REQUIRED',
+        'Authenticated wallet prompt correlation is invalid.',
+      );
+    }
+    const committed = await input.commitPromptStarted({
+      notBeforeMs,
+      expiresAtMs: Math.min(input.request.body.expiresAtMs, sessionExpiresAtMs),
+    });
+    if (
+      committed.phase !== 'prompt_started' ||
+      committed.claimId !== input.claimId ||
+      committed.expectedSignerTabId !== input.expectedSignerTabId ||
+      committed.request.requestDigestHex !== input.request.requestDigestHex ||
+      committed.signerDocument.origin !== input.signerDocument.origin ||
+      committed.signerDocument.tabId !== input.signerDocument.tabId ||
+      committed.signerDocument.documentId !== input.signerDocument.documentId ||
+      committed.signerDocument.frameId !== input.signerDocument.frameId ||
+      committed.signerDocument.documentLifecycle !== input.signerDocument.documentLifecycle ||
+      committed.signerDocument.pathname !== input.signerDocument.pathname
+    ) {
+      throw new WalletBoundaryError(
+        'AUTHENTICATED_WALLET_REQUIRED',
+        'Authenticated wallet prompt correlation is invalid.',
+      );
+    }
+    capabilityPromptStartedAtMs = committed.promptStartedAtMs;
+    capabilityPromptStartedCommitted = true;
   };
 
   if (input.request.body.operation === 'signTransaction') {
@@ -1528,32 +1721,56 @@ const authorizeTrustedSignerPromptStarted: TrustedSignerPromptStartedAuthorizer 
       requestId: input.request.body.requestId,
       requestDigestHex: input.request.requestDigestHex,
       request: input.request,
+      providerTimeMs: input.nowMs,
+      claimWalletSessionUse,
+      commitPromptStarted: commitCapabilityPromptStarted,
       assertFinalBrowserContext: (context) =>
         assertFinalBrowserContext(
           context.reviewedTransaction,
           context.authenticatedDocument,
           context.expectedSignerTabId,
+          context.walletSession.sessionExpiresAtMs,
         ),
     });
-    return;
+  } else {
+    await getReviewedMessageSigningCoordinator().authorizeTrustedSignerPromptStart({
+      requestId: input.request.body.requestId,
+      requestDigestHex: input.request.requestDigestHex,
+      request: input.request,
+      providerTimeMs: input.nowMs,
+      claimWalletSessionUse,
+      commitPromptStarted: commitCapabilityPromptStarted,
+      assertCurrentWorkflowContext: (context) =>
+        assertReviewedMessageProviderPrerequisites(
+          context.command,
+          context.validated,
+          context.authenticatedDocument,
+        ),
+      assertFinalBrowserContext: (context) =>
+        assertFinalBrowserContext(
+          context.command,
+          context.authenticatedDocument,
+          context.expectedSignerTabId,
+          context.walletSession.sessionExpiresAtMs,
+        ),
+    });
   }
-  await getReviewedMessageSigningCoordinator().authorizeTrustedSignerPromptStart({
-    requestId: input.request.body.requestId,
-    requestDigestHex: input.request.requestDigestHex,
-    request: input.request,
-    assertCurrentWorkflowContext: (context) =>
-      assertReviewedMessageProviderPrerequisites(
-        context.command,
-        context.validated,
-        context.authenticatedDocument,
-      ),
-    assertFinalBrowserContext: (context) =>
-      assertFinalBrowserContext(
-        context.command,
-        context.authenticatedDocument,
-        context.expectedSignerTabId,
-      ),
-  });
+  if (
+    !capabilityPromptStartedCommitted ||
+    capabilityPromptStartedAtMs === null ||
+    finalBrowserAuthorizedAtMs === null ||
+    browserAuthorizationChecks !== 2
+  ) {
+    throw new WalletBoundaryError(
+      'AUTHENTICATED_WALLET_REQUIRED',
+      'Authenticated wallet prompt correlation is invalid.',
+    );
+  }
+  return {
+    // Carry the second, post-commit browser/session proof into the
+    // coordinator's final ACK clock gate so rollback cannot hide elapsed time.
+    acknowledgementNotBeforeMs: finalBrowserAuthorizedAtMs,
+  };
 };
 
 async function publicWorkflowRecord(
@@ -1598,6 +1815,7 @@ export default defineBackground({
         throw new Error('Configured trusted signer runtime is missing its exact origin.');
       }
       trustedSignerOrigin = configuredSignerOrigin;
+      installAuthenticatedWalletSessionCoordinator(configuredSignerOrigin);
       trustedSignerHandoffController = new TrustedSignerHandoffController({
         runtime: trustedSignerRuntime,
         signerOrigin: configuredSignerOrigin,
@@ -1732,7 +1950,7 @@ export default defineBackground({
           return { ok: true, result: { workflows } };
         }
         if (message.type === 'SIGN_REVIEWED_OFFER' || message.type === 'SIGN_REVIEWED_API_INTENT') {
-          return handleReviewedMessageSigning(message);
+          return handleReviewedMessageSigning(message, requireSidePanelDocumentId(uiInstanceKey));
         }
         if (message.type === 'ACKNOWLEDGE_INTERRUPTED_REVIEWED_MESSAGE_PROMPT') {
           return acknowledgeInterruptedReviewedMessagePrompt(message.reviewedMessage);
@@ -1788,12 +2006,15 @@ export default defineBackground({
         }
         if (message.type === 'SIGN_REVIEWED_TRANSACTION_WORKFLOW') {
           const current = await getWorkflowExecutor().get(message.workflowId);
+          let walletSession: AuthenticatedWalletSessionPrelaunchSnapshot | undefined;
           if (current !== null) {
             if (current.trustedSignerHandoff === null) {
-              await assertAuthenticatedReviewedPage(
+              const authenticated = await requireAuthenticatedReviewedPage(
                 current.reviewedTransaction,
                 current.authenticatedDocument,
+                requireSidePanelDocumentId(uiInstanceKey),
               );
+              walletSession = authenticated.walletSession;
             } else {
               // Pulling or cleaning up an already-launched signer outcome can
               // never open a prompt. Require the exact reviewed document, but
@@ -1804,7 +2025,9 @@ export default defineBackground({
               );
             }
           }
-          return workflowResult(await getWorkflowExecutor().sign(message.workflowId));
+          return workflowResult(
+            await getWorkflowExecutor().sign(message.workflowId, walletSession),
+          );
         }
         if (message.type === 'SEND_REVIEWED_TRANSACTION_WORKFLOW') {
           const current = await getWorkflowExecutor().get(message.workflowId);

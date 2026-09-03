@@ -15,14 +15,21 @@ import {
 
 import {
   P0_SAFE_MAX_GIVE_NFTS,
+  ReviewedTransactionCommandSchema,
   validateSignedReviewedTransactionCommand,
   validateReviewedTransactionCommand,
   type ReviewedTransactionCommand,
 } from '../bridge/reviewed-signing';
 import type { AuthenticatedDocumentBinding } from '../bridge/authenticated-document';
+import { authenticatedWalletSessionSnapshotFromReference } from '../bridge/authenticated-wallet-session-reference';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../bridge/authenticated-wallet-session';
+import { WalletContextBindingSchema } from '../bridge/wallet-session';
 import {
   markTrustedSignerCancelledPendingAck,
   markTrustedSignerConsumedPendingAck,
+  TrustedSignerLaunchAuthorizationReceiptSchema,
+  TrustedSignerLaunchBoundsSchema,
+  TrustedSignerPersistenceReceiptSchema,
   type TrustedSignerHandoffController,
 } from '../bridge/trusted-signer-handoff';
 import { TrustedSignerTerminalOutcomeUnavailableError } from '../bridge/trusted-signer-runtime';
@@ -41,6 +48,7 @@ import {
   type FinalizedSignatureObservation,
 } from '../lib/transaction-rpc';
 import {
+  createTransactionWalletPromptPrelaunchClaim,
   createTransactionWorkflowRecord,
   extractReviewedTransactionSignature,
   transactionOperationForAction,
@@ -127,18 +135,29 @@ export type TransactionTrustedSignerPromptStartContext = Readonly<{
   reviewedTransaction: ReviewedTransactionCommand;
   authenticatedDocument: AuthenticatedDocumentBinding;
   expectedSignerTabId: number;
+  walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
 }>;
 
 export type AuthorizeTransactionTrustedSignerPromptStartInput = Readonly<{
   requestId: string;
   requestDigestHex: string;
   request: unknown;
+  /** Runtime clock captured for this exact PROMPT_STARTED attempt. */
+  providerTimeMs: number;
   /**
-   * The final provider-time browser/session proof. This callback is the last
-   * await in the workflow critical section; it must fail closed if either the
-   * reviewed marketplace document or visible signer document changed.
+   * Irreversibly burns the exact authenticated wallet session for this signer
+   * request. A successful claim is intentionally not rolled back if a later
+   * outer-workflow CAS or browser check fails.
+   */
+  claimWalletSessionUse: (context: TransactionTrustedSignerPromptStartContext) => Promise<void>;
+  /**
+   * Provider-time browser/session proof run immediately before and after the
+   * capability commit. It must fail closed if either the reviewed marketplace
+   * document or visible signer document changed.
    */
   assertFinalBrowserContext: (context: TransactionTrustedSignerPromptStartContext) => Promise<void>;
+  /** Irreversibly commits the capability burn under the outer workflow lock. */
+  commitPromptStarted: () => Promise<void>;
 }>;
 
 /** Promise-tail lock: one workflow ID can have only one transition in flight. */
@@ -181,6 +200,39 @@ function assertEconomicActionsEnabled(enabled: () => boolean): void {
 
 function exactJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function transactionPromptStartContext(
+  record: TransactionWorkflowRecord,
+  expectedSignerTabId: number,
+): TransactionTrustedSignerPromptStartContext {
+  const promptClaim = record.walletPromptClaim;
+  if (promptClaim === null) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Trusted signer prompt authorization lacks its authenticated wallet session reference.',
+    );
+  }
+  const reviewedTransaction = ReviewedTransactionCommandSchema.parse(record.reviewedTransaction);
+  const walletSession = authenticatedWalletSessionSnapshotFromReference({
+    reference: promptClaim.walletSession,
+    address: reviewedTransaction.address,
+    binding: WalletContextBindingSchema.parse({
+      tabId: reviewedTransaction.tabId,
+      origin: reviewedTransaction.origin,
+      routeKey: reviewedTransaction.routeKey,
+      targetMint: reviewedTransaction.targetMint,
+      chain: reviewedTransaction.chain,
+    }),
+    authenticatedDocument: record.authenticatedDocument,
+  });
+  return Object.freeze({
+    workflowId: record.workflowId,
+    reviewedTransaction: Object.freeze(reviewedTransaction),
+    authenticatedDocument: walletSession.authenticatedDocument,
+    expectedSignerTabId,
+    walletSession,
+  });
 }
 
 export class TransactionWorkflowExecutor {
@@ -454,8 +506,8 @@ export class TransactionWorkflowExecutor {
    * Provider-time authorization immediately before PROMPT_STARTED. It resolves
    * the non-secret public correlation back to one durable launch, serializes on
    * that workflow, reconstructs the complete transient request, and re-runs
-   * the current semantic and finalized protocol checks. No await may follow
-   * the caller's final browser/session proof.
+   * the current semantic and finalized protocol checks. The capability burn
+   * is bracketed by browser/session proofs while the outer lock remains held.
    */
   async authorizeTrustedSignerPromptStart(
     input: AuthorizeTransactionTrustedSignerPromptStartInput,
@@ -476,11 +528,27 @@ export class TransactionWorkflowExecutor {
         );
       }
       const correlation = current.trustedSignerHandoff;
+      const promptClaim = current.walletPromptClaim;
       const dependency = this.#dependencies.trustedSignerHandoff;
-      if (correlation?.phase !== 'launch_attempted' || dependency === undefined) {
+      if (
+        correlation?.phase !== 'launch_attempted' ||
+        promptClaim === null ||
+        dependency === undefined
+      ) {
         throw new SolanaClientError(
           'INTENT_MISMATCH',
           'Trusted signer prompt authorization lacks its exact launched workflow.',
+        );
+      }
+      if (
+        !Number.isSafeInteger(input.providerTimeMs) ||
+        input.providerTimeMs < correlation.launchAttemptedAtMs ||
+        input.providerTimeMs >= correlation.expiresAtMs ||
+        input.providerTimeMs >= promptClaim.walletSession.sessionExpiresAtMs
+      ) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Trusted signer provider-time clock is outside the exact launched request.',
         );
       }
       await this.#dependencies.store.assertUnchanged(current);
@@ -493,6 +561,7 @@ export class TransactionWorkflowExecutor {
         ),
         signerOrigin: dependency.signerOrigin,
         extensionId: dependency.extensionId,
+        requestExpiresAtMs: promptClaim.walletSession.sessionExpiresAtMs,
         resourceExpiresAtMs: current.expiresAtMs,
       });
       assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
@@ -514,14 +583,25 @@ export class TransactionWorkflowExecutor {
           'Transaction expired before provider-time wallet authorization.',
         );
       }
+      const callbackContext = transactionPromptStartContext(
+        current,
+        correlation.expectedSignerTabId,
+      );
       await this.#dependencies.store.assertUnchanged(current);
       assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
-      await input.assertFinalBrowserContext({
-        workflowId: current.workflowId,
-        reviewedTransaction: current.reviewedTransaction,
-        authenticatedDocument: current.authenticatedDocument,
-        expectedSignerTabId: correlation.expectedSignerTabId,
-      });
+      await input.claimWalletSessionUse(callbackContext);
+      await this.#dependencies.store.assertUnchanged(current);
+      assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      await input.assertFinalBrowserContext(
+        transactionPromptStartContext(current, correlation.expectedSignerTabId),
+      );
+      // Keep the outer record locked until the exact capability CAS, durable
+      // prompt-start write, post-write deadline check, and a fresh browser
+      // proof after persistence have completed.
+      await input.commitPromptStarted();
+      await input.assertFinalBrowserContext(
+        transactionPromptStartContext(current, correlation.expectedSignerTabId),
+      );
     });
   }
 
@@ -756,29 +836,97 @@ export class TransactionWorkflowExecutor {
       await dependency.controller.start({
         requestId: promptClaim.requestId,
         context: expectation.context,
+        requestExpiresAtMs: promptClaim.walletSession.sessionExpiresAtMs,
         resourceExpiresAtMs: input.claimed.expiresAtMs,
         operation: expectation.operation,
-        persistOuterCorrelation: async (correlation) => {
+        persistOuterCorrelation: async (correlation, rawBounds) => {
+          const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+          if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer outer issuance bounds differ from the exact request.',
+            );
+          }
           const current = await this.#dependencies.store.assertUnchanged(persisted);
+          const writeAtMs = this.#now();
+          if (
+            writeAtMs < bounds.notBeforeMs ||
+            writeAtMs < current.updatedAtMs ||
+            writeAtMs >= bounds.expiresAtMs
+          ) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer outer issuance clock is outside the exact launch bounds.',
+            );
+          }
           const next = await updateTransactionWorkflowRecord(
             current,
             { trustedSignerHandoff: correlation },
-            this.#now(),
+            writeAtMs,
           );
           await this.#dependencies.store.replace(current, next);
+          const persistedAtMs = this.#now();
+          if (
+            persistedAtMs < writeAtMs ||
+            persistedAtMs < bounds.notBeforeMs ||
+            persistedAtMs >= bounds.expiresAtMs
+          ) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer outer issuance expired while persistence completed.',
+            );
+          }
           persisted = next;
+          return TrustedSignerPersistenceReceiptSchema.parse({ persistedAtMs });
         },
-        persistLaunchAttempted: async (correlation) => {
+        persistLaunchAttempted: async (correlation, rawBounds) => {
+          const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+          if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer launch-marker bounds differ from the exact request.',
+            );
+          }
           const current = await this.#dependencies.store.assertUnchanged(persisted);
+          const writeAtMs = this.#now();
+          if (
+            writeAtMs < bounds.notBeforeMs ||
+            writeAtMs < current.updatedAtMs ||
+            writeAtMs >= bounds.expiresAtMs
+          ) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer launch-marker clock is outside the exact launch bounds.',
+            );
+          }
           const next = await updateTransactionWorkflowRecord(
             current,
             { trustedSignerHandoff: correlation },
-            this.#now(),
+            writeAtMs,
           );
           await this.#dependencies.store.replace(current, next);
+          const persistedAtMs = this.#now();
+          if (
+            persistedAtMs < writeAtMs ||
+            persistedAtMs < bounds.notBeforeMs ||
+            persistedAtMs >= bounds.expiresAtMs
+          ) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer launch marker expired while persistence completed.',
+            );
+          }
           persisted = next;
+          return TrustedSignerPersistenceReceiptSchema.parse({ persistedAtMs });
         },
-        assertBeforeLaunch: async (correlation, request) => {
+        assertBeforeLaunch: async (correlation, request, rawBounds) => {
+          const bounds = TrustedSignerLaunchBoundsSchema.parse(rawBounds);
+          if (bounds.expiresAtMs !== correlation.expiresAtMs) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer final authorization bounds differ from the exact request.',
+            );
+          }
           const current = await this.#dependencies.store.assertUnchanged(persisted);
           if (!exactJson(current.trustedSignerHandoff, correlation)) {
             throw new SolanaClientError(
@@ -798,6 +946,7 @@ export class TransactionWorkflowExecutor {
             ),
             signerOrigin: dependency.signerOrigin,
             extensionId: dependency.extensionId,
+            requestExpiresAtMs: promptClaim.walletSession.sessionExpiresAtMs,
             resourceExpiresAtMs: current.expiresAtMs,
           });
           const immediateChain = await this.#assertLiveDomain(current.reviewedTransaction);
@@ -813,6 +962,18 @@ export class TransactionWorkflowExecutor {
             current.authenticatedDocument,
           );
           await this.#dependencies.store.assertUnchanged(current);
+          const authorizedAtMs = this.#now();
+          if (
+            authorizedAtMs < bounds.notBeforeMs ||
+            authorizedAtMs < current.updatedAtMs ||
+            authorizedAtMs >= bounds.expiresAtMs
+          ) {
+            throw new SolanaClientError(
+              'INTENT_MISMATCH',
+              'Trusted signer final authorization clock is outside the exact launch bounds.',
+            );
+          }
+          return TrustedSignerLaunchAuthorizationReceiptSchema.parse({ authorizedAtMs });
         },
       });
       return requireWorkflow(await this.#dependencies.store.get(input.claimed.workflowId));
@@ -1048,7 +1209,21 @@ export class TransactionWorkflowExecutor {
     return this.#acknowledgeTrustedSignerConsumed(consumed);
   }
 
-  async sign(workflowId: string): Promise<TransactionWorkflowRecord> {
+  async sign(
+    workflowId: string,
+    walletSession?: AuthenticatedWalletSessionPrelaunchSnapshot,
+  ): Promise<TransactionWorkflowRecord> {
+    let capturedWalletSession: AuthenticatedWalletSessionPrelaunchSnapshot | undefined;
+    try {
+      capturedWalletSession =
+        walletSession === undefined ? undefined : structuredClone(walletSession);
+    } catch (cause) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Authenticated wallet session input could not be captured safely.',
+        cause,
+      );
+    }
     return this.#serial.run(workflowId, async () => {
       let record = requireWorkflow(await this.#dependencies.store.get(workflowId));
       let action = getTransactionOrchestrationAction(record.orchestration);
@@ -1100,15 +1275,23 @@ export class TransactionWorkflowExecutor {
         rpcUrl: this.#dependencies.rpcUrl,
       });
 
-      const claim = {
-        generation: record.orchestration.generation,
+      if (capturedWalletSession === undefined) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'A current exact-bound authenticated wallet session is required before prompting.',
+        );
+      }
+      const requestedAtMs = this.#now();
+      const claim = createTransactionWalletPromptPrelaunchClaim({
+        record,
         requestId: crypto.randomUUID(),
-        requestedAtMs: this.#now(),
-      };
+        requestedAtMs,
+        walletSession: capturedWalletSession,
+      });
       const claimed = await updateTransactionWorkflowRecord(
         record,
         { walletPromptClaim: claim },
-        this.#now(),
+        requestedAtMs,
       );
       await this.#dependencies.store.replace(record, claimed);
 

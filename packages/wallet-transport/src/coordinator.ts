@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import {
   parseTrustedSignerOrigin,
   trustedSignerResumeDigest,
@@ -54,9 +56,63 @@ export type TrustedSignerPromptStartedCapabilityRecord = Extract<
 export interface TrustedSignerPromptStartAuthorizationContext {
   /** The persisted, validated claimed record that is about to transition. */
   readonly current: TrustedSignerClaimedCapabilityRecord;
-  /** The validated prompt-started record that will be persisted on success. */
+  /**
+   * A validated prompt-started projection for exact request/claim correlation.
+   * The durable record receives a fresh promptStartedAtMs after authorization.
+   */
   readonly next: TrustedSignerPromptStartedCapabilityRecord;
+  /**
+   * Performs the exact capability CAS and irreversible durable prompt-start
+   * transition. It is single-use and only valid while this authorizer call is
+   * active. Await it before releasing any outer workflow lock.
+   */
+  readonly commitPromptStarted: TrustedSignerCommitPromptStarted;
 }
+
+const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Fresh provider-time validity bounds proved before the capability commit. The
+ * lower bound is the outer workflow's latest pre-commit clock observation
+ * after its live checks and irreversible session claim, carried into the
+ * transport CAS. The separate acknowledgement proof advances that floor again
+ * after the commit. The upper bound is the earliest authorizing-resource expiry
+ * and can never exceed the signed request expiry.
+ */
+export const TrustedSignerPromptStartAuthorizationSchema = z
+  .object({
+    notBeforeMs: NonnegativeSafeIntegerSchema,
+    expiresAtMs: NonnegativeSafeIntegerSchema,
+  })
+  .strict()
+  .superRefine((authorization, context) => {
+    if (authorization.notBeforeMs >= authorization.expiresAtMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notBeforeMs'],
+        message: 'Prompt authorization must complete before its expiry',
+      });
+    }
+  });
+
+export type TrustedSignerPromptStartAuthorization = z.infer<
+  typeof TrustedSignerPromptStartAuthorizationSchema
+>;
+
+/** Latest outer-workflow proof observed after the capability commit. */
+export const TrustedSignerPromptStartAcknowledgementSchema = z
+  .object({
+    acknowledgementNotBeforeMs: NonnegativeSafeIntegerSchema,
+  })
+  .strict();
+
+export type TrustedSignerPromptStartAcknowledgement = z.infer<
+  typeof TrustedSignerPromptStartAcknowledgementSchema
+>;
+
+export type TrustedSignerCommitPromptStarted = (
+  authorization: TrustedSignerPromptStartAuthorization,
+) => Promise<TrustedSignerPromptStartedCapabilityRecord>;
 
 /**
  * Re-authorizes live provider-time state immediately before PROMPT_STARTED is
@@ -64,11 +120,11 @@ export interface TrustedSignerPromptStartAuthorizationContext {
  */
 export type TrustedSignerPromptStartAuthorizer = (
   context: TrustedSignerPromptStartAuthorizationContext,
-) => void | Promise<void>;
+) => TrustedSignerPromptStartAcknowledgement | Promise<TrustedSignerPromptStartAcknowledgement>;
 
 export interface TrustedSignerCapabilityCoordinatorOptions {
   authorizePromptStart?: TrustedSignerPromptStartAuthorizer;
-  /** Fresh monotonic-enough wall clock used for the final inclusive TTL gate. */
+  /** Fresh wall clock sampled before persistence and again before acknowledgement. */
   now?: () => number;
 }
 
@@ -350,30 +406,151 @@ export class TrustedSignerCapabilityCoordinator {
       ) {
         throw new Error('Trusted signer prompt authorization copy invariant failed');
       }
-      await this.#authorizePromptStart({
-        // Give the authorizer independent parsed copies; neither callback
-        // mutation nor its workflow lock can alter the internal CAS snapshot.
-        current: authorizationCurrent,
-        next: authorizationNext,
-      });
-      return await this.#serialized(capability, async () => {
-        const record = await this.#readRequired(capability);
-        if (JSON.stringify(record) !== JSON.stringify(snapshot.current)) {
-          throw new Error('Trusted signer capability changed during prompt authorization');
+      let authorizerSettled = false;
+      let commitStarted = false;
+      let commitAuthorization: TrustedSignerPromptStartAuthorization | undefined;
+      let commitPersistedAtMs: number | undefined;
+      let commitPromise: Promise<TrustedSignerPromptStartedCapabilityRecord> | undefined;
+      const rejectCommit = (message: string): Promise<never> => {
+        const rejection = Promise.reject(new Error(message));
+        // A misbehaving authorizer may also ignore the rejected callback. Keep
+        // the rejection observable to its caller without emitting an unhandled
+        // rejection from the coordinator-owned lifecycle.
+        void rejection.catch(() => undefined);
+        return rejection;
+      };
+      const commitPromptStarted: TrustedSignerCommitPromptStarted = (rawAuthorization) => {
+        if (authorizerSettled) {
+          return rejectCommit('Trusted signer prompt start commit was invoked after authorization');
         }
-        const finalNowMs = this.#now?.();
-        if (
-          finalNowMs === undefined ||
-          !Number.isSafeInteger(finalNowMs) ||
-          finalNowMs < input.nowMs ||
-          finalNowMs >= record.request.body.expiresAtMs
-        ) {
-          throw new Error('Trusted signer request expired during prompt authorization');
+        if (commitStarted) {
+          return rejectCommit('Trusted signer prompt start commit is single-use');
         }
-        const next = markTrustedSignerPromptStarted({ ...input, record });
-        await this.#persistence.write(capability, next);
-        return next;
-      });
+        commitStarted = true;
+        const startedCommit = (async () => {
+          const parsedAuthorization =
+            TrustedSignerPromptStartAuthorizationSchema.safeParse(rawAuthorization);
+          if (
+            !parsedAuthorization.success ||
+            parsedAuthorization.data.notBeforeMs < input.nowMs ||
+            parsedAuthorization.data.expiresAtMs > snapshot.current.request.body.expiresAtMs
+          ) {
+            throw new Error('Trusted signer prompt authorization bounds are invalid');
+          }
+          const authorization = parsedAuthorization.data;
+          commitAuthorization = authorization;
+          return this.#serialized(capability, async () => {
+            const record = await this.#readRequired(capability);
+            if (JSON.stringify(record) !== JSON.stringify(snapshot.current)) {
+              throw new Error('Trusted signer capability changed during prompt authorization');
+            }
+            const finalNowMs = this.#now?.();
+            if (
+              finalNowMs === undefined ||
+              !Number.isSafeInteger(finalNowMs) ||
+              finalNowMs < authorization.notBeforeMs ||
+              finalNowMs >= record.request.body.expiresAtMs ||
+              finalNowMs >= authorization.expiresAtMs
+            ) {
+              throw new Error('Trusted signer request expired during prompt authorization');
+            }
+            const transitioned = markTrustedSignerPromptStarted({
+              ...input,
+              record,
+              nowMs: finalNowMs,
+            });
+            const next = TrustedSignerCapabilityRecordSchema.parse(transitioned);
+            if (next.phase !== 'prompt_started') {
+              throw new Error('Trusted signer prompt commit transition invariant failed');
+            }
+            await this.#persistence.write(capability, next);
+            const postWriteNowMs = this.#now?.();
+            if (
+              postWriteNowMs === undefined ||
+              !Number.isSafeInteger(postWriteNowMs) ||
+              postWriteNowMs < finalNowMs ||
+              postWriteNowMs >= record.request.body.expiresAtMs ||
+              postWriteNowMs >= authorization.expiresAtMs
+            ) {
+              // The prompt-started record is an intentional irreversible burn. A
+              // slow/ambiguous write or clock rollback must suppress the ACK, never
+              // roll durable state back to claimed and risk a second provider prompt.
+              throw new Error('Trusted signer prompt start expired before acknowledgement');
+            }
+            commitPersistedAtMs = postWriteNowMs;
+            return next;
+          });
+        })();
+        // Attach an observer immediately: the authorizer is permitted to start
+        // the commit without awaiting it, and may itself remain pending.
+        void startedCommit.catch(() => undefined);
+        commitPromise = startedCommit;
+        return startedCommit;
+      };
+
+      let authorizerFailed = false;
+      let authorizerError: unknown;
+      let rawAcknowledgement: unknown;
+      try {
+        rawAcknowledgement = await this.#authorizePromptStart({
+          // Give the authorizer independent parsed copies; neither callback
+          // mutation nor its workflow lock can alter the internal CAS snapshot.
+          current: authorizationCurrent,
+          next: authorizationNext,
+          commitPromptStarted,
+        });
+      } catch (error) {
+        authorizerFailed = true;
+        authorizerError = error;
+      } finally {
+        authorizerSettled = true;
+      }
+
+      if (!commitStarted || commitPromise === undefined) {
+        if (authorizerFailed) throw authorizerError;
+        throw new Error('Trusted signer prompt authorizer returned without committing');
+      }
+      if (authorizerFailed) {
+        try {
+          await commitPromise;
+        } catch {
+          // The authorizer's own denial/error remains authoritative, but the
+          // started commit is always observed and settled to avoid ambiguity.
+        }
+        throw authorizerError;
+      }
+      const parsedAcknowledgement =
+        TrustedSignerPromptStartAcknowledgementSchema.safeParse(rawAcknowledgement);
+      const committed = await commitPromise;
+      if (commitAuthorization === undefined || commitPersistedAtMs === undefined) {
+        throw new Error('Trusted signer prompt authorization commit invariant failed');
+      }
+      if (
+        !parsedAcknowledgement.success ||
+        parsedAcknowledgement.data.acknowledgementNotBeforeMs < commitAuthorization.notBeforeMs ||
+        parsedAcknowledgement.data.acknowledgementNotBeforeMs < committed.promptStartedAtMs ||
+        parsedAcknowledgement.data.acknowledgementNotBeforeMs < commitPersistedAtMs
+      ) {
+        throw new Error('Trusted signer prompt acknowledgement proof is invalid');
+      }
+      const acknowledgementNowMs = this.#now?.();
+      if (
+        acknowledgementNowMs === undefined ||
+        !Number.isSafeInteger(acknowledgementNowMs) ||
+        acknowledgementNowMs < committed.promptStartedAtMs ||
+        acknowledgementNowMs < commitAuthorization.notBeforeMs ||
+        acknowledgementNowMs < commitPersistedAtMs ||
+        acknowledgementNowMs < parsedAcknowledgement.data.acknowledgementNotBeforeMs ||
+        acknowledgementNowMs >= committed.request.body.expiresAtMs ||
+        acknowledgementNowMs >= commitAuthorization.expiresAtMs
+      ) {
+        // The authorizer may perform awaited work after committing while its
+        // outer lock is still held. Recheck at the actual coordinator return
+        // boundary so that work cannot consume the validity window or hide a
+        // clock rollback behind an already-successful commit.
+        throw new Error('Trusted signer prompt start expired before acknowledgement');
+      }
+      return committed;
     } finally {
       ACTIVE_PROMPT_START_ATTEMPTS.delete(capability);
     }
@@ -384,6 +561,9 @@ export class TrustedSignerCapabilityCoordinator {
   ): Promise<TrustedSignerCapabilityRecord> {
     const capability = TrustedSignerCapabilitySchema.parse(input.capability);
     return this.#serialized(capability, async () => {
+      if (ACTIVE_PROMPT_START_ATTEMPTS.has(capability)) {
+        throw new Error('Trusted signer completion is blocked during prompt authorization');
+      }
       const record = await this.#readRequired(capability);
       const next = completeTrustedSignerCapability({ ...input, record });
       if (next.revision !== record.revision) await this.#persistence.write(capability, next);
@@ -394,6 +574,9 @@ export class TrustedSignerCapabilityCoordinator {
   async cancel(input: TrustedSignerCapabilityCancelInput): Promise<TrustedSignerCapabilityRecord> {
     const capability = TrustedSignerCapabilitySchema.parse(input.capability);
     return this.#serialized(capability, async () => {
+      if (ACTIVE_PROMPT_START_ATTEMPTS.has(capability)) {
+        throw new Error('Trusted signer cancellation is blocked during prompt authorization');
+      }
       const record = await this.#readRequired(capability);
       const next = cancelTrustedSignerCapability({ ...input, record });
       await this.#persistence.write(capability, next);

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { validateReviewedApiIntentSigningCommand } from '../../src/bridge/reviewed-message-signing';
 import type { AuthenticatedDocumentBinding } from '../../src/bridge/authenticated-document';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../../src/bridge/authenticated-wallet-session';
 import {
   markTrustedSignerCancelledPendingAck,
   markTrustedSignerConsumedPendingAck,
@@ -42,13 +43,21 @@ const DOCUMENT_B = {
 const SIGNER_ORIGIN = 'https://signer.desk.example';
 const EXTENSION_ID = 'abcdefghijklmnopabcdefghijklmnop';
 const CAPABILITY = 'A'.repeat(43);
+const commitPromptStarted = async (): Promise<void> => undefined;
 
 class MemoryStorage implements ReviewedMessageWorkflowStorage {
   readonly values = new Map<string, unknown>();
+  readonly writes: Readonly<Record<string, unknown>>[] = [];
   failNextRemove = false;
+  failAfterSetNumber: number | null = null;
+  afterGet: (() => void) | null = null;
 
   async get(keyName: string): Promise<Record<string, unknown>> {
-    return this.values.has(keyName) ? { [keyName]: structuredClone(this.values.get(keyName)) } : {};
+    const result = this.values.has(keyName)
+      ? { [keyName]: structuredClone(this.values.get(keyName)) }
+      : {};
+    this.afterGet?.();
+    return result;
   }
 
   async getAll(): Promise<Record<string, unknown>> {
@@ -58,8 +67,12 @@ class MemoryStorage implements ReviewedMessageWorkflowStorage {
   }
 
   async set(items: Record<string, unknown>): Promise<void> {
+    this.writes.push(structuredClone(items));
     for (const [keyName, value] of Object.entries(items)) {
       this.values.set(keyName, structuredClone(value));
+    }
+    if (this.writes.length === this.failAfterSetNumber) {
+      throw new Error('simulated ambiguous storage write');
     }
   }
 
@@ -102,6 +115,7 @@ class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrust
     | Readonly<{ status: 'nonterminal' }>;
   failNextAck = false;
   failStartAt: 'before_persist' | 'after_issued' | null = null;
+  ignoreRequestExpiryCeiling = false;
   startCalls = 0;
   navigationCalls = 0;
   recoverCalls = 0;
@@ -123,7 +137,13 @@ class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrust
       requestId: input.requestId,
       capability: CAPABILITY,
       issuedAtMs: NOW_MS,
-      expiresAtMs: NOW_MS + 60_000,
+      expiresAtMs: this.ignoreRequestExpiryCeiling
+        ? NOW_MS + 60_000
+        : Math.min(
+            input.requestExpiresAtMs ?? input.resourceExpiresAtMs,
+            input.resourceExpiresAtMs,
+            NOW_MS + 60_000,
+          ),
       recoveryExpiresAtMs: input.resourceExpiresAtMs,
       context: {
         ...input.context,
@@ -152,15 +172,24 @@ class FakeReviewedMessageTrustedSignerController implements ReviewedMessageTrust
       expiresAtMs: request.body.expiresAtMs,
       recoveryExpiresAtMs: request.body.recoveryExpiresAtMs,
     };
-    await input.persistOuterCorrelation(issued);
+    const issuedReceipt = await input.persistOuterCorrelation(issued, {
+      notBeforeMs: NOW_MS,
+      expiresAtMs: request.body.expiresAtMs,
+    });
     if (this.failStartAt === 'after_issued') throw new Error('failed after issuance');
     const correlation = {
       ...issued,
       phase: 'launch_attempted' as const,
-      launchAttemptedAtMs: NOW_MS,
+      launchAttemptedAtMs: issuedReceipt.persistedAtMs,
     };
-    await input.persistLaunchAttempted(correlation);
-    await input.assertBeforeLaunch(correlation, request);
+    const markerReceipt = await input.persistLaunchAttempted(correlation, {
+      notBeforeMs: correlation.launchAttemptedAtMs,
+      expiresAtMs: request.body.expiresAtMs,
+    });
+    await input.assertBeforeLaunch(correlation, request, {
+      notBeforeMs: markerReceipt.persistedAtMs,
+      expiresAtMs: request.body.expiresAtMs,
+    });
     this.navigationCalls += 1;
     return { correlation };
   }
@@ -219,7 +248,7 @@ async function fixture() {
   const command = {
     type: 'SIGN_REVIEWED_API_INTENT' as const,
     tabId: 7,
-    origin: 'https://collectorcrypt.com',
+    origin: 'https://collectorcrypt.com' as const,
     routeKey: 'https://collectorcrypt.com/assets/solana/example',
     targetMint: key(4),
     address,
@@ -257,15 +286,40 @@ async function fixture() {
   return { address, command, validated, signingId, response };
 }
 
+function walletSessionFor(
+  data: Awaited<ReturnType<typeof fixture>>,
+  authenticatedDocument: AuthenticatedDocumentBinding = DOCUMENT_A,
+  overrides: Partial<AuthenticatedWalletSessionPrelaunchSnapshot> = {},
+): AuthenticatedWalletSessionPrelaunchSnapshot {
+  return {
+    confirmationId: '11111111-1111-4111-8111-111111111111',
+    revision: 1,
+    address: data.address,
+    sidePanelDocumentId: 'side-panel-document',
+    binding: {
+      tabId: data.command.tabId,
+      origin: data.command.origin,
+      routeKey: data.command.routeKey,
+      targetMint: data.command.targetMint,
+      chain: data.command.chain,
+    },
+    authenticatedDocument,
+    prelaunchVerifiedAtMs: NOW_MS,
+    sessionExpiresAtMs: NOW_MS + 15 * 60_000,
+    ...overrides,
+  };
+}
+
 function setup(
   trustedSignerController: ReviewedMessageTrustedSignerController | null = null,
-  configuration: { signerOrigin?: string; extensionId?: string } = {},
+  configuration: { signerOrigin?: string; extensionId?: string; now?: () => number } = {},
 ) {
   const storage = new MemoryStorage();
-  const store = new ReviewedMessageWorkflowStore(storage, () => NOW_MS);
+  const now = configuration.now ?? (() => NOW_MS);
+  const store = new ReviewedMessageWorkflowStore(storage, now);
   const coordinator = new ReviewedMessageSigningCoordinator(
     store,
-    () => NOW_MS,
+    now,
     trustedSignerController === null
       ? null
       : {
@@ -298,8 +352,10 @@ async function persistReviewedMessageTrustedSignerHandoff(input: {
     created,
     {
       promptClaim: createReviewedMessagePromptPrelaunchClaim({
+        record: created,
         requestId: input.requestId,
         requestedAtMs: NOW_MS,
+        walletSession: walletSessionFor(input.data),
       }),
     },
     NOW_MS,
@@ -342,6 +398,255 @@ async function persistReviewedMessageTrustedSignerHandoff(input: {
 }
 
 describe('persisted reviewed-message prompt workflow', () => {
+  it('persists only an exact minimal wallet-session reference and makes it immutable', async () => {
+    const value = setup();
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    await value.store.create(created);
+    const requestId = '82e6069c-6a1d-42b8-bc5d-03c02cdff076';
+    const session = walletSessionFor(data);
+    await expect(
+      updateReviewedMessageWorkflowRecord(
+        created,
+        { promptClaim: { requestId, requestedAtMs: NOW_MS } as never },
+        NOW_MS,
+      ),
+    ).rejects.toThrow();
+    const promptClaim = createReviewedMessagePromptPrelaunchClaim({
+      record: created,
+      requestId,
+      requestedAtMs: NOW_MS,
+      walletSession: session,
+    });
+    expect(promptClaim).toEqual({
+      phase: 'prelaunch',
+      requestId,
+      requestedAtMs: NOW_MS,
+      walletSession: {
+        confirmationId: session.confirmationId,
+        revision: 1,
+        sidePanelDocumentId: session.sidePanelDocumentId,
+        prelaunchVerifiedAtMs: session.prelaunchVerifiedAtMs,
+        sessionExpiresAtMs: session.sessionExpiresAtMs,
+      },
+    });
+    const serializedClaim = JSON.stringify(promptClaim);
+    expect(serializedClaim).not.toContain(data.address);
+    expect(serializedClaim).not.toContain(data.command.routeKey);
+    expect(serializedClaim).not.toContain(DOCUMENT_A.documentId);
+    expect(serializedClaim).not.toContain('nonceBase64');
+    expect(serializedClaim).not.toContain('signatureBase64');
+    expect(serializedClaim).not.toContain('capability');
+    expect(serializedClaim).not.toContain('claimId');
+
+    const claimed = await updateReviewedMessageWorkflowRecord(created, { promptClaim }, NOW_MS);
+    expect(claimed.version).toBe(4);
+    await value.store.replace(created, claimed);
+    const publicInterrupted = await value.store.listInterrupted();
+    expect(JSON.stringify(publicInterrupted)).not.toContain(session.confirmationId);
+    expect(JSON.stringify(publicInterrupted)).not.toContain(session.sidePanelDocumentId);
+    const [keyName, raw] = value.storage.onlyEntry();
+    expect(keyName).toBe(`desk:reviewed-message:v4:${data.signingId}`);
+
+    value.storage.values.set(keyName, {
+      ...raw,
+      promptClaim: {
+        ...(raw.promptClaim as Record<string, unknown>),
+        walletSession: {
+          ...((raw.promptClaim as { walletSession: Record<string, unknown> }).walletSession ?? {}),
+          confirmationId: '33333333-3333-4333-8333-333333333333',
+        },
+      },
+    });
+    await expect(value.store.get(data.signingId)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_TAMPERED',
+    });
+
+    value.storage.values.set(keyName, {
+      ...structuredClone(claimed),
+      promptClaim: {
+        ...structuredClone(claimed.promptClaim),
+        walletSession: {
+          ...structuredClone(claimed.promptClaim!.walletSession),
+          capability: CAPABILITY,
+        },
+      },
+    });
+    await expect(value.store.get(data.signingId)).rejects.toThrow();
+
+    value.storage.values.set(keyName, structuredClone(claimed));
+    const replacementClaim = createReviewedMessagePromptPrelaunchClaim({
+      record: claimed,
+      requestId,
+      requestedAtMs: NOW_MS,
+      walletSession: walletSessionFor(data, DOCUMENT_A, {
+        confirmationId: '44444444-4444-4444-8444-444444444444',
+      }),
+    });
+    const replaced = await updateReviewedMessageWorkflowRecord(
+      claimed,
+      { promptClaim: replacementClaim },
+      NOW_MS,
+    );
+    await expect(value.store.replace(claimed, replaced)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_CHANGED',
+    });
+  });
+
+  it('requires one exact nonexpired wallet session before either message prompt path', async () => {
+    const data = await fixture();
+    const invalidSessions = [
+      walletSessionFor(data, DOCUMENT_A, { address: key(99) }),
+      walletSessionFor(data, DOCUMENT_A, {
+        binding: { ...walletSessionFor(data).binding, tabId: data.command.tabId + 1 },
+      }),
+      walletSessionFor(data, DOCUMENT_B),
+      walletSessionFor(data, DOCUMENT_A, { sessionExpiresAtMs: NOW_MS }),
+    ];
+
+    for (const walletSession of invalidSessions) {
+      const direct = setup();
+      const requestSignature = vi.fn(data.response);
+      await expect(
+        direct.coordinator.sign({
+          signingId: data.signingId,
+          command: data.command,
+          authenticatedDocument: DOCUMENT_A,
+          validated: data.validated,
+          expiresAtMs: NOW_MS + 300_000,
+          walletSession,
+          requestSignature,
+          assertExecutionContext: async () => undefined,
+          assertPostPrompt: async () => data.validated,
+        }),
+      ).rejects.toThrow(/wallet session reference is invalid/i);
+      expect(requestSignature).not.toHaveBeenCalled();
+      await expect(direct.store.get(data.signingId)).resolves.toMatchObject({ promptClaim: null });
+
+      const controller = new FakeReviewedMessageTrustedSignerController({
+        status: 'unavailable',
+      });
+      const trusted = setup(controller);
+      await expect(
+        trusted.coordinator.launchTrustedSigner({
+          signingId: data.signingId,
+          command: data.command,
+          authenticatedDocument: DOCUMENT_A,
+          validated: data.validated,
+          expiresAtMs: NOW_MS + 300_000,
+          walletSession,
+          assertLaunchContext: async () => undefined,
+        }),
+      ).rejects.toThrow(/wallet session reference is invalid/i);
+      expect(controller.startCalls).toBe(0);
+      await expect(trusted.store.get(data.signingId)).resolves.toBeNull();
+    }
+  });
+
+  it('reuses the prevalidated prompt time when storage advances the clock before first create', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'nonterminal' });
+    let currentNowMs = NOW_MS;
+    const value = setup(controller, { now: () => currentNowMs });
+    value.storage.afterGet = () => {
+      currentNowMs = NOW_MS + 1;
+    };
+
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
+        assertLaunchContext: async () => undefined,
+      }),
+    ).resolves.toEqual({ status: 'launched' });
+
+    const record = await value.store.get(data.signingId);
+    expect(record).toMatchObject({
+      createdAtMs: NOW_MS,
+      promptClaim: { requestedAtMs: NOW_MS },
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+    expect(controller.startCalls).toBe(1);
+  });
+
+  it('atomically creates a first trusted workflow with its recoverable prompt claim', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'nonterminal' });
+    const value = setup(controller);
+    value.storage.failAfterSetNumber = 1;
+
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
+        assertLaunchContext: async () => undefined,
+      }),
+    ).rejects.toThrow(/ambiguous storage write/i);
+
+    expect(controller.startCalls).toBe(0);
+    expect(value.storage.writes).toHaveLength(1);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      revision: 1,
+      promptClaim: { phase: 'prelaunch', requestedAtMs: NOW_MS },
+      trustedSignerHandoff: null,
+    });
+    await expect(value.store.listInterrupted()).resolves.toEqual([
+      expect.objectContaining({
+        signingId: data.signingId,
+        requestedAtMs: NOW_MS,
+        trustedSignerHandoffPhase: null,
+      }),
+    ]);
+  });
+
+  it('rejects a prompt claim whose request predates its persisted prelaunch verification', async () => {
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+
+    await expect(
+      updateReviewedMessageWorkflowRecord(
+        created,
+        {
+          promptClaim: {
+            phase: 'prelaunch',
+            requestId: '72e6069c-6a1d-42b8-bc5d-03c02cdff076',
+            requestedAtMs: NOW_MS,
+            walletSession: {
+              confirmationId: walletSessionFor(data).confirmationId,
+              revision: 1,
+              sidePanelDocumentId: walletSessionFor(data).sidePanelDocumentId,
+              prelaunchVerifiedAtMs: NOW_MS + 1,
+              sessionExpiresAtMs: NOW_MS + 60_000,
+            },
+          },
+        },
+        NOW_MS + 1,
+      ),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_TAMPERED' });
+  });
+
   it('persists a nonsecret signer launch through atomic completion and ACK cleanup', async () => {
     const value = setup();
     const data = await fixture();
@@ -359,8 +664,10 @@ describe('persisted reviewed-message prompt workflow', () => {
       created,
       {
         promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record: created,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(data),
         }),
       },
       NOW_MS,
@@ -492,8 +799,10 @@ describe('persisted reviewed-message prompt workflow', () => {
       created,
       {
         promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record: created,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(data),
         }),
       },
       NOW_MS,
@@ -555,6 +864,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: created.expiresAtMs,
+        walletSession: walletSessionFor(data),
         requestSignature,
         assertExecutionContext: async () => undefined,
         assertPostPrompt: async () => data.validated,
@@ -586,7 +896,11 @@ describe('persisted reviewed-message prompt workflow', () => {
     };
     const assertLaunchContext = vi.fn(async () => undefined);
     await expect(
-      value.coordinator.launchTrustedSigner({ ...common, assertLaunchContext }),
+      value.coordinator.launchTrustedSigner({
+        ...common,
+        walletSession: walletSessionFor(data),
+        assertLaunchContext,
+      }),
     ).resolves.toEqual({ status: 'launched' });
     expect(controller.startCalls).toBe(1);
     expect(assertLaunchContext).toHaveBeenCalledWith(DOCUMENT_A);
@@ -621,6 +935,188 @@ describe('persisted reviewed-message prompt workflow', () => {
     await expect(value.store.listInterrupted()).resolves.toEqual([]);
   });
 
+  it.each([
+    ['outer issuance write', 'outer_write', 'rollback'],
+    ['outer issuance write', 'outer_write', 'inclusive expiry'],
+    ['outer issuance post-write receipt', 'outer_postwrite', 'rollback'],
+    ['outer issuance post-write receipt', 'outer_postwrite', 'inclusive expiry'],
+    ['launch-marker write', 'marker_write', 'rollback'],
+    ['launch-marker write', 'marker_write', 'inclusive expiry'],
+    ['launch-marker post-write receipt', 'marker_postwrite', 'rollback'],
+    ['launch-marker post-write receipt', 'marker_postwrite', 'inclusive expiry'],
+    ['final launch authorization', 'authorization', 'rollback'],
+    ['final launch authorization', 'authorization', 'inclusive expiry'],
+  ] as const)('rejects reviewed-message signer %s on %s (%s)', async (_label, stage, fault) => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'unavailable',
+    });
+    let stableNowMs = NOW_MS;
+    let oneShotNowMs: number | null = null;
+    const now = () => {
+      if (oneShotNowMs === null) return stableNowMs;
+      const sampled = oneShotNowMs;
+      oneShotNowMs = null;
+      return sampled;
+    };
+    const value = setup(controller, { now });
+
+    const realStart = controller.start.bind(controller);
+    vi.spyOn(controller, 'start').mockImplementation((input) =>
+      realStart({
+        ...input,
+        persistOuterCorrelation: async (correlation, bounds) => {
+          if (stage !== 'outer_write') {
+            return input.persistOuterCorrelation(correlation, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.persistOuterCorrelation(correlation, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+        persistLaunchAttempted: async (correlation, bounds) => {
+          if (stage !== 'marker_write') {
+            return input.persistLaunchAttempted(correlation, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.persistLaunchAttempted(correlation, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+        assertBeforeLaunch: async (correlation, request, bounds) => {
+          if (stage !== 'authorization') {
+            return input.assertBeforeLaunch(correlation, request, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.assertBeforeLaunch(correlation, request, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+      }),
+    );
+
+    const realReplace = value.store.replace.bind(value.store);
+    let postWriteFaultInjected = false;
+    vi.spyOn(value.store, 'replace').mockImplementation(async (expected, next) => {
+      await realReplace(expected, next);
+      const phase = next.trustedSignerHandoff?.phase;
+      const targetsStage =
+        (stage === 'outer_postwrite' && phase === 'issued') ||
+        (stage === 'marker_postwrite' && phase === 'launch_attempted');
+      if (targetsStage && !postWriteFaultInjected) {
+        postWriteFaultInjected = true;
+        oneShotNowMs =
+          fault === 'rollback' ? next.updatedAtMs - 1 : next.trustedSignerHandoff!.expiresAtMs;
+      }
+    });
+
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
+        assertLaunchContext: async () => undefined,
+      }),
+    ).rejects.toThrow(/clock|expired|bounds/i);
+    expect(controller.navigationCalls).toBe(0);
+    if (stage === 'marker_postwrite' || stage === 'authorization') {
+      await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+        promptClaim: expect.any(Object),
+        trustedSignerHandoff: { phase: 'launch_attempted' },
+      });
+    } else {
+      await expect(value.store.get(data.signingId)).resolves.toBeNull();
+    }
+  });
+
+  it('recovers after worker recreation without requiring a still-live wallet session', async () => {
+    const data = await fixture();
+    const response = await data.response();
+    const controller = new FakeReviewedMessageTrustedSignerController({
+      status: 'completed',
+      result: { operation: 'signMessage', ...response },
+    });
+    const value = setup(controller);
+    const common = {
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+    };
+    await value.coordinator.launchTrustedSigner({
+      ...common,
+      walletSession: walletSessionFor(data, DOCUMENT_A, {
+        sessionExpiresAtMs: NOW_MS + 1,
+      }),
+      assertLaunchContext: async () => undefined,
+    });
+    expect(controller.lastRequest?.body.expiresAtMs).toBe(NOW_MS + 1);
+    expect(controller.lastRequest?.body.recoveryExpiresAtMs).toBe(common.expiresAtMs);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: {
+        expiresAtMs: NOW_MS + 1,
+        recoveryExpiresAtMs: common.expiresAtMs,
+      },
+    });
+
+    const afterSessionExpiry = NOW_MS + 1;
+    const restartedStore = new ReviewedMessageWorkflowStore(
+      value.storage,
+      () => afterSessionExpiry,
+    );
+    const restarted = new ReviewedMessageSigningCoordinator(
+      restartedStore,
+      () => afterSessionExpiry,
+      { controller, signerOrigin: SIGNER_ORIGIN, extensionId: EXTENSION_ID },
+    );
+    await expect(
+      restarted.recoverTrustedSigner({
+        ...common,
+        assertRecoveryContext: async () => undefined,
+        assertPostPrompt: async () => data.validated,
+      }),
+    ).resolves.toMatchObject({
+      status: 'completed',
+      completion: { address: data.address },
+    });
+  });
+
+  it('rejects a signer request beyond the wallet-session ceiling before navigation', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    controller.ignoreRequestExpiryCeiling = true;
+    const value = setup(controller);
+    const session = walletSessionFor(data, DOCUMENT_A, { sessionExpiresAtMs: NOW_MS + 1 });
+
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        walletSession: session,
+        assertLaunchContext: async () => undefined,
+      }),
+    ).rejects.toThrow(/prelaunch|request|resource|expiry/i);
+    expect(controller.navigationCalls).toBe(0);
+    const request = controller.lastRequest;
+    if (request === null) throw new Error('hostile trusted signer request fixture missing');
+    expect(request.body.expiresAtMs).toBeGreaterThan(session.sessionExpiresAtMs);
+    expect(request.body.recoveryExpiresAtMs).toBe(NOW_MS + 300_000);
+    await expect(value.store.get(data.signingId)).resolves.toBeNull();
+  });
+
   it('authorizes provider-time message prompts after semantic, live, CAS, and final browser checks', async () => {
     const data = await fixture();
     const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
@@ -631,6 +1127,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       authenticatedDocument: DOCUMENT_A,
       validated: data.validated,
       expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     const launched = await value.store.get(data.signingId);
@@ -656,28 +1153,64 @@ describe('persisted reviewed-message prompt workflow', () => {
     const assertFinalBrowserContext = vi.fn(async () => {
       order.push('final-browser');
     });
+    const commitPromptStarted = vi.fn(async () => {
+      order.push('capability-commit');
+    });
+    const claimWalletSessionUse = vi.fn(async (context) => {
+      order.push('wallet-session-claim');
+      expect(context.walletSession).toEqual(walletSessionFor(data));
+    });
     await expect(
       value.coordinator.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
         assertCurrentWorkflowContext,
+        claimWalletSessionUse,
         assertFinalBrowserContext,
       }),
     ).resolves.toBeUndefined();
-    expect(order).toEqual(['current-workflow', 'final-browser']);
+    expect(order).toEqual([
+      'current-workflow',
+      'wallet-session-claim',
+      'final-browser',
+      'capability-commit',
+      'final-browser',
+    ]);
+
+    order.length = 0;
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs - 1,
+        commitPromptStarted,
+        assertCurrentWorkflowContext,
+        claimWalletSessionUse,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/provider-time clock is outside the exact launched request/i);
+    expect(order).toEqual([]);
 
     assertCurrentWorkflowContext.mockRejectedValueOnce(new Error('LIVE_DOMAIN_CHANGED'));
+    claimWalletSessionUse.mockClear();
     assertFinalBrowserContext.mockClear();
     await expect(
       value.coordinator.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
         assertCurrentWorkflowContext,
+        claimWalletSessionUse,
         assertFinalBrowserContext,
       }),
     ).rejects.toThrow(/LIVE_DOMAIN_CHANGED/);
+    expect(claimWalletSessionUse).not.toHaveBeenCalled();
     expect(assertFinalBrowserContext).not.toHaveBeenCalled();
 
     const connectRequest = await createTrustedSignerRequest({
@@ -698,11 +1231,130 @@ describe('persisted reviewed-message prompt workflow', () => {
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request: connectRequest,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
         assertCurrentWorkflowContext,
+        claimWalletSessionUse,
         assertFinalBrowserContext,
       }),
     ).rejects.toThrow(/differs/i);
     expect(assertFinalBrowserContext).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the post-commit message browser proof fails after one capability commit', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    const order: string[] = [];
+    let browserProofCount = 0;
+    const assertFinalBrowserContext = vi.fn(async () => {
+      browserProofCount += 1;
+      order.push(`final-browser-${browserProofCount}`);
+      if (browserProofCount === 2) throw new Error('POST_COMMIT_BROWSER_CHANGED');
+    });
+    const commitPromptStarted = vi.fn(async () => {
+      order.push('capability-commit');
+    });
+
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        assertCurrentWorkflowContext: async () => undefined,
+        claimWalletSessionUse: async () => undefined,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/POST_COMMIT_BROWSER_CHANGED/);
+    expect(order).toEqual(['final-browser-1', 'capability-commit', 'final-browser-2']);
+    expect(assertFinalBrowserContext).toHaveBeenCalledTimes(2);
+    expect(commitPromptStarted).toHaveBeenCalledOnce();
+  });
+
+  it('keeps message abandonment queued until the capability commit releases the outer lock', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    let signalCommitEntered!: () => void;
+    const commitEntered = new Promise<void>((resolve) => {
+      signalCommitEntered = resolve;
+    });
+    let releaseCommit!: () => void;
+    const commitRelease = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+    const authorization = value.coordinator.authorizeTrustedSignerPromptStart({
+      requestId: correlation.requestId,
+      requestDigestHex: correlation.requestDigestHex,
+      request,
+      providerTimeMs: correlation.launchAttemptedAtMs,
+      assertCurrentWorkflowContext: async () => undefined,
+      claimWalletSessionUse: async () => undefined,
+      assertFinalBrowserContext: async () => undefined,
+      commitPromptStarted: async () => {
+        signalCommitEntered();
+        await commitRelease;
+      },
+    });
+    await commitEntered;
+
+    let recoveryContextEntered = false;
+    const abandonment = value.coordinator.abandonTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      assertRecoveryContext: async () => {
+        recoveryContextEntered = true;
+      },
+      assertPostPrompt: async () => data.validated,
+    });
+    await Promise.resolve();
+    expect(recoveryContextEntered).toBe(false);
+    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+
+    releaseCommit();
+    await expect(authorization).resolves.toBeUndefined();
+    await expect(abandonment).resolves.toEqual({ status: 'abandoned' });
+    expect(recoveryContextEntered).toBe(true);
+    await expect(value.store.get(data.signingId)).resolves.toBeNull();
   });
 
   it('rejects zero, wrong-phase, partial, and multiple message launch identities', async () => {
@@ -790,6 +1442,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       authenticatedDocument: DOCUMENT_A,
       validated: data.validated,
       expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     const launched = await value.store.get(data.signingId);
@@ -799,21 +1452,119 @@ describe('persisted reviewed-message prompt workflow', () => {
       throw new Error('trusted signer launch fixture missing');
     }
     const assertFinalBrowserContext = vi.fn(async () => undefined);
+    const claimWalletSessionUse = vi.fn(async () => undefined);
     await expect(
       value.coordinator.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
         assertCurrentWorkflowContext: async () => {
           const [keyName, raw] = value.storage.onlyEntry();
           await value.storage.set({
             [keyName]: { ...raw, revision: Number(raw.revision) + 1 },
           });
         },
+        claimWalletSessionUse,
         assertFinalBrowserContext,
       }),
     ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_CHANGED' });
+    expect(claimWalletSessionUse).not.toHaveBeenCalled();
     expect(assertFinalBrowserContext).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the exact outer CAS after an irreversible wallet-session claim', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    const session = walletSessionFor(data);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      walletSession: session,
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+    const assertFinalBrowserContext = vi.fn(async () => undefined);
+    const claimWalletSessionUse = vi.fn(async (context) => {
+      expect(context.walletSession).toEqual(session);
+      const [keyName, raw] = value.storage.onlyEntry();
+      await value.storage.set({
+        [keyName]: { ...raw, revision: Number(raw.revision) + 1 },
+      });
+    });
+    await expect(
+      value.coordinator.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        assertCurrentWorkflowContext: async () => undefined,
+        claimWalletSessionUse,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toMatchObject({ code: 'MESSAGE_WORKFLOW_CHANGED' });
+    expect(claimWalletSessionUse).toHaveBeenCalledOnce();
+    expect(assertFinalBrowserContext).not.toHaveBeenCalled();
+  });
+
+  it('reconstructs the exact wallet-session snapshot after worker recreation', async () => {
+    const data = await fixture();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
+    const session = walletSessionFor(data);
+    await value.coordinator.launchTrustedSigner({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      walletSession: session,
+      assertLaunchContext: async () => undefined,
+    });
+    const launched = await value.store.get(data.signingId);
+    const correlation = launched?.trustedSignerHandoff;
+    const request = controller.lastRequest;
+    if (correlation?.phase !== 'launch_attempted' || request === null) {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    const restartedStore = new ReviewedMessageWorkflowStore(value.storage, () => NOW_MS);
+    const restarted = new ReviewedMessageSigningCoordinator(restartedStore, () => NOW_MS, {
+      controller,
+      signerOrigin: SIGNER_ORIGIN,
+      extensionId: EXTENSION_ID,
+    });
+    const claimWalletSessionUse = vi.fn(async (context) => {
+      expect(context.walletSession).toEqual(session);
+    });
+    const assertFinalBrowserContext = vi.fn(async (context) => {
+      expect(context.walletSession).toEqual(session);
+    });
+    await expect(
+      restarted.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        assertCurrentWorkflowContext: async () => undefined,
+        claimWalletSessionUse,
+        assertFinalBrowserContext,
+      }),
+    ).resolves.toBeUndefined();
+    expect(claimWalletSessionUse).toHaveBeenCalledOnce();
+    expect(assertFinalBrowserContext).toHaveBeenCalledTimes(2);
   });
 
   it('cleans only known prelaunch failures and retains durable launch ambiguity', async () => {
@@ -836,6 +1587,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       await expect(
         value.coordinator.launchTrustedSigner({
           ...common,
+          walletSession: walletSessionFor(data),
           assertLaunchContext: async () => undefined,
         }),
       ).rejects.toThrow(/failed/);
@@ -851,6 +1603,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     await expect(
       ambiguous.coordinator.launchTrustedSigner({
         ...common,
+        walletSession: walletSessionFor(data),
         assertLaunchContext: async () => {
           throw new Error('active document changed');
         },
@@ -879,6 +1632,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
         assertLaunchContext,
       }),
     ).rejects.toThrow(/differs/);
@@ -910,6 +1664,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     };
     await value.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     const recoverInput = {
@@ -970,6 +1725,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     const unavailable = setup(unavailableController);
     await unavailable.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     await expect(
@@ -984,6 +1740,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     const nonterminal = setup(nonterminalController);
     await nonterminal.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     await expect(
@@ -1001,6 +1758,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     const completed = setup(completedController);
     await completed.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     await expect(
@@ -1032,6 +1790,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     };
     await value.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     await expect(
@@ -1073,6 +1832,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     };
     await value.coordinator.launchTrustedSigner({
       ...common,
+      walletSession: walletSessionFor(data),
       assertLaunchContext: async () => undefined,
     });
     await expect(
@@ -1105,8 +1865,10 @@ describe('persisted reviewed-message prompt workflow', () => {
       created,
       {
         promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record: created,
           requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
           requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(data),
         }),
       },
       NOW_MS,
@@ -1166,8 +1928,10 @@ describe('persisted reviewed-message prompt workflow', () => {
       otherCreated,
       {
         promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record: otherCreated,
           requestId: correlation.requestId,
           requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(data, DOCUMENT_B),
         }),
       },
       NOW_MS,
@@ -1198,6 +1962,23 @@ describe('persisted reviewed-message prompt workflow', () => {
     });
   });
 
+  it('rejects a reviewed-message update whose clock precedes the current revision', async () => {
+    const data = await fixture();
+    const created = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    const advanced = await updateReviewedMessageWorkflowRecord(created, {}, NOW_MS + 2);
+
+    await expect(updateReviewedMessageWorkflowRecord(advanced, {}, NOW_MS + 1)).rejects.toThrow(
+      /clock moved backwards/i,
+    );
+  });
+
   it('serializes concurrent calls, prompts once, and reuses the authenticated completion', async () => {
     const value = setup();
     const data = await fixture();
@@ -1208,6 +1989,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       authenticatedDocument: DOCUMENT_A,
       validated: data.validated,
       expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
       requestSignature,
       assertExecutionContext: async () => undefined,
       assertPostPrompt: async () => data.validated,
@@ -1239,10 +2021,12 @@ describe('persisted reviewed-message prompt workflow', () => {
     const claimed = await updateReviewedMessageWorkflowRecord(
       record,
       {
-        promptClaim: {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record,
           requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
           requestedAtMs: NOW_MS,
-        },
+          walletSession: walletSessionFor(data),
+        }),
       },
       NOW_MS,
     );
@@ -1254,6 +2038,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       authenticatedDocument: DOCUMENT_A,
       validated: data.validated,
       expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
       requestSignature,
       assertExecutionContext: async () => undefined,
       assertPostPrompt: async () => data.validated,
@@ -1287,6 +2072,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data, authenticatedDocument),
         requestSignature,
         assertExecutionContext: async (expectedDocument) => {
           if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
@@ -1316,6 +2102,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
         requestSignature,
         assertExecutionContext: async (_document, phase) => {
           if (phase === 'wallet_prompt') throw new Error('TARGET_OWNER_MISMATCH');
@@ -1338,6 +2125,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
         requestSignature,
         assertExecutionContext: async () => undefined,
         assertPostPrompt: async () => {
@@ -1364,6 +2152,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data, authenticatedDocument),
         requestSignature,
         assertExecutionContext: async (expectedDocument, phase) => {
           if (phase === 'post_wallet') currentDocument = DOCUMENT_B;
@@ -1407,6 +2196,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
         requestSignature: async () => ({
           ...(await data.response()),
           signedMessageBase64: bytesToBase64(new TextEncoder().encode('changed')),
@@ -1425,6 +2215,7 @@ describe('persisted reviewed-message prompt workflow', () => {
       authenticatedDocument: DOCUMENT_A,
       validated: data.validated,
       expiresAtMs: NOW_MS + 300_000,
+      walletSession: walletSessionFor(data),
       requestSignature: vi.fn(data.response),
       assertExecutionContext: async () => undefined,
       assertPostPrompt: async () => data.validated,
@@ -1449,6 +2240,7 @@ describe('persisted reviewed-message prompt workflow', () => {
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
         requestSignature,
         assertExecutionContext: async () => undefined,
         assertPostPrompt: async () => {
@@ -1535,10 +2327,12 @@ describe('persisted reviewed-message prompt workflow', () => {
     const claimed = await updateReviewedMessageWorkflowRecord(
       record,
       {
-        promptClaim: {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record,
           requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
           requestedAtMs: NOW_MS,
-        },
+          walletSession: walletSessionFor(data),
+        }),
       },
       NOW_MS,
     );
@@ -1550,14 +2344,62 @@ describe('persisted reviewed-message prompt workflow', () => {
     expect(value.storage.values.size).toBe(0);
   });
 
+  it('rejects aliased v4 records and removes them from recovery listings and purge', async () => {
+    const value = setup();
+    const data = await fixture();
+    const record = await createReviewedMessageWorkflowRecord({
+      signingId: data.signingId,
+      command: data.command,
+      authenticatedDocument: DOCUMENT_A,
+      validated: data.validated,
+      expiresAtMs: NOW_MS + 300_000,
+      nowMs: NOW_MS,
+    });
+    const claimed = await updateReviewedMessageWorkflowRecord(
+      record,
+      {
+        promptClaim: createReviewedMessagePromptPrelaunchClaim({
+          record,
+          requestId: 'a2e6069c-6a1d-42b8-bc5d-03c02cdff076',
+          requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(data),
+        }),
+      },
+      NOW_MS,
+    );
+    await value.store.createPromptClaimed(claimed);
+    const aliasSigningId = `${data.signingId}:alias`;
+    const aliasKey = `desk:reviewed-message:v4:${aliasSigningId}`;
+    value.storage.values.set(aliasKey, structuredClone(claimed));
+
+    await expect(value.store.get(aliasSigningId)).rejects.toMatchObject({
+      code: 'MESSAGE_WORKFLOW_TAMPERED',
+    });
+    await expect(value.store.listInterrupted()).resolves.toEqual([
+      expect.objectContaining({ signingId: data.signingId }),
+    ]);
+    expect(value.storage.values.has(aliasKey)).toBe(false);
+
+    value.storage.values.set(aliasKey, structuredClone(claimed));
+    await expect(value.store.purgeInvalidOrExpired()).resolves.toBe(1);
+    expect(value.storage.values.has(aliasKey)).toBe(false);
+    expect(value.storage.values.has(`desk:reviewed-message:v4:${data.signingId}`)).toBe(true);
+  });
+
   it('purges obsolete privacy-sensitive exact-family versions and preserves unrelated storage', async () => {
     const value = setup();
+    value.storage.values.set('desk:reviewed-message:v3:api:offer_attempt:legacy', {
+      promptClaim: { walletSession: 'missing-v4-reference' },
+    });
     value.storage.values.set('desk:reviewed-message:v2:api:offer_attempt:legacy', {
       signatureBase64: 'sensitive-v2-signature',
     });
     value.storage.values.set('desk:reviewed-message:v1:', { keep: true });
     value.storage.values.set('unrelated:setting', { keep: true });
-    await expect(value.store.purgeInvalidOrExpired()).resolves.toBe(2);
+    await expect(value.store.purgeInvalidOrExpired()).resolves.toBe(3);
+    expect(value.storage.values.has('desk:reviewed-message:v3:api:offer_attempt:legacy')).toBe(
+      false,
+    );
     expect(value.storage.values.has('desk:reviewed-message:v2:api:offer_attempt:legacy')).toBe(
       false,
     );

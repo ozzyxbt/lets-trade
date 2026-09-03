@@ -1,7 +1,6 @@
 import { bytesToBase64 } from '@desk/domain';
 import {
   TrustedSignerCapabilityRecordSchema,
-  type TrustedSignerCapabilityRecord,
   type TrustedSignerResult,
 } from '@desk/wallet-transport';
 import { describe, expect, it } from 'vitest';
@@ -11,6 +10,7 @@ import {
   markTrustedSignerConsumedPendingAck,
   TrustedSignerHandoffController,
   TrustedSignerOuterCorrelationSchema,
+  type StartTrustedSignerHandoffInput,
   type TrustedSignerHandoffMarketplaceContext,
   type TrustedSignerHandoffOperation,
   type TrustedSignerHandoffRuntime,
@@ -62,17 +62,21 @@ class FakeRuntime implements TrustedSignerHandoffRuntime {
   readonly cancelAckInputs: CancelAckInput[] = [];
   recovered: TrustedSignerRuntimeTerminalRequest | null = null;
   order?: string[];
+  persistedAtMs: number | null = null;
 
-  async issue(input: IssueInput): Promise<TrustedSignerCapabilityRecord> {
+  async issue(input: IssueInput): ReturnType<TrustedSignerHandoffRuntime['issue']> {
     this.order?.push('runtime.issue');
     this.issueInputs.push(input);
-    return TrustedSignerCapabilityRecordSchema.parse({
-      version: 1,
-      revision: 0,
-      phase: 'pending',
-      expectedSignerTabId: input.expectedSignerTabId,
-      request: input.request,
-    });
+    return {
+      record: TrustedSignerCapabilityRecordSchema.parse({
+        version: 1,
+        revision: 0,
+        phase: 'pending',
+        expectedSignerTabId: input.expectedSignerTabId,
+        request: input.request,
+      }),
+      persistedAtMs: this.persistedAtMs ?? input.nowMs,
+    };
   }
 
   async recoverCompletedForRequest(
@@ -190,17 +194,27 @@ function startInput(
   overrides: Partial<{
     context: TrustedSignerHandoffMarketplaceContext;
     operation: TrustedSignerHandoffOperation;
+    requestExpiresAtMs: number;
     resourceExpiresAtMs: number;
   }> = {},
-) {
+): StartTrustedSignerHandoffInput {
   return {
     requestId: REQUEST_ID,
     context: overrides.context ?? CONTEXT,
     resourceExpiresAtMs: overrides.resourceExpiresAtMs ?? NOW_MS + 600_000,
+    ...(overrides.requestExpiresAtMs === undefined
+      ? {}
+      : { requestExpiresAtMs: overrides.requestExpiresAtMs }),
     operation: overrides.operation ?? OPERATION,
-    persistOuterCorrelation: async () => undefined,
-    assertBeforeLaunch: async () => undefined,
-    persistLaunchAttempted: async () => undefined,
+    persistOuterCorrelation: async (_correlation, bounds) => ({
+      persistedAtMs: bounds.notBeforeMs,
+    }),
+    assertBeforeLaunch: async (_correlation, _request, bounds) => ({
+      authorizedAtMs: bounds.notBeforeMs,
+    }),
+    persistLaunchAttempted: async (_correlation, bounds) => ({
+      persistedAtMs: bounds.notBeforeMs,
+    }),
   };
 }
 
@@ -253,18 +267,21 @@ describe('trusted signer two-phase handoff controller', () => {
 
     const started = await controller.start({
       ...startInput(),
-      persistOuterCorrelation: async (correlation) => {
+      persistOuterCorrelation: async (correlation, bounds) => {
         order.push('outer.issued');
         persisted.push(correlation);
+        return { persistedAtMs: bounds.notBeforeMs };
       },
-      assertBeforeLaunch: async (correlation, request) => {
+      assertBeforeLaunch: async (correlation, request, bounds) => {
         order.push('outer.assert');
         expect(correlation.phase).toBe('launch_attempted');
         transientAssertedRequest = request;
+        return { authorizedAtMs: bounds.notBeforeMs };
       },
-      persistLaunchAttempted: async (correlation) => {
+      persistLaunchAttempted: async (correlation, bounds) => {
         order.push('outer.launch_attempted');
         persisted.push(correlation);
+        return { persistedAtMs: bounds.notBeforeMs };
       },
     });
 
@@ -358,6 +375,17 @@ describe('trusted signer two-phase handoff controller', () => {
     expect(beforeIssue.tabs.updates).toEqual([]);
     expect(beforeIssue.tabs.removes).toEqual([TAB_ID]);
 
+    const rollbackBeforeMarkerTimes = [NOW_MS, NOW_MS + 2, NOW_MS + 1];
+    const rollbackBeforeMarker = setup({
+      now: () => rollbackBeforeMarkerTimes.shift() ?? NOW_MS + 1,
+    });
+    await expect(rollbackBeforeMarker.controller.start(startInput())).rejects.toThrow(
+      /clock moved backwards/i,
+    );
+    expect(rollbackBeforeMarker.runtime.issueInputs).toHaveLength(1);
+    expect(rollbackBeforeMarker.tabs.updates).toEqual([]);
+    expect(rollbackBeforeMarker.tabs.removes).toEqual([TAB_ID]);
+
     const beforeNavigationTimes = [NOW_MS, NOW_MS, NOW_MS, NOW_MS + 120_000];
     const beforeNavigation = setup({
       now: () => beforeNavigationTimes.shift() ?? NOW_MS + 120_000,
@@ -366,6 +394,108 @@ describe('trusted signer two-phase handoff controller', () => {
     expect(beforeNavigation.runtime.issueInputs).toHaveLength(1);
     expect(beforeNavigation.tabs.updates).toEqual([]);
     expect(beforeNavigation.tabs.removes).toEqual([TAB_ID]);
+
+    const rollbackTimes = [NOW_MS, NOW_MS, NOW_MS + 2, NOW_MS + 1];
+    const rollbackBeforeNavigation = setup({
+      now: () => rollbackTimes.shift() ?? NOW_MS + 1,
+    });
+    await expect(rollbackBeforeNavigation.controller.start(startInput())).rejects.toThrow(
+      /expired/u,
+    );
+    expect(rollbackBeforeNavigation.runtime.issueInputs).toHaveLength(1);
+    expect(rollbackBeforeNavigation.tabs.updates).toEqual([]);
+    expect(rollbackBeforeNavigation.tabs.removes).toEqual([TAB_ID]);
+  });
+
+  it.each([
+    ['runtime persistence', 'runtime', NOW_MS - 1],
+    ['runtime persistence inclusive expiry', 'runtime', NOW_MS + 120_000],
+    ['outer issuance persistence', 'outer', NOW_MS - 1],
+    ['outer issuance persistence inclusive expiry', 'outer', NOW_MS + 120_000],
+    ['launch marker persistence', 'marker', NOW_MS - 1],
+    ['launch marker persistence inclusive expiry', 'marker', NOW_MS + 120_000],
+    ['final authorization', 'authorization', NOW_MS - 1],
+    ['final authorization inclusive expiry', 'authorization', NOW_MS + 120_000],
+  ] as const)(
+    'rejects a non-monotonic %s receipt before navigation',
+    async (_label, stage, atMs) => {
+      const value = setup();
+      if (stage === 'runtime') value.runtime.persistedAtMs = atMs;
+      const defaults = startInput();
+      await expect(
+        value.controller.start({
+          ...defaults,
+          persistOuterCorrelation:
+            stage === 'outer'
+              ? async () => ({ persistedAtMs: atMs })
+              : defaults.persistOuterCorrelation,
+          persistLaunchAttempted:
+            stage === 'marker'
+              ? async () => ({ persistedAtMs: atMs })
+              : defaults.persistLaunchAttempted,
+          assertBeforeLaunch:
+            stage === 'authorization'
+              ? async () => ({ authorizedAtMs: atMs })
+              : defaults.assertBeforeLaunch,
+        }),
+      ).rejects.toThrow(/bounds|expired/u);
+      expect(value.tabs.updates).toEqual([]);
+      expect(value.tabs.removes).toEqual([TAB_ID]);
+    },
+  );
+
+  it('carries each neighboring launch receipt into the next exact bounds', async () => {
+    const times = [NOW_MS, NOW_MS + 4, NOW_MS + 6, NOW_MS + 8];
+    const value = setup({ now: () => times.shift() ?? NOW_MS + 8 });
+    value.runtime.persistedAtMs = NOW_MS + 5;
+    const receivedBounds: unknown[] = [];
+
+    await expect(
+      value.controller.start({
+        ...startInput(),
+        persistOuterCorrelation: async (_correlation, bounds) => {
+          receivedBounds.push(bounds);
+          return { persistedAtMs: NOW_MS + 6 };
+        },
+        persistLaunchAttempted: async (_correlation, bounds) => {
+          receivedBounds.push(bounds);
+          return { persistedAtMs: NOW_MS + 7 };
+        },
+        assertBeforeLaunch: async (_correlation, _request, bounds) => {
+          receivedBounds.push(bounds);
+          return { authorizedAtMs: NOW_MS + 8 };
+        },
+      }),
+    ).resolves.toMatchObject({ correlation: { launchAttemptedAtMs: NOW_MS + 6 } });
+    expect(receivedBounds).toEqual([
+      { notBeforeMs: NOW_MS + 5, expiresAtMs: NOW_MS + 120_000 },
+      { notBeforeMs: NOW_MS + 6, expiresAtMs: NOW_MS + 120_000 },
+      { notBeforeMs: NOW_MS + 7, expiresAtMs: NOW_MS + 120_000 },
+    ]);
+    expect(value.tabs.updates).toHaveLength(1);
+  });
+
+  it('bounds the live request separately without shortening recovery', async () => {
+    const { controller, runtime } = setup();
+    const requestExpiresAtMs = NOW_MS + 30_000;
+
+    const started = await controller.start(startInput({ requestExpiresAtMs }));
+
+    expect(runtime.issueInputs[0]?.request.body).toMatchObject({
+      expiresAtMs: requestExpiresAtMs,
+      recoveryExpiresAtMs: NOW_MS + 600_000,
+    });
+    expect(started.correlation).toMatchObject({
+      expiresAtMs: requestExpiresAtMs,
+      recoveryExpiresAtMs: NOW_MS + 600_000,
+    });
+
+    const expired = setup();
+    await expect(
+      expired.controller.start(startInput({ requestExpiresAtMs: NOW_MS })),
+    ).rejects.toThrow(/expired/u);
+    expect(expired.tabs.creates).toEqual([]);
+    expect(expired.runtime.issueInputs).toEqual([]);
   });
 
   it('closes only a never-navigated tab and treats an update failure as ambiguous', async () => {

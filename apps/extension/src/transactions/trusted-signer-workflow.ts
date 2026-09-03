@@ -102,6 +102,8 @@ export async function assertTrustedSignerRequestMatchesWorkflow(input: {
   expectation: TrustedSignerWorkflowExpectation;
   signerOrigin: string;
   extensionId: string;
+  /** Earliest live provider-request ceiling (for example, wallet-session expiry). */
+  requestExpiresAtMs: number;
   resourceExpiresAtMs: number;
 }): Promise<TrustedSignerRequest> {
   const request = TrustedSignerRequestSchema.parse(input.rawRequest);
@@ -110,10 +112,13 @@ export async function assertTrustedSignerRequestMatchesWorkflow(input: {
   const extensionId = TrustedSignerExtensionIdSchema.parse(input.extensionId);
   if (
     !Number.isSafeInteger(input.resourceExpiresAtMs) ||
+    !Number.isSafeInteger(input.requestExpiresAtMs) ||
+    input.requestExpiresAtMs <= request.body.issuedAtMs ||
     input.resourceExpiresAtMs <= request.body.issuedAtMs ||
+    request.body.expiresAtMs > input.requestExpiresAtMs ||
     request.body.recoveryExpiresAtMs > input.resourceExpiresAtMs
   ) {
-    throw new Error('Trusted signer request exceeds its exact reviewed resource');
+    throw new Error('Trusted signer request exceeds its reviewed resource or provider deadline');
   }
   const common = {
     protocol: TRUSTED_SIGNER_PROTOCOL,

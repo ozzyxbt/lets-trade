@@ -1,4 +1,11 @@
-import { base64ToBytes, bytesToBase64, encodeBase58, encodeCanonicalOffer } from '@desk/domain';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  encodeBase58,
+  encodeCanonicalOffer,
+  sha256,
+} from '@desk/domain';
 import {
   buildDeterministicLegacyTransaction,
   buildReviewedDeskCancelOffer,
@@ -10,7 +17,6 @@ import {
 import {
   createTrustedSignerRequest,
   TrustedSignerCapabilityRecordSchema,
-  type TrustedSignerCapabilityRecord,
   type TrustedSignerResult,
 } from '@desk/wallet-transport';
 import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
@@ -21,6 +27,8 @@ import {
   type ReviewedTransactionCommand,
 } from '../../src/bridge/reviewed-signing';
 import type { AuthenticatedDocumentBinding } from '../../src/bridge/authenticated-document';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../../src/bridge/authenticated-wallet-session';
+import { WalletContextBindingSchema } from '../../src/bridge/wallet-session';
 import {
   markTrustedSignerCancelledPendingAck,
   markTrustedSignerConsumedPendingAck,
@@ -49,11 +57,14 @@ import {
 
 const key = (byte: number) => new PublicKey(new Uint8Array(32).fill(byte));
 const NOW_MS = 1_800_000_000_000;
+const commitPromptStarted = async (): Promise<void> => undefined;
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const SIGNER_ORIGIN = 'https://signer.desk.example';
 const EXTENSION_ID = 'a'.repeat(32);
 const TRUSTED_SIGNER_TAB_ID = 23;
 const TRUSTED_SIGNER_CLAIM_ID = 'C'.repeat(43);
+const WALLET_CONFIRMATION_ID = '11111111-1111-4111-8111-111111111111';
+const SIDE_PANEL_DOCUMENT_ID = 'side-panel-document';
 const DOCUMENT_A = {
   documentId: 'document-a',
   documentEpoch: 'document-a',
@@ -72,6 +83,28 @@ type ExecutionPhase =
   | 'send'
   | 'observe'
   | 'recovery_observe';
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  return `{${Object.entries(value as Record<string, unknown>)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([field, nested]) => `${JSON.stringify(field)}:${stableJson(nested)}`)
+    .join(',')}}`;
+}
+
+async function walletPromptClaimDigest(
+  workflowBindingDigest: string,
+  claim: unknown,
+): Promise<string> {
+  return bytesToHex(
+    await sha256(
+      new TextEncoder().encode(
+        stableJson(['desk:transaction-wallet-prompt-claim:v2', workflowBindingDigest, claim]),
+      ),
+    ),
+  );
+}
 
 class MemoryStorage implements TransactionWorkflowStorage {
   readonly values = new Map<string, unknown>();
@@ -122,16 +155,21 @@ class ExecutorTrustedSignerRuntime implements TrustedSignerHandoffRuntime {
   completedAckError: Error | null = null;
   cancelledAckError: Error | null = null;
 
-  async issue(input: TrustedSignerIssueInput): Promise<TrustedSignerCapabilityRecord> {
+  async issue(
+    input: TrustedSignerIssueInput,
+  ): Promise<Awaited<ReturnType<TrustedSignerHandoffRuntime['issue']>>> {
     if (this.issueError !== null) throw this.issueError;
     this.issueInputs.push(input);
-    return TrustedSignerCapabilityRecordSchema.parse({
-      version: 1,
-      revision: 0,
-      phase: 'pending',
-      expectedSignerTabId: input.expectedSignerTabId,
-      request: input.request,
-    });
+    return {
+      record: TrustedSignerCapabilityRecordSchema.parse({
+        version: 1,
+        revision: 0,
+        phase: 'pending',
+        expectedSignerTabId: input.expectedSignerTabId,
+        request: input.request,
+      }),
+      persistedAtMs: input.nowMs,
+    };
   }
 
   #matches(input: Readonly<{ requestId: string; requestDigestHex: string }>): boolean {
@@ -350,6 +388,29 @@ async function createCancelCommand(
   };
 }
 
+function walletSessionFor(
+  command: ReviewedTransactionCommand,
+  authenticatedDocument: AuthenticatedDocumentBinding,
+  sessionExpiresAtMs = NOW_MS + 15 * 60_000,
+): AuthenticatedWalletSessionPrelaunchSnapshot {
+  return {
+    confirmationId: WALLET_CONFIRMATION_ID,
+    revision: 1,
+    address: command.address,
+    sidePanelDocumentId: SIDE_PANEL_DOCUMENT_ID,
+    binding: WalletContextBindingSchema.parse({
+      tabId: command.tabId,
+      origin: command.origin,
+      routeKey: command.routeKey,
+      targetMint: command.targetMint,
+      chain: command.chain,
+    }),
+    authenticatedDocument,
+    prelaunchVerifiedAtMs: NOW_MS,
+    sessionExpiresAtMs,
+  };
+}
+
 type HarnessOptions = {
   action?: 'create_prep' | 'cancel';
   maxGiveNfts?: number;
@@ -403,6 +464,12 @@ async function harness(options: HarnessOptions = {}) {
   };
   const storage = new MemoryStorage();
   const now = options.now ?? (() => NOW_MS);
+  const authenticatedDocument = options.authenticatedDocument ?? DOCUMENT_A;
+  const walletSession = walletSessionFor(
+    fixture.command,
+    authenticatedDocument,
+    now() + 15 * 60_000,
+  );
   const store = new TransactionWorkflowStore(storage, now);
   const walletImplementation =
     options.wallet ??
@@ -509,7 +576,7 @@ async function harness(options: HarnessOptions = {}) {
     executor.prepare({
       workflowId,
       reviewedTransaction: fixture.command,
-      authenticatedDocument: options.authenticatedDocument ?? DOCUMENT_A,
+      authenticatedDocument,
       lastValidBlockHeight: '50',
       expiresAtMs: now() + 60 * 60_000,
     });
@@ -519,6 +586,7 @@ async function harness(options: HarnessOptions = {}) {
     storage,
     store,
     wallet,
+    walletSession,
     trustedSignerRuntime,
     trustedSignerTabs,
     trustedSignerController,
@@ -535,7 +603,7 @@ async function prepareAndSimulate(value: Awaited<ReturnType<typeof harness>>) {
 
 async function prepareSimulateAndSign(value: Awaited<ReturnType<typeof harness>>) {
   await prepareAndSimulate(value);
-  return value.executor.sign(value.workflowId);
+  return value.executor.sign(value.workflowId, value.walletSession);
 }
 
 function signReviewedTransaction(command: ReviewedTransactionCommand, maker: Keypair): string {
@@ -556,6 +624,7 @@ async function persistIssuedTrustedSignerHandoff(
         record: simulated,
         requestId,
         requestedAtMs: NOW_MS,
+        walletSession: value.walletSession,
       }),
     },
     NOW_MS,
@@ -607,6 +676,7 @@ async function cloneTransactionTrustedSignerLaunch(input: {
         record: created,
         requestId: input.requestId,
         requestedAtMs: NOW_MS,
+        walletSession: input.value.walletSession,
       }),
     },
     NOW_MS,
@@ -787,6 +857,314 @@ describe('persisted transaction workflow execution', () => {
     );
   });
 
+  it('requires an exact authenticated wallet session only when creating a new prompt', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+
+    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(
+      /authenticated wallet session is required before prompting/i,
+    );
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+      orchestration: { phase: 'awaiting_signature' },
+    });
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
+    expect(value.trustedSignerTabs.creates).toHaveLength(0);
+    expect(value.wallet).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'address',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        address: key(91).toBase58(),
+      }),
+    ],
+    [
+      'tab',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        binding: { ...session.binding, tabId: session.binding.tabId + 1 },
+      }),
+    ],
+    [
+      'origin',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        binding: {
+          ...session.binding,
+          origin: 'https://phygitals.com' as const,
+          routeKey: 'https://phygitals.com/card/example',
+        },
+      }),
+    ],
+    [
+      'route',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        binding: { ...session.binding, routeKey: `${session.binding.routeKey}?changed=1` },
+      }),
+    ],
+    [
+      'mint',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        binding: { ...session.binding, targetMint: key(92).toBase58() },
+      }),
+    ],
+    [
+      'chain',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        binding: { ...session.binding, chain: 'solana:devnet' as const },
+      }),
+    ],
+    [
+      'marketplace document',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        authenticatedDocument: DOCUMENT_B,
+      }),
+    ],
+    [
+      'revision',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({ ...session, revision: 2 }),
+    ],
+    [
+      'inclusive expiry',
+      (session: AuthenticatedWalletSessionPrelaunchSnapshot) => ({
+        ...session,
+        sessionExpiresAtMs: NOW_MS,
+      }),
+    ],
+  ])(
+    'rejects a %s-mismatched wallet session before persisting a prompt claim',
+    async (_label, mutate) => {
+      const value = await harness({ trustedSigner: true });
+      await prepareAndSimulate(value);
+
+      await expect(
+        value.executor.sign(value.workflowId, mutate(value.walletSession) as never),
+      ).rejects.toThrow(/exact-bound authenticated wallet session/i);
+      await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+        walletPromptClaim: null,
+        trustedSignerHandoff: null,
+      });
+      expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
+      expect(value.wallet).not.toHaveBeenCalled();
+    },
+  );
+
+  it('persists a detached minimal session reference and rejects legacy or tampered claims', async () => {
+    const value = await harness();
+    const simulated = await prepareAndSimulate(value);
+    const mutableSession = structuredClone(value.walletSession);
+    const claim = createTransactionWalletPromptPrelaunchClaim({
+      record: simulated,
+      requestId: '7de4ba54-d1c8-4df3-9e3d-6b3047160f72',
+      requestedAtMs: NOW_MS,
+      walletSession: mutableSession,
+    });
+    expect(claim.walletSession).toStrictEqual({
+      confirmationId: WALLET_CONFIRMATION_ID,
+      revision: 1,
+      sidePanelDocumentId: SIDE_PANEL_DOCUMENT_ID,
+      prelaunchVerifiedAtMs: value.walletSession.prelaunchVerifiedAtMs,
+      sessionExpiresAtMs: value.walletSession.sessionExpiresAtMs,
+    });
+    expect(JSON.stringify(claim.walletSession)).not.toContain(value.command.address);
+    expect(JSON.stringify(claim.walletSession)).not.toContain(value.command.routeKey);
+
+    Reflect.set(mutableSession, 'confirmationId', '22222222-2222-4222-8222-222222222222');
+    Reflect.set(mutableSession.binding, 'routeKey', `${value.command.routeKey}?mutated=1`);
+    expect(claim.walletSession).toMatchObject({
+      confirmationId: WALLET_CONFIRMATION_ID,
+      sessionExpiresAtMs: value.walletSession.sessionExpiresAtMs,
+    });
+
+    await expect(
+      updateTransactionWorkflowRecord(
+        simulated,
+        {
+          walletPromptClaim: {
+            generation: simulated.orchestration.generation,
+            requestId: claim.requestId,
+            requestedAtMs: NOW_MS,
+          } as never,
+        },
+        NOW_MS,
+      ),
+    ).rejects.toThrow();
+
+    const claimed = await updateTransactionWorkflowRecord(
+      simulated,
+      { walletPromptClaim: claim },
+      NOW_MS,
+    );
+    await value.store.replace(simulated, claimed);
+    const raw = value.storage.onlyRecord();
+    const prelaunchRollback = structuredClone(raw.value);
+    const rollbackClaim = prelaunchRollback.walletPromptClaim as Record<string, unknown>;
+    rollbackClaim.walletSession = {
+      ...(rollbackClaim.walletSession as Record<string, unknown>),
+      prelaunchVerifiedAtMs: NOW_MS + 1,
+    };
+    prelaunchRollback.walletPromptClaimBindingDigest = await walletPromptClaimDigest(
+      String(prelaunchRollback.bindingDigest),
+      rollbackClaim,
+    );
+    await expect(parseTransactionWorkflowRecord(prelaunchRollback, NOW_MS + 1)).rejects.toThrow(
+      /outside its verified session lifetime/i,
+    );
+
+    const missingReference = structuredClone(raw.value);
+    delete (missingReference.walletPromptClaim as Record<string, unknown>).walletSession;
+    await expect(parseTransactionWorkflowRecord(missingReference, NOW_MS)).rejects.toThrow();
+
+    const tamperedReference = structuredClone(raw.value);
+    const rawClaim = tamperedReference.walletPromptClaim as Record<string, unknown>;
+    rawClaim.walletSession = {
+      ...(rawClaim.walletSession as Record<string, unknown>),
+      confirmationId: '22222222-2222-4222-8222-222222222222',
+    };
+    await expect(parseTransactionWorkflowRecord(tamperedReference, NOW_MS)).rejects.toThrow(
+      /prompt binding was tampered/i,
+    );
+
+    const replacementClaim = createTransactionWalletPromptPrelaunchClaim({
+      record: claimed,
+      requestId: claim.requestId,
+      requestedAtMs: NOW_MS,
+      walletSession: {
+        ...value.walletSession,
+        confirmationId: '22222222-2222-4222-8222-222222222222',
+      },
+    });
+    const replacement = await updateTransactionWorkflowRecord(
+      claimed,
+      { walletPromptClaim: replacementClaim },
+      NOW_MS,
+    );
+    await expect(value.store.replace(claimed, replacement)).rejects.toThrow(
+      /claim identity cannot be replaced/i,
+    );
+  });
+
+  it('rejects a workflow update whose clock precedes the current durable revision', async () => {
+    const value = await harness();
+    const simulated = await prepareAndSimulate(value);
+    const advanced = await updateTransactionWorkflowRecord(simulated, {}, NOW_MS + 2);
+
+    await expect(updateTransactionWorkflowRecord(advanced, {}, NOW_MS + 1)).rejects.toThrow(
+      /clock moved backwards/i,
+    );
+  });
+
+  it('captures the supplied session before queued workflow awaits can observe caller mutation', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const mutableSession = structuredClone(value.walletSession);
+
+    const signing = value.executor.sign(value.workflowId, mutableSession);
+    Reflect.set(mutableSession, 'confirmationId', '22222222-2222-4222-8222-222222222222');
+    Reflect.set(mutableSession.binding, 'routeKey', `${value.command.routeKey}?mutated=1`);
+    const launched = await signing;
+
+    expect(launched.walletPromptClaim?.walletSession).toStrictEqual({
+      confirmationId: WALLET_CONFIRMATION_ID,
+      revision: 1,
+      sidePanelDocumentId: SIDE_PANEL_DOCUMENT_ID,
+      prelaunchVerifiedAtMs: value.walletSession.prelaunchVerifiedAtMs,
+      sessionExpiresAtMs: value.walletSession.sessionExpiresAtMs,
+    });
+  });
+
+  it('rejects signer issue and launch timestamps at the inclusive session expiry', async () => {
+    const sessionExpiresAtMs = NOW_MS + 30_000;
+
+    const atIssue = await harness();
+    const issueSimulated = await prepareAndSimulate(atIssue);
+    const issueClaim = createTransactionWalletPromptPrelaunchClaim({
+      record: issueSimulated,
+      requestId: '7de4ba54-d1c8-4df3-9e3d-6b3047160f72',
+      requestedAtMs: NOW_MS,
+      walletSession: { ...atIssue.walletSession, sessionExpiresAtMs },
+    });
+    const issueClaimed = await updateTransactionWorkflowRecord(
+      issueSimulated,
+      { walletPromptClaim: issueClaim },
+      NOW_MS,
+    );
+    await expect(
+      updateTransactionWorkflowRecord(
+        issueClaimed,
+        {
+          trustedSignerHandoff: {
+            version: 1,
+            phase: 'issued',
+            requestId: issueClaim.requestId,
+            requestDigestHex: 'ab'.repeat(32),
+            operation: 'signTransaction',
+            expectedAddress: atIssue.command.address,
+            payloadDigestHex: issueClaimed.orchestration.unsignedTransactionDigest,
+            expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+            issuedAtMs: sessionExpiresAtMs,
+            expiresAtMs: sessionExpiresAtMs + 60_000,
+            recoveryExpiresAtMs: issueClaimed.expiresAtMs,
+          },
+        },
+        sessionExpiresAtMs,
+      ),
+    ).rejects.toThrow(/handoff is invalid|outside request validity/i);
+
+    const atLaunch = await harness();
+    const launchSimulated = await prepareAndSimulate(atLaunch);
+    const launchClaim = createTransactionWalletPromptPrelaunchClaim({
+      record: launchSimulated,
+      requestId: '8de4ba54-d1c8-4df3-9e3d-6b3047160f73',
+      requestedAtMs: NOW_MS,
+      walletSession: { ...atLaunch.walletSession, sessionExpiresAtMs },
+    });
+    const launchClaimed = await updateTransactionWorkflowRecord(
+      launchSimulated,
+      { walletPromptClaim: launchClaim },
+      NOW_MS,
+    );
+    const issuedCorrelation = {
+      version: 1 as const,
+      phase: 'issued' as const,
+      requestId: launchClaim.requestId,
+      requestDigestHex: 'cd'.repeat(32),
+      operation: 'signTransaction' as const,
+      expectedAddress: atLaunch.command.address,
+      payloadDigestHex: launchClaimed.orchestration.unsignedTransactionDigest,
+      expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+      issuedAtMs: NOW_MS + 1,
+      expiresAtMs: sessionExpiresAtMs,
+      recoveryExpiresAtMs: launchClaimed.expiresAtMs,
+    };
+    const issued = await updateTransactionWorkflowRecord(
+      launchClaimed,
+      { trustedSignerHandoff: issuedCorrelation },
+      NOW_MS + 1,
+    );
+    await expect(
+      updateTransactionWorkflowRecord(
+        issued,
+        {
+          trustedSignerHandoff: {
+            ...issuedCorrelation,
+            phase: 'launch_attempted',
+            launchAttemptedAtMs: sessionExpiresAtMs,
+          },
+        },
+        sessionExpiresAtMs,
+      ),
+    ).rejects.toThrow(/handoff is invalid|outside request validity/i);
+  });
+
   it('serializes concurrent simulation calls and runs the RPC side effect once', async () => {
     const simulate = vi.fn(async (input: { minContextSlot?: number }) => {
       expect(input.minContextSlot).toBe(10);
@@ -825,7 +1203,7 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow();
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow();
     const record = await value.store.get(value.workflowId);
     expect(record).toMatchObject({
       signedTransactionBase64: null,
@@ -842,8 +1220,8 @@ describe('persisted transaction workflow execution', () => {
     const value = await harness();
     await prepareAndSimulate(value);
     const results = await Promise.allSettled([
-      value.executor.sign(value.workflowId),
-      value.executor.sign(value.workflowId),
+      value.executor.sign(value.workflowId, value.walletSession),
+      value.executor.sign(value.workflowId, value.walletSession),
     ]);
     expect(value.wallet).toHaveBeenCalledTimes(1);
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
@@ -862,7 +1240,7 @@ describe('persisted transaction workflow execution', () => {
     });
     await prepareAndSimulate(value);
 
-    const launched = await value.executor.sign(value.workflowId);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
     expect(launched).toMatchObject({
       orchestration: { phase: 'awaiting_signature' },
       walletPromptClaim: expect.any(Object),
@@ -899,6 +1277,124 @@ describe('persisted transaction workflow execution', () => {
     expect(phases.filter((phase) => phase === 'trusted_signer_recovery')).toHaveLength(2);
   });
 
+  it.each([
+    ['outer issuance write', 'outer_write', 'rollback'],
+    ['outer issuance write', 'outer_write', 'inclusive expiry'],
+    ['outer issuance post-write receipt', 'outer_postwrite', 'rollback'],
+    ['outer issuance post-write receipt', 'outer_postwrite', 'inclusive expiry'],
+    ['launch-marker write', 'marker_write', 'rollback'],
+    ['launch-marker write', 'marker_write', 'inclusive expiry'],
+    ['launch-marker post-write receipt', 'marker_postwrite', 'rollback'],
+    ['launch-marker post-write receipt', 'marker_postwrite', 'inclusive expiry'],
+    ['final launch authorization', 'authorization', 'rollback'],
+    ['final launch authorization', 'authorization', 'inclusive expiry'],
+  ] as const)('rejects transaction signer %s on %s (%s)', async (_label, stage, fault) => {
+    let stableNowMs = NOW_MS;
+    let oneShotNowMs: number | null = null;
+    const now = () => {
+      if (oneShotNowMs === null) return stableNowMs;
+      const sampled = oneShotNowMs;
+      oneShotNowMs = null;
+      return sampled;
+    };
+    const value = await harness({ trustedSigner: true, now });
+    await prepareAndSimulate(value);
+
+    const realStart = value.trustedSignerController.start.bind(value.trustedSignerController);
+    vi.spyOn(value.trustedSignerController, 'start').mockImplementation((input) =>
+      realStart({
+        ...input,
+        persistOuterCorrelation: async (correlation, bounds) => {
+          if (stage !== 'outer_write') {
+            return input.persistOuterCorrelation(correlation, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.persistOuterCorrelation(correlation, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+        persistLaunchAttempted: async (correlation, bounds) => {
+          if (stage !== 'marker_write') {
+            return input.persistLaunchAttempted(correlation, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.persistLaunchAttempted(correlation, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+        assertBeforeLaunch: async (correlation, request, bounds) => {
+          if (stage !== 'authorization') {
+            return input.assertBeforeLaunch(correlation, request, bounds);
+          }
+          stableNowMs = fault === 'rollback' ? bounds.notBeforeMs - 1 : bounds.expiresAtMs;
+          try {
+            return await input.assertBeforeLaunch(correlation, request, bounds);
+          } finally {
+            stableNowMs = NOW_MS;
+          }
+        },
+      }),
+    );
+
+    const realReplace = value.store.replace.bind(value.store);
+    let postWriteFaultInjected = false;
+    vi.spyOn(value.store, 'replace').mockImplementation(async (expected, next) => {
+      await realReplace(expected, next);
+      const phase = next.trustedSignerHandoff?.phase;
+      const targetsStage =
+        (stage === 'outer_postwrite' && phase === 'issued') ||
+        (stage === 'marker_postwrite' && phase === 'launch_attempted');
+      if (targetsStage && !postWriteFaultInjected) {
+        postWriteFaultInjected = true;
+        oneShotNowMs =
+          fault === 'rollback' ? next.updatedAtMs - 1 : next.trustedSignerHandoff!.expiresAtMs;
+      }
+    });
+
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /clock|expired|bounds/i,
+    );
+    expect(value.trustedSignerTabs.updates).toEqual([]);
+    expect(value.trustedSignerTabs.removes).toEqual([TRUSTED_SIGNER_TAB_ID]);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject(
+      stage === 'marker_postwrite' || stage === 'authorization'
+        ? {
+            walletPromptClaim: expect.any(Object),
+            trustedSignerHandoff: { phase: 'launch_attempted' },
+          }
+        : { walletPromptClaim: null, trustedSignerHandoff: null },
+    );
+  });
+
+  it('recovers an already-launched signer result without a live wallet session snapshot', async () => {
+    let nowMs = NOW_MS;
+    const value = await harness({ trustedSigner: true, now: () => nowMs });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId, {
+      ...value.walletSession,
+      sessionExpiresAtMs: NOW_MS + 1,
+    });
+    const issuedRequest = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    expect(issuedRequest?.body.expiresAtMs).toBe(NOW_MS + 1);
+    expect(issuedRequest?.body.recoveryExpiresAtMs).toBe(launched.expiresAtMs);
+    value.trustedSignerRuntime.complete({
+      operation: 'signTransaction',
+      address: value.command.address,
+      signedTransactionBase64: signReviewedTransaction(value.command, value.maker),
+    });
+
+    nowMs = NOW_MS + 2;
+    await expect(value.executor.sign(value.workflowId)).resolves.toMatchObject({
+      orchestration: { phase: 'awaiting_send' },
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+    });
+  });
+
   it('authorizes provider-time transaction prompts only after fresh exact workflow checks', async () => {
     let economicActionsEnabled = true;
     let disableDuringActionCheck = false;
@@ -915,7 +1411,7 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    const launched = await value.executor.sign(value.workflowId);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
     const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
     const correlation = launched.trustedSignerHandoff;
     if (request === undefined || correlation?.phase !== 'launch_attempted') {
@@ -923,12 +1419,16 @@ describe('persisted transaction workflow execution', () => {
     }
     const beforeActionChecks = actionChecks.length;
     const finalBrowserContext = vi.fn(async () => undefined);
+    const claimWalletSessionUse = vi.fn(async () => undefined);
 
     await expect(
       value.executor.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).resolves.toBeUndefined();
@@ -938,7 +1438,32 @@ describe('persisted transaction workflow execution', () => {
       reviewedTransaction: value.command,
       authenticatedDocument: DOCUMENT_A,
       expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+      walletSession: value.walletSession,
     });
+    expect(finalBrowserContext).toHaveBeenCalledTimes(2);
+    expect(claimWalletSessionUse).toHaveBeenCalledWith({
+      workflowId: value.workflowId,
+      reviewedTransaction: value.command,
+      authenticatedDocument: DOCUMENT_A,
+      expectedSignerTabId: TRUSTED_SIGNER_TAB_ID,
+      walletSession: value.walletSession,
+    });
+
+    claimWalletSessionUse.mockClear();
+    finalBrowserContext.mockClear();
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs - 1,
+        commitPromptStarted,
+        claimWalletSessionUse,
+        assertFinalBrowserContext: finalBrowserContext,
+      }),
+    ).rejects.toThrow(/provider-time clock is outside the exact launched request/i);
+    expect(claimWalletSessionUse).not.toHaveBeenCalled();
+    expect(finalBrowserContext).not.toHaveBeenCalled();
 
     economicActionsEnabled = false;
     finalBrowserContext.mockClear();
@@ -947,6 +1472,9 @@ describe('persisted transaction workflow execution', () => {
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).rejects.toThrow(/economic actions remain disabled/i);
@@ -959,6 +1487,9 @@ describe('persisted transaction workflow execution', () => {
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).rejects.toThrow(/economic actions remain disabled/i);
@@ -972,6 +1503,9 @@ describe('persisted transaction workflow execution', () => {
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).rejects.toThrow(/expired before provider-time wallet authorization/i);
@@ -1001,6 +1535,9 @@ describe('persisted transaction workflow execution', () => {
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request: connectRequest,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).rejects.toThrow(/differs/i);
@@ -1027,7 +1564,7 @@ describe('persisted transaction workflow execution', () => {
 
     const partial = await harness({ trustedSigner: true });
     await prepareAndSimulate(partial);
-    const partialLaunch = await partial.executor.sign(partial.workflowId);
+    const partialLaunch = await partial.executor.sign(partial.workflowId, partial.walletSession);
     const partialCorrelation = partialLaunch.trustedSignerHandoff;
     if (partialCorrelation?.phase !== 'launch_attempted') throw new Error('launch missing');
     await cloneTransactionTrustedSignerLaunch({
@@ -1046,7 +1583,10 @@ describe('persisted transaction workflow execution', () => {
 
     const multiple = await harness({ trustedSigner: true });
     await prepareAndSimulate(multiple);
-    const multipleLaunch = await multiple.executor.sign(multiple.workflowId);
+    const multipleLaunch = await multiple.executor.sign(
+      multiple.workflowId,
+      multiple.walletSession,
+    );
     const multipleCorrelation = multipleLaunch.trustedSignerHandoff;
     if (multipleCorrelation?.phase !== 'launch_attempted') throw new Error('launch missing');
     await cloneTransactionTrustedSignerLaunch({
@@ -1062,6 +1602,188 @@ describe('persisted transaction workflow execution', () => {
         multipleCorrelation.requestDigestHex,
       ),
     ).rejects.toThrow(/exactly one/i);
+  });
+
+  it('orders the irreversible wallet-session claim between exact outer CAS checks and final browser proof', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    const correlation = launched.trustedSignerHandoff;
+    if (request === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    const events: string[] = [];
+    const assertUnchanged = value.store.assertUnchanged.bind(value.store);
+    vi.spyOn(value.store, 'assertUnchanged').mockImplementation(async (record) => {
+      events.push('cas');
+      return assertUnchanged(record);
+    });
+    const claimWalletSessionUse = vi.fn(async (context) => {
+      events.push('claim');
+      expect(context.walletSession).toStrictEqual(value.walletSession);
+      expect(Object.isFrozen(context)).toBe(true);
+      expect(Object.isFrozen(context.walletSession)).toBe(true);
+      expect(Object.isFrozen(context.walletSession.binding)).toBe(true);
+      expect(Object.isFrozen(context.walletSession.authenticatedDocument)).toBe(true);
+    });
+    const assertFinalBrowserContext = vi.fn(async (context) => {
+      events.push('browser');
+      expect(context.walletSession).toStrictEqual(value.walletSession);
+    });
+    const commitPromptStarted = vi.fn(async () => {
+      events.push('capability-commit');
+    });
+
+    await value.executor.authorizeTrustedSignerPromptStart({
+      requestId: correlation.requestId,
+      requestDigestHex: correlation.requestDigestHex,
+      request,
+      providerTimeMs: correlation.launchAttemptedAtMs,
+      commitPromptStarted,
+      claimWalletSessionUse,
+      assertFinalBrowserContext,
+    });
+
+    expect(events).toEqual([
+      'cas',
+      'cas',
+      'claim',
+      'cas',
+      'browser',
+      'capability-commit',
+      'browser',
+    ]);
+    expect(claimWalletSessionUse).toHaveBeenCalledOnce();
+    expect(assertFinalBrowserContext).toHaveBeenCalledTimes(2);
+    expect(commitPromptStarted).toHaveBeenCalledOnce();
+  });
+
+  it('rejects when the post-commit transaction browser proof fails after one capability commit', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    const correlation = launched.trustedSignerHandoff;
+    if (request === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    const events: string[] = [];
+    let browserProofCount = 0;
+    const assertFinalBrowserContext = vi.fn(async () => {
+      browserProofCount += 1;
+      events.push(`browser-${browserProofCount}`);
+      if (browserProofCount === 2) throw new Error('POST_COMMIT_BROWSER_CHANGED');
+    });
+    const commitPromptStarted = vi.fn(async () => {
+      events.push('capability-commit');
+    });
+
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse: async () => undefined,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/POST_COMMIT_BROWSER_CHANGED/);
+    expect(events).toEqual(['browser-1', 'capability-commit', 'browser-2']);
+    expect(assertFinalBrowserContext).toHaveBeenCalledTimes(2);
+    expect(commitPromptStarted).toHaveBeenCalledOnce();
+  });
+
+  it('keeps transaction recovery queued until the capability commit releases the outer lock', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    const correlation = launched.trustedSignerHandoff;
+    if (request === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    let signalCommitEntered!: () => void;
+    const commitEntered = new Promise<void>((resolve) => {
+      signalCommitEntered = resolve;
+    });
+    let releaseCommit!: () => void;
+    const commitRelease = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+    const authorization = value.executor.authorizeTrustedSignerPromptStart({
+      requestId: correlation.requestId,
+      requestDigestHex: correlation.requestDigestHex,
+      request,
+      providerTimeMs: correlation.launchAttemptedAtMs,
+      claimWalletSessionUse: async () => undefined,
+      assertFinalBrowserContext: async () => undefined,
+      commitPromptStarted: async () => {
+        signalCommitEntered();
+        await commitRelease;
+      },
+    });
+    await commitEntered;
+
+    let recoverySettled = false;
+    const recovery = value.executor.acknowledgeInterruptedWalletPrompt(value.workflowId);
+    void recovery.then(
+      () => {
+        recoverySettled = true;
+      },
+      () => {
+        recoverySettled = true;
+      },
+    );
+    await Promise.resolve();
+    expect(recoverySettled).toBe(false);
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      trustedSignerHandoff: { phase: 'launch_attempted' },
+    });
+
+    releaseCommit();
+    await expect(authorization).resolves.toBeUndefined();
+    await expect(recovery).resolves.toBeNull();
+  });
+
+  it('fails closed after a burned wallet session when the outer record changes during the claim', async () => {
+    const value = await harness({ trustedSigner: true });
+    await prepareAndSimulate(value);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
+    const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
+    const correlation = launched.trustedSignerHandoff;
+    if (request === undefined || correlation?.phase !== 'launch_attempted') {
+      throw new Error('trusted signer launch fixture missing');
+    }
+
+    let sessionBurned = false;
+    const claimWalletSessionUse = vi.fn(async () => {
+      sessionBurned = true;
+      const entry = value.storage.onlyRecord();
+      await value.storage.set({
+        [entry.key]: { ...entry.value, revision: Number(entry.value.revision) + 1 },
+      });
+    });
+    const assertFinalBrowserContext = vi.fn(async () => undefined);
+
+    await expect(
+      value.executor.authorizeTrustedSignerPromptStart({
+        requestId: correlation.requestId,
+        requestDigestHex: correlation.requestDigestHex,
+        request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
+        assertFinalBrowserContext,
+      }),
+    ).rejects.toThrow(/changed before an external side effect/i);
+    expect(sessionBurned).toBe(true);
+    expect(claimWalletSessionUse).toHaveBeenCalledOnce();
+    expect(assertFinalBrowserContext).not.toHaveBeenCalled();
   });
 
   it('rechecks the exact outer transaction CAS before the final browser callback', async () => {
@@ -1081,7 +1803,7 @@ describe('persisted transaction workflow execution', () => {
     });
     authorizationStorage = value.storage;
     await prepareAndSimulate(value);
-    const launched = await value.executor.sign(value.workflowId);
+    const launched = await value.executor.sign(value.workflowId, value.walletSession);
     const correlation = launched.trustedSignerHandoff;
     const request = value.trustedSignerRuntime.issueInputs.at(-1)?.request;
     if (correlation?.phase !== 'launch_attempted' || request === undefined) {
@@ -1089,14 +1811,19 @@ describe('persisted transaction workflow execution', () => {
     }
     mutateDuringAuthorization = true;
     const finalBrowserContext = vi.fn(async () => undefined);
+    const claimWalletSessionUse = vi.fn(async () => undefined);
     await expect(
       value.executor.authorizeTrustedSignerPromptStart({
         requestId: correlation.requestId,
         requestDigestHex: correlation.requestDigestHex,
         request,
+        providerTimeMs: correlation.launchAttemptedAtMs,
+        commitPromptStarted,
+        claimWalletSessionUse,
         assertFinalBrowserContext: finalBrowserContext,
       }),
     ).rejects.toThrow(/changed before an external side effect/i);
+    expect(claimWalletSessionUse).not.toHaveBeenCalled();
     expect(finalBrowserContext).not.toHaveBeenCalled();
   });
 
@@ -1104,7 +1831,9 @@ describe('persisted transaction workflow execution', () => {
     const beforeIssue = await harness({ trustedSigner: true });
     beforeIssue.trustedSignerRuntime.issueError = new Error('ISSUE_FAILED');
     await prepareAndSimulate(beforeIssue);
-    await expect(beforeIssue.executor.sign(beforeIssue.workflowId)).rejects.toThrow(/ISSUE_FAILED/);
+    await expect(
+      beforeIssue.executor.sign(beforeIssue.workflowId, beforeIssue.walletSession),
+    ).rejects.toThrow(/ISSUE_FAILED/);
     await expect(beforeIssue.store.get(beforeIssue.workflowId)).resolves.toMatchObject({
       walletPromptClaim: null,
       trustedSignerHandoff: null,
@@ -1125,9 +1854,9 @@ describe('persisted transaction workflow execution', () => {
         },
       }),
     );
-    await expect(afterIssued.executor.sign(afterIssued.workflowId)).rejects.toThrow(
-      /LAUNCH_MARKER_WRITE_FAILED/,
-    );
+    await expect(
+      afterIssued.executor.sign(afterIssued.workflowId, afterIssued.walletSession),
+    ).rejects.toThrow(/LAUNCH_MARKER_WRITE_FAILED/);
     await expect(afterIssued.store.get(afterIssued.workflowId)).resolves.toMatchObject({
       walletPromptClaim: null,
       trustedSignerHandoff: null,
@@ -1145,9 +1874,12 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(preNavigationDrift);
-    await expect(preNavigationDrift.executor.sign(preNavigationDrift.workflowId)).rejects.toThrow(
-      /DOCUMENT_CHANGED_BEFORE_NAVIGATION/,
-    );
+    await expect(
+      preNavigationDrift.executor.sign(
+        preNavigationDrift.workflowId,
+        preNavigationDrift.walletSession,
+      ),
+    ).rejects.toThrow(/DOCUMENT_CHANGED_BEFORE_NAVIGATION/);
     await expect(
       preNavigationDrift.store.get(preNavigationDrift.workflowId),
     ).resolves.toMatchObject({
@@ -1160,9 +1892,9 @@ describe('persisted transaction workflow execution', () => {
     const ambiguous = await harness({ trustedSigner: true });
     ambiguous.trustedSignerTabs.failUpdate = true;
     await prepareAndSimulate(ambiguous);
-    await expect(ambiguous.executor.sign(ambiguous.workflowId)).rejects.toThrow(
-      /AMBIGUOUS_SIGNER_NAVIGATION/,
-    );
+    await expect(
+      ambiguous.executor.sign(ambiguous.workflowId, ambiguous.walletSession),
+    ).rejects.toThrow(/AMBIGUOUS_SIGNER_NAVIGATION/);
     await expect(ambiguous.store.get(ambiguous.workflowId)).resolves.toMatchObject({
       walletPromptClaim: expect.any(Object),
       trustedSignerHandoff: { phase: 'launch_attempted' },
@@ -1187,7 +1919,7 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await value.executor.sign(value.workflowId);
+    await value.executor.sign(value.workflowId, value.walletSession);
     value.trustedSignerRuntime.complete({
       operation: 'signTransaction',
       address: value.command.address,
@@ -1208,7 +1940,7 @@ describe('persisted transaction workflow execution', () => {
   it('retains cancellation across session-ACK and outer-remove failures, then retries safely', async () => {
     const value = await harness({ trustedSigner: true });
     await prepareAndSimulate(value);
-    await value.executor.sign(value.workflowId);
+    await value.executor.sign(value.workflowId, value.walletSession);
     value.trustedSignerRuntime.cancel();
     value.trustedSignerRuntime.cancelledAckError = new Error('SESSION_REMOVE_FAILED');
 
@@ -1245,7 +1977,7 @@ describe('persisted transaction workflow execution', () => {
       economicActionsEnabled: () => economicActionsEnabled,
     });
     await prepareAndSimulate(value);
-    await value.executor.sign(value.workflowId);
+    await value.executor.sign(value.workflowId, value.walletSession);
     economicActionsEnabled = false;
 
     await expect(value.executor.sign(value.workflowId)).rejects.toBeInstanceOf(
@@ -1268,8 +2000,8 @@ describe('persisted transaction workflow execution', () => {
     const value = await harness({ trustedSigner: true });
     await prepareAndSimulate(value);
     const results = await Promise.allSettled([
-      value.executor.sign(value.workflowId),
-      value.executor.sign(value.workflowId),
+      value.executor.sign(value.workflowId, value.walletSession),
+      value.executor.sign(value.workflowId, value.walletSession),
     ]);
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
@@ -1319,11 +2051,12 @@ describe('persisted transaction workflow execution', () => {
     const claimed = await updateTransactionWorkflowRecord(
       simulated,
       {
-        walletPromptClaim: {
-          generation: simulated.orchestration.generation,
+        walletPromptClaim: createTransactionWalletPromptPrelaunchClaim({
+          record: simulated,
           requestId: '7de4ba54-d1c8-4df3-9e3d-6b3047160f72',
           requestedAtMs: NOW_MS,
-        },
+          walletSession: value.walletSession,
+        }),
       },
       NOW_MS,
     );
@@ -1347,6 +2080,7 @@ describe('persisted transaction workflow execution', () => {
           record: simulated,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: value.walletSession,
         }),
       },
       NOW_MS,
@@ -1464,6 +2198,7 @@ describe('persisted transaction workflow execution', () => {
           record: simulated,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: value.walletSession,
         }),
       },
       NOW_MS,
@@ -1542,6 +2277,7 @@ describe('persisted transaction workflow execution', () => {
           record: simulated,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: value.walletSession,
         }),
       },
       NOW_MS,
@@ -1605,6 +2341,10 @@ describe('persisted transaction workflow execution', () => {
           record: otherSimulated,
           requestId,
           requestedAtMs: NOW_MS,
+          walletSession: walletSessionFor(
+            otherSimulated.reviewedTransaction,
+            otherSimulated.authenticatedDocument,
+          ),
         }),
       },
       NOW_MS,
@@ -1654,7 +2394,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/SESSION_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /SESSION_CHANGED/,
+    );
     expect(wallet).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
   });
@@ -1675,7 +2417,9 @@ describe('persisted transaction workflow execution', () => {
     });
     await prepareAndSimulate(value);
     currentDocument = DOCUMENT_B;
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DOCUMENT_CHANGED/,
+    );
     expect(wallet).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
   });
@@ -1694,7 +2438,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DOCUMENT_CHANGED/,
+    );
     expect(value.wallet).toHaveBeenCalledOnce();
     expect(await value.store.get(value.workflowId)).toMatchObject({
       signedTransactionBase64: null,
@@ -1718,7 +2464,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DOCUMENT_CHANGED/,
+    );
     expect(value.wallet).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
   });
@@ -1744,7 +2492,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DOCUMENT_CHANGED/,
+    );
     expect(provider).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
   });
@@ -1758,7 +2508,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/SOURCE_DELEGATE_MISSING/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /SOURCE_DELEGATE_MISSING/,
+    );
     expect(value.wallet).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
   });
@@ -1786,7 +2538,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DESTINATION_FROZEN/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DESTINATION_FROZEN/,
+    );
     expect(walletPromptChecks).toBe(2);
     expect(provider).not.toHaveBeenCalled();
     expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
@@ -1802,7 +2556,7 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
       /MAKER_SOURCE_BALANCE_CHANGED/,
     );
     expect(value.wallet).toHaveBeenCalledOnce();
@@ -1828,7 +2582,9 @@ describe('persisted transaction workflow execution', () => {
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/DOCUMENT_CHANGED/);
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /DOCUMENT_CHANGED/,
+    );
     expect(value.wallet).toHaveBeenCalledOnce();
     expect(await value.store.get(value.workflowId)).toMatchObject({
       signedTransactionBase64: null,
@@ -2272,14 +3028,39 @@ describe('persisted transaction workflow execution', () => {
     expect(value.storage.values.size).toBe(0);
   });
 
+  it('rejects aliased v4 records and removes them from recovery listings and purge', async () => {
+    const value = await harness();
+    const record = await value.prepare();
+    const aliasWorkflowId = `${value.workflowId}:alias`;
+    const aliasKey = `desk:transaction-workflow:v4:${aliasWorkflowId}`;
+    value.storage.values.set(aliasKey, structuredClone(record));
+
+    await expect(value.store.get(aliasWorkflowId)).rejects.toMatchObject({
+      code: 'INTENT_MISMATCH',
+    });
+    await expect(value.store.list()).resolves.toEqual([
+      expect.objectContaining({ workflowId: value.workflowId }),
+    ]);
+    expect(value.storage.values.has(aliasKey)).toBe(false);
+
+    value.storage.values.set(aliasKey, structuredClone(record));
+    await expect(value.store.purgeInvalidExpiredOrRetainedTerminal()).resolves.toBe(1);
+    expect(value.storage.values.has(aliasKey)).toBe(false);
+    expect(value.storage.values.has(`desk:transaction-workflow:v4:${value.workflowId}`)).toBe(true);
+  });
+
   it('purges obsolete privacy-sensitive exact-family versions while preserving unrelated storage', async () => {
     const value = await harness();
+    value.storage.values.set('desk:transaction-workflow:v3:legacy-prompt', {
+      walletPromptClaim: { capability: 'sensitive-v3-capability' },
+    });
     value.storage.values.set('desk:transaction-workflow:v2:legacy-signed', {
       signedTransactionBase64: 'sensitive-v2-bytes',
     });
     value.storage.values.set('desk:transaction-workflow:v1:', { keep: true });
     value.storage.values.set('unrelated:setting', { keep: true });
-    await expect(value.store.purgeInvalidExpiredOrRetainedTerminal()).resolves.toBe(2);
+    await expect(value.store.purgeInvalidExpiredOrRetainedTerminal()).resolves.toBe(3);
+    expect(value.storage.values.has('desk:transaction-workflow:v3:legacy-prompt')).toBe(false);
     expect(value.storage.values.has('desk:transaction-workflow:v2:legacy-signed')).toBe(false);
     expect(value.storage.values.has('desk:transaction-workflow:v1:')).toBe(false);
     expect(value.storage.values.has('unrelated:setting')).toBe(true);

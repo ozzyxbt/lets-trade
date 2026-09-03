@@ -23,10 +23,40 @@ import type {
   TrustedSignerRuntime,
   TrustedSignerRuntimeTerminalRequest,
 } from './trusted-signer-runtime';
+import { TrustedSignerRuntimeIssueResultSchema } from './trusted-signer-runtime';
 
 const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveSafeIntegerSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+export const TrustedSignerLaunchBoundsSchema = z
+  .object({
+    notBeforeMs: NonnegativeSafeIntegerSchema,
+    expiresAtMs: PositiveSafeIntegerSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.notBeforeMs >= value.expiresAtMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notBeforeMs'],
+        message: 'Trusted signer launch bounds are already expired',
+      });
+    }
+  });
+export type TrustedSignerLaunchBounds = z.infer<typeof TrustedSignerLaunchBoundsSchema>;
+
+export const TrustedSignerPersistenceReceiptSchema = z
+  .object({ persistedAtMs: NonnegativeSafeIntegerSchema })
+  .strict();
+export type TrustedSignerPersistenceReceipt = z.infer<typeof TrustedSignerPersistenceReceiptSchema>;
+
+export const TrustedSignerLaunchAuthorizationReceiptSchema = z
+  .object({ authorizedAtMs: NonnegativeSafeIntegerSchema })
+  .strict();
+export type TrustedSignerLaunchAuthorizationReceipt = z.infer<
+  typeof TrustedSignerLaunchAuthorizationReceiptSchema
+>;
 
 const TrustedSignerOuterCorrelationCommonShape = {
   version: z.literal(1),
@@ -228,9 +258,17 @@ export type StartTrustedSignerHandoffInput = Readonly<{
   context: TrustedSignerHandoffMarketplaceContext;
   /** Exact outer reviewed resource expiry; transport recovery never exceeds it. */
   resourceExpiresAtMs: number;
+  /**
+   * Optional live-request ceiling. This bounds provider invocation without
+   * shortening the outer workflow's post-prompt recovery window.
+   */
+  requestExpiresAtMs?: number;
   operation: TrustedSignerHandoffOperation;
   /** Persist only this non-secret correlation into the outer claim. */
-  persistOuterCorrelation: (correlation: IssuedTrustedSignerOuterCorrelation) => Promise<void>;
+  persistOuterCorrelation: (
+    correlation: IssuedTrustedSignerOuterCorrelation,
+    bounds: TrustedSignerLaunchBounds,
+  ) => Promise<TrustedSignerPersistenceReceipt>;
   /**
    * Final outer-record re-read/CAS plus an independent exact-command
    * comparison after launch_attempted is durable. The full request is
@@ -240,11 +278,13 @@ export type StartTrustedSignerHandoffInput = Readonly<{
   assertBeforeLaunch: (
     correlation: LaunchAttemptedTrustedSignerOuterCorrelation,
     request: TrustedSignerRequest,
-  ) => Promise<void>;
+    bounds: TrustedSignerLaunchBounds,
+  ) => Promise<TrustedSignerLaunchAuthorizationReceipt>;
   /** Durably mark ambiguity immediately before the only navigation attempt. */
   persistLaunchAttempted: (
     correlation: LaunchAttemptedTrustedSignerOuterCorrelation,
-  ) => Promise<void>;
+    bounds: TrustedSignerLaunchBounds,
+  ) => Promise<TrustedSignerPersistenceReceipt>;
 }>;
 
 export type StartedTrustedSignerHandoff = Readonly<{
@@ -495,8 +535,11 @@ export class TrustedSignerHandoffController {
   async start(input: StartTrustedSignerHandoffInput): Promise<StartedTrustedSignerHandoff> {
     const issuedAtMs = this.#now();
     assertClock(issuedAtMs, input.resourceExpiresAtMs);
+    const requestExpiresAtMs = input.requestExpiresAtMs ?? input.resourceExpiresAtMs;
+    assertClock(issuedAtMs, requestExpiresAtMs);
     const capability = TrustedSignerCapabilitySchema.parse(this.#createCapability());
     const expiresAtMs = Math.min(
+      requestExpiresAtMs,
       input.resourceExpiresAtMs,
       issuedAtMs + MAX_TRUSTED_SIGNER_REQUEST_TTL_MS,
     );
@@ -520,15 +563,19 @@ export class TrustedSignerHandoffController {
     const tabId = NonnegativeSafeIntegerSchema.parse(preallocated.id);
     let navigationAttempted = false;
     try {
-      const issueNowMs = this.#now();
+      const issueNowMs = NonnegativeSafeIntegerSchema.parse(this.#now());
       if (issueNowMs < request.body.issuedAtMs || issueNowMs >= request.body.expiresAtMs) {
         throw new Error('Trusted signer request expired before durable issuance');
       }
-      const issued = await this.#runtime.issue({
-        request,
-        expectedSignerTabId: tabId,
-        nowMs: issueNowMs,
-      });
+      let launchFloorMs = issueNowMs;
+      const issuedResult = TrustedSignerRuntimeIssueResultSchema.parse(
+        await this.#runtime.issue({
+          request,
+          expectedSignerTabId: tabId,
+          nowMs: issueNowMs,
+        }),
+      );
+      const issued = issuedResult.record;
       if (
         issued.phase !== 'pending' ||
         issued.expectedSignerTabId !== tabId ||
@@ -539,6 +586,13 @@ export class TrustedSignerHandoffController {
       ) {
         throw new Error('Trusted signer runtime issued a different exact request');
       }
+      if (
+        issuedResult.persistedAtMs < launchFloorMs ||
+        issuedResult.persistedAtMs >= request.body.expiresAtMs
+      ) {
+        throw new Error('Trusted signer runtime persistence receipt is outside launch bounds');
+      }
+      launchFloorMs = issuedResult.persistedAtMs;
       const issuedCorrelation = this.#nonSecretCorrelation(request, tabId);
       const launchUrl = trustedSignerLaunchUrl({
         signerOrigin: this.#signerOrigin,
@@ -549,18 +603,68 @@ export class TrustedSignerHandoffController {
       // Security ordering: session request persisted, outer non-secret bind
       // persisted, durable ambiguity marker, final current-state assertion,
       // and only then the first signer-origin navigation.
-      await input.persistOuterCorrelation(issuedCorrelation);
-      const launchAttemptedAtMs = this.#now();
+      const outerIssuedReceipt = TrustedSignerPersistenceReceiptSchema.parse(
+        await input.persistOuterCorrelation(
+          issuedCorrelation,
+          TrustedSignerLaunchBoundsSchema.parse({
+            notBeforeMs: launchFloorMs,
+            expiresAtMs: request.body.expiresAtMs,
+          }),
+        ),
+      );
+      if (
+        outerIssuedReceipt.persistedAtMs < launchFloorMs ||
+        outerIssuedReceipt.persistedAtMs >= request.body.expiresAtMs
+      ) {
+        throw new Error('Trusted signer outer issuance receipt is outside launch bounds');
+      }
+      launchFloorMs = outerIssuedReceipt.persistedAtMs;
+      const launchAttemptedAtMs = NonnegativeSafeIntegerSchema.parse(this.#now());
+      if (launchAttemptedAtMs < launchFloorMs) {
+        throw new Error('Trusted signer clock moved backwards before durable launch marking');
+      }
       const launchCorrelation = TrustedSignerOuterCorrelationSchema.parse({
         ...issuedCorrelation,
         phase: 'launch_attempted',
         launchAttemptedAtMs,
       }) as LaunchAttemptedTrustedSignerOuterCorrelation;
-      await input.persistLaunchAttempted(launchCorrelation);
-      await input.assertBeforeLaunch(launchCorrelation, request);
-      const immediatelyBeforeNavigationMs = this.#now();
+      launchFloorMs = launchAttemptedAtMs;
+      const launchMarkerReceipt = TrustedSignerPersistenceReceiptSchema.parse(
+        await input.persistLaunchAttempted(
+          launchCorrelation,
+          TrustedSignerLaunchBoundsSchema.parse({
+            notBeforeMs: launchFloorMs,
+            expiresAtMs: request.body.expiresAtMs,
+          }),
+        ),
+      );
       if (
-        immediatelyBeforeNavigationMs < request.body.issuedAtMs ||
+        launchMarkerReceipt.persistedAtMs < launchFloorMs ||
+        launchMarkerReceipt.persistedAtMs >= request.body.expiresAtMs
+      ) {
+        throw new Error('Trusted signer launch marker receipt is outside launch bounds');
+      }
+      launchFloorMs = launchMarkerReceipt.persistedAtMs;
+      const authorizationReceipt = TrustedSignerLaunchAuthorizationReceiptSchema.parse(
+        await input.assertBeforeLaunch(
+          launchCorrelation,
+          request,
+          TrustedSignerLaunchBoundsSchema.parse({
+            notBeforeMs: launchFloorMs,
+            expiresAtMs: request.body.expiresAtMs,
+          }),
+        ),
+      );
+      if (
+        authorizationReceipt.authorizedAtMs < launchFloorMs ||
+        authorizationReceipt.authorizedAtMs >= request.body.expiresAtMs
+      ) {
+        throw new Error('Trusted signer final authorization receipt is outside launch bounds');
+      }
+      launchFloorMs = authorizationReceipt.authorizedAtMs;
+      const immediatelyBeforeNavigationMs = NonnegativeSafeIntegerSchema.parse(this.#now());
+      if (
+        immediatelyBeforeNavigationMs < launchFloorMs ||
         immediatelyBeforeNavigationMs >= request.body.expiresAtMs
       ) {
         throw new Error('Trusted signer request expired before signer navigation');
