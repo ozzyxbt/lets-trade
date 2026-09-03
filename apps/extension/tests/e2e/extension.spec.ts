@@ -96,6 +96,8 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
   expect(compiledBundles).not.toContain('wallet-standard:app-ready');
   expect(compiledBundles).not.toContain('invokePhantomWalletOnce');
   expect(compiledBundles).not.toContain('one-shot-phantom');
+  expect(compiledBundles).not.toContain('requestWalletSignature');
+  expect(compiledBundles).not.toContain('invokeTrustedWalletTransport');
 
   const assetPage = await extensionContext.newPage();
   const pageErrors: string[] = [];

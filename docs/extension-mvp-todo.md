@@ -119,11 +119,14 @@ the extension is release-ready or deployed.
       workflow-bound cancel/fill lifecycle-intent recording. Their buttons
       remain unreachable while the independent economic and trusted-transport
       gates are false.
+- [x] Remove the legacy direct transaction and message-signing callback APIs.
+      Reviewed workflows now reach wallet authority only through the configured
+      trusted-signer launch/recovery protocol, and the wallet-transport policy
+      exports no callable provider operation.
 - [ ] Deploy and review the dedicated Desk signer origin with the exact
       two-document/header policy, establish the live wallet-confirmation UI and
       provider-backed account session, and add its pinned raw-sign wallet
-      adapter. Remove or equivalently authorize the legacy direct callback paths
-      before any provider can be installed. The signer must validate exact ACK
+      adapter. The signer must validate exact ACK
       correlation, the clean current document, and both deadlines on ACK receipt
       and immediately before the provider call. Then pass browser
       visited-history, restart/crash/session-restore/BFCache and the remaining

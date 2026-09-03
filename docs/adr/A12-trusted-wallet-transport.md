@@ -275,6 +275,12 @@ until those items and the deployment controls below exist.
 
 ### Inputs still required before implementation can be activated
 
+The legacy direct transaction and message-signing callbacks have been removed.
+The reviewed workflow APIs now only launch, recover, or explicitly abandon the
+configured trusted-signer handoff, and the wallet-transport policy exposes no
+callable provider transport. A shape-valid prelaunch snapshot is never provider
+authority.
+
 - choose and control a dedicated production HTTPS signer origin, including DNS,
   certificate, deployment ownership, and a staging origin;
 - deploy and independently review the existing minimal first-party-only signer
@@ -283,10 +289,6 @@ until those items and the deployment controls below exist.
   `Referrer-Policy: no-referrer`, and opener isolation;
 - pin and review the exact Phantom Browser SDK/provider path and any Phantom
   Portal origin/app registration required by that version;
-- remove the legacy direct signing callbacks or route them through the same
-  durable provider-time session burn, live browser proof, exact capability CAS,
-  and post-write/ACK deadline gates. A shape-valid prelaunch snapshot alone is
-  never provider authority;
 - retain and independently review the provider-time `PROMPT_STARTED` hook that
   re-reads the live outer marketplace tab/document, route/domain, reviewed
   action and finalized state, then proves the exact clean resume document

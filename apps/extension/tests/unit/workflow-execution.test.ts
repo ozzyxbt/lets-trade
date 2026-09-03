@@ -49,6 +49,7 @@ import {
   TransactionWorkflowStore,
   createTransactionWorkflowRecord,
   createTransactionWalletPromptPrelaunchClaim,
+  extractReviewedTransactionSignature,
   parseTransactionWorkflowRecord,
   updateTransactionWorkflowRecord,
   type TransactionWorkflowRecord,
@@ -433,16 +434,6 @@ type HarnessOptions = {
     phase: 'simulation' | 'wallet_prompt' | 'post_wallet' | 'send',
     minContextSlot: number,
   ) => Promise<{ observedSlot: number }>;
-  wallet?: (
-    command: ReviewedTransactionCommand,
-    authenticatedDocument: AuthenticatedDocumentBinding,
-  ) => Promise<{ signedTransactionBase64: string }>;
-  walletBoundary?: (
-    command: ReviewedTransactionCommand,
-    authenticatedDocument: AuthenticatedDocumentBinding,
-    onWalletInvocationStarted: () => void,
-    assertInvocationReady: () => Promise<void>,
-  ) => Promise<{ signedTransactionBase64: string }>;
   simulate?: (input: {
     minContextSlot?: number;
   }) => Promise<{ observedSlot: number; unitsConsumed: number | null }>;
@@ -471,16 +462,6 @@ async function harness(options: HarnessOptions = {}) {
     now() + 15 * 60_000,
   );
   const store = new TransactionWorkflowStore(storage, now);
-  const walletImplementation =
-    options.wallet ??
-    (async (command: ReviewedTransactionCommand) => {
-      const transaction = VersionedTransaction.deserialize(
-        base64ToBytes(command.transactionBase64),
-      );
-      transaction.sign([fixture.maker]);
-      return { signedTransactionBase64: bytesToBase64(transaction.serialize()) };
-    });
-  const wallet = vi.fn(walletImplementation);
   const trustedSignerRuntime = new ExecutorTrustedSignerRuntime();
   const trustedSignerTabs = new ExecutorTrustedSignerTabs();
   const trustedSignerController = new TrustedSignerHandoffController({
@@ -537,13 +518,6 @@ async function harness(options: HarnessOptions = {}) {
       };
     },
     getBlockHeight: async () => options.blockHeight?.() ?? '10',
-    requestWalletSignature:
-      options.walletBoundary ??
-      (async (command, authenticatedDocument, onWalletInvocationStarted, assertInvocationReady) => {
-        await assertInvocationReady();
-        onWalletInvocationStarted();
-        return wallet(command, authenticatedDocument);
-      }),
     ...(options.trustedSigner
       ? {
           trustedSignerHandoff: {
@@ -585,7 +559,6 @@ async function harness(options: HarnessOptions = {}) {
     executor,
     storage,
     store,
-    wallet,
     walletSession,
     trustedSignerRuntime,
     trustedSignerTabs,
@@ -602,8 +575,25 @@ async function prepareAndSimulate(value: Awaited<ReturnType<typeof harness>>) {
 }
 
 async function prepareSimulateAndSign(value: Awaited<ReturnType<typeof harness>>) {
-  await prepareAndSimulate(value);
-  return value.executor.sign(value.workflowId, value.walletSession);
+  const simulated = await prepareAndSimulate(value);
+  const signedTransactionBase64 = signReviewedTransaction(value.command, value.maker);
+  const signedBytes = base64ToBytes(signedTransactionBase64);
+  const signedTransactionDigest = await digestTransactionBytes(signedBytes);
+  const signature = extractReviewedTransactionSignature(signedBytes, value.command);
+  const orchestration = reduceTransactionOrchestration(simulated.orchestration, {
+    type: 'wallet_signed',
+    unsignedTransactionDigest: simulated.orchestration.unsignedTransactionDigest,
+    recentBlockhash: simulated.orchestration.recentBlockhash,
+    signedTransactionDigest,
+    signature,
+  });
+  const signed = await updateTransactionWorkflowRecord(
+    simulated,
+    { orchestration, signedTransactionBase64 },
+    NOW_MS,
+  );
+  await value.store.replace(simulated, signed);
+  return signed;
 }
 
 function signReviewedTransaction(command: ReviewedTransactionCommand, maker: Keypair): string {
@@ -831,11 +821,9 @@ describe('persisted transaction workflow execution', () => {
   });
 
   it('cannot skip simulation to reach a wallet prompt', async () => {
-    const wallet = vi.fn();
-    const value = await harness({ wallet });
+    const value = await harness();
     await value.prepare();
     await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
-    expect(wallet).not.toHaveBeenCalled();
   });
 
   it('allows page-bound simulation with no wallet session and economic actions disabled', async () => {
@@ -851,7 +839,6 @@ describe('persisted transaction workflow execution', () => {
       orchestration: { phase: 'awaiting_signature' },
     });
     expect(phases).toEqual(['prepare', 'simulation']);
-    expect(value.wallet).not.toHaveBeenCalled();
     await expect(value.executor.sign(value.workflowId)).rejects.toThrow(
       /Economic actions remain disabled/,
     );
@@ -871,7 +858,6 @@ describe('persisted transaction workflow execution', () => {
     });
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
     expect(value.trustedSignerTabs.creates).toHaveLength(0);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -953,7 +939,6 @@ describe('persisted transaction workflow execution', () => {
         trustedSignerHandoff: null,
       });
       expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
-      expect(value.wallet).not.toHaveBeenCalled();
     },
   );
 
@@ -1194,38 +1179,29 @@ describe('persisted transaction workflow execution', () => {
     expect(simulate).not.toHaveBeenCalled();
   });
 
-  it('rejects altered wallet bytes, persists no signed state, and retains the ambiguous prompt claim', async () => {
+  it('rejects a new prompt before RPC or storage mutation when no handoff is configured', async () => {
+    const phases: ExecutionPhase[] = [];
     const value = await harness({
-      wallet: async (command) => {
-        const bytes = base64ToBytes(command.transactionBase64);
-        bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
-        return { signedTransactionBase64: bytesToBase64(bytes) };
+      context: async (phase) => {
+        phases.push(phase);
       },
     });
     await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow();
-    const record = await value.store.get(value.workflowId);
-    expect(record).toMatchObject({
-      signedTransactionBase64: null,
-      walletPromptClaim: expect.any(Object),
-      orchestration: { phase: 'awaiting_signature', signedTransactionDigest: null },
-    });
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
-    expect(value.wallet).toHaveBeenCalledOnce();
-    await value.executor.acknowledgeInterruptedWalletPrompt(value.workflowId);
-    await expect(value.store.get(value.workflowId)).resolves.toBeNull();
-  });
+    const domainCount = value.getChainDomainObservations();
+    const phaseCount = phases.length;
 
-  it('runs concurrent explicit sign calls as one wallet prompt', async () => {
-    const value = await harness();
-    await prepareAndSimulate(value);
-    const results = await Promise.allSettled([
-      value.executor.sign(value.workflowId, value.walletSession),
-      value.executor.sign(value.workflowId, value.walletSession),
-    ]);
-    expect(value.wallet).toHaveBeenCalledTimes(1);
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-    expect((await value.store.get(value.workflowId))?.orchestration.phase).toBe('awaiting_send');
+    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
+      /Trusted signer handoff is unavailable/i,
+    );
+    await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
+      walletPromptClaim: null,
+      trustedSignerHandoff: null,
+      orchestration: { phase: 'awaiting_signature' },
+    });
+    expect(value.getChainDomainObservations()).toBe(domainCount);
+    expect(phases).toHaveLength(phaseCount);
+    expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
+    expect(value.trustedSignerTabs.creates).toHaveLength(0);
   });
 
   it('launches the trusted signer once, then explicitly pulls, validates, persists, and ACKs', async () => {
@@ -1247,7 +1223,6 @@ describe('persisted transaction workflow execution', () => {
       trustedSignerHandoff: { phase: 'launch_attempted' },
       signedTransactionBase64: null,
     });
-    expect(value.wallet).not.toHaveBeenCalled();
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
     expect(value.trustedSignerTabs.creates).toEqual([{ url: 'about:blank', active: false }]);
     expect(value.trustedSignerTabs.updates).toHaveLength(1);
@@ -1273,7 +1248,6 @@ describe('persisted transaction workflow execution', () => {
     expect(value.trustedSignerRuntime.completedAckInputs).toHaveLength(1);
     expect(value.trustedSignerRuntime.terminal).toBeNull();
     expect(value.trustedSignerTabs.updates).toHaveLength(1);
-    expect(value.wallet).not.toHaveBeenCalled();
     expect(phases.filter((phase) => phase === 'trusted_signer_recovery')).toHaveLength(2);
   });
 
@@ -1905,7 +1879,6 @@ describe('persisted transaction workflow execution', () => {
     );
     expect(ambiguous.trustedSignerRuntime.issueInputs).toHaveLength(1);
     expect(ambiguous.trustedSignerTabs.updates).toHaveLength(1);
-    expect(ambiguous.wallet).not.toHaveBeenCalled();
   });
 
   it('retains a completed trusted signer launch when current page validation fails', async () => {
@@ -1934,7 +1907,6 @@ describe('persisted transaction workflow execution', () => {
       signedTransactionBase64: null,
     });
     expect(value.trustedSignerRuntime.completedAckInputs).toHaveLength(0);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
   it('retains cancellation across session-ACK and outer-remove failures, then retries safely', async () => {
@@ -1967,7 +1939,6 @@ describe('persisted transaction workflow execution', () => {
     await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/fresh workflow/i);
     await expect(value.store.get(value.workflowId)).resolves.toBeNull();
     expect(value.trustedSignerRuntime.cancelledAckInputs).toHaveLength(2);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
   it('never auto-reprompts a missing terminal session and requires explicit whole-record abandon', async () => {
@@ -1993,7 +1964,6 @@ describe('persisted transaction workflow execution', () => {
     await expect(value.store.get(value.workflowId)).resolves.toBeNull();
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
     expect(value.trustedSignerTabs.updates).toHaveLength(1);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
   it('serializes concurrent trusted sign actions into one launch and zero legacy prompts', async () => {
@@ -2006,7 +1976,6 @@ describe('persisted transaction workflow execution', () => {
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(1);
     expect(value.trustedSignerTabs.updates).toHaveLength(1);
-    expect(value.wallet).not.toHaveBeenCalled();
     await expect(value.store.get(value.workflowId)).resolves.toMatchObject({
       trustedSignerHandoff: { phase: 'launch_attempted' },
     });
@@ -2024,10 +1993,9 @@ describe('persisted transaction workflow execution', () => {
     await expect(value.store.get(value.workflowId)).resolves.toBeNull();
     expect(value.trustedSignerRuntime.issueInputs).toHaveLength(0);
     expect(value.trustedSignerTabs.creates).toHaveLength(0);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
-  it('blocks the legacy direct-sign path before RPC or wallet use when a handoff exists', async () => {
+  it('keeps an orphaned issued handoff inert before RPC when no integration exists', async () => {
     const phases: ExecutionPhase[] = [];
     const value = await harness({
       context: async (phase) => {
@@ -2041,12 +2009,10 @@ describe('persisted transaction workflow execution', () => {
     await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
     expect(phases).toHaveLength(contextCount);
     expect(value.getChainDomainObservations()).toBe(domainCount);
-    expect(value.wallet).not.toHaveBeenCalled();
   });
 
   it('keeps an interrupted prompt claimed until an explicit acknowledgement', async () => {
-    const wallet = vi.fn();
-    const value = await harness({ wallet });
+    const value = await harness();
     const simulated = await prepareAndSimulate(value);
     const claimed = await updateTransactionWorkflowRecord(
       simulated,
@@ -2062,11 +2028,9 @@ describe('persisted transaction workflow execution', () => {
     );
     await value.store.replace(simulated, claimed);
     await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
-    expect(wallet).not.toHaveBeenCalled();
     const recovered = await value.executor.acknowledgeInterruptedWalletPrompt(value.workflowId);
     expect(recovered).toBeNull();
     await expect(value.store.get(value.workflowId)).resolves.toBeNull();
-    expect(wallet).not.toHaveBeenCalled();
   });
 
   it('persists a nonsecret exact signer launch with ordered CAS transitions', async () => {
@@ -2385,213 +2349,6 @@ describe('persisted transaction workflow execution', () => {
     ).rejects.toThrow(/must remain available for observation/);
   });
 
-  it('checks execution context immediately before a wallet prompt and clears a known failed claim', async () => {
-    const wallet = vi.fn();
-    const value = await harness({
-      wallet,
-      context: async (phase) => {
-        if (phase === 'wallet_prompt') throw new Error('SESSION_CHANGED');
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /SESSION_CHANGED/,
-    );
-    expect(wallet).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('allows no wallet prompt after a same-route document reload', async () => {
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const wallet = vi.fn();
-    const value = await harness({
-      wallet,
-      context: async (_phase, expectedDocument) => {
-        if (
-          expectedDocument.documentId !== currentDocument.documentId ||
-          expectedDocument.documentEpoch !== currentDocument.documentEpoch
-        ) {
-          throw new Error('DOCUMENT_CHANGED');
-        }
-      },
-    });
-    await prepareAndSimulate(value);
-    currentDocument = DOCUMENT_B;
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DOCUMENT_CHANGED/,
-    );
-    expect(wallet).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('retains an ambiguous claim when the document reloads after the wallet prompt', async () => {
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const value = await harness({
-      context: async (phase, expectedDocument) => {
-        if (phase === 'post_wallet') currentDocument = DOCUMENT_B;
-        if (
-          expectedDocument.documentId !== currentDocument.documentId ||
-          expectedDocument.documentEpoch !== currentDocument.documentEpoch
-        ) {
-          throw new Error('DOCUMENT_CHANGED');
-        }
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DOCUMENT_CHANGED/,
-    );
-    expect(value.wallet).toHaveBeenCalledOnce();
-    expect(await value.store.get(value.workflowId)).toMatchObject({
-      signedTransactionBase64: null,
-      walletPromptClaim: expect.any(Object),
-    });
-    await expect(value.executor.sign(value.workflowId)).rejects.toThrow(/not available/);
-    expect(value.wallet).toHaveBeenCalledOnce();
-  });
-
-  it('rechecks document identity after action-state RPC immediately before prompting', async () => {
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const value = await harness({
-      context: async (_phase, expectedDocument) => {
-        if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
-          throw new Error('DOCUMENT_CHANGED');
-        }
-      },
-      actionState: async (phase, minContextSlot) => {
-        if (phase === 'wallet_prompt') currentDocument = DOCUMENT_B;
-        return { observedSlot: minContextSlot };
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DOCUMENT_CHANGED/,
-    );
-    expect(value.wallet).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('threads the persisted document into the nested signing boundary before provider use', async () => {
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const provider = vi.fn();
-    const value = await harness({
-      context: async (phase, expectedDocument) => {
-        if (phase === 'wallet_prompt') currentDocument = DOCUMENT_B;
-        // Model the outer check racing with a reload after it returns; the
-        // nested boundary receives and checks the persisted A identity.
-        if (expectedDocument.documentEpoch !== DOCUMENT_A.documentEpoch) {
-          throw new Error('TEST_EXPECTED_PERSISTED_DOCUMENT');
-        }
-      },
-      walletBoundary: async (_command, expectedDocument, onWalletInvocationStarted) => {
-        if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
-          throw new Error('DOCUMENT_CHANGED');
-        }
-        onWalletInvocationStarted();
-        return provider();
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DOCUMENT_CHANGED/,
-    );
-    expect(provider).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('rechecks full finalized action state before prompting and prompts zero times after source drift', async () => {
-    const value = await harness({
-      actionState: async (phase, minContextSlot) => {
-        expect(minContextSlot).toBe(10);
-        if (phase === 'wallet_prompt') throw new Error('SOURCE_DELEGATE_MISSING');
-        return { observedSlot: minContextSlot };
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /SOURCE_DELEGATE_MISSING/,
-    );
-    expect(value.wallet).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('reruns complete action state inside the nested boundary immediately before provider invocation', async () => {
-    let walletPromptChecks = 0;
-    const provider = vi.fn();
-    const value = await harness({
-      actionState: async (phase, minContextSlot) => {
-        if (phase === 'wallet_prompt') {
-          walletPromptChecks += 1;
-          if (walletPromptChecks === 2) throw new Error('DESTINATION_FROZEN');
-        }
-        return { observedSlot: minContextSlot };
-      },
-      walletBoundary: async (
-        _command,
-        _document,
-        onWalletInvocationStarted,
-        assertInvocationReady,
-      ) => {
-        await assertInvocationReady();
-        onWalletInvocationStarted();
-        return provider();
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DESTINATION_FROZEN/,
-    );
-    expect(walletPromptChecks).toBe(2);
-    expect(provider).not.toHaveBeenCalled();
-    expect((await value.store.get(value.workflowId))?.walletPromptClaim).toBeNull();
-  });
-
-  it('rechecks page and full finalized action state after a long prompt before persisting bytes', async () => {
-    const phases: string[] = [];
-    const value = await harness({
-      actionState: async (phase, minContextSlot) => {
-        phases.push(phase);
-        if (phase === 'post_wallet') throw new Error('MAKER_SOURCE_BALANCE_CHANGED');
-        return { observedSlot: minContextSlot };
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /MAKER_SOURCE_BALANCE_CHANGED/,
-    );
-    expect(value.wallet).toHaveBeenCalledOnce();
-    expect(phases).toEqual(['simulation', 'wallet_prompt', 'wallet_prompt', 'post_wallet']);
-    expect(await value.store.get(value.workflowId)).toMatchObject({
-      signedTransactionBase64: null,
-      walletPromptClaim: expect.any(Object),
-      orchestration: { phase: 'awaiting_signature' },
-    });
-  });
-
-  it('retains the prompt claim when the document changes during post-wallet action-state RPC', async () => {
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const value = await harness({
-      context: async (_phase, expectedDocument) => {
-        if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
-          throw new Error('DOCUMENT_CHANGED');
-        }
-      },
-      actionState: async (phase, minContextSlot) => {
-        if (phase === 'post_wallet') currentDocument = DOCUMENT_B;
-        return { observedSlot: minContextSlot };
-      },
-    });
-    await prepareAndSimulate(value);
-    await expect(value.executor.sign(value.workflowId, value.walletSession)).rejects.toThrow(
-      /DOCUMENT_CHANGED/,
-    );
-    expect(value.wallet).toHaveBeenCalledOnce();
-    expect(await value.store.get(value.workflowId)).toMatchObject({
-      signedTransactionBase64: null,
-      walletPromptClaim: expect.any(Object),
-    });
-  });
-
   it('polls a crash-persisted send claim and never resends attempted bytes', async () => {
     const send = vi.fn(async (transaction: Uint8Array) =>
       encodeBase58(VersionedTransaction.deserialize(transaction).signatures[0]!),
@@ -2664,7 +2421,6 @@ describe('persisted transaction workflow execution', () => {
     });
     expect(observe).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
-    expect(value.wallet).toHaveBeenCalledOnce();
   });
 
   it('lets a reloaded document observe an attempted signature but never resend it', async () => {
@@ -2760,9 +2516,9 @@ describe('persisted transaction workflow execution', () => {
   it('re-observes the full finalized domain after context and immediately before send', async () => {
     const send = vi.fn();
     const value = await harness({
-      // prepare, simulate, sign-pre, sign-post, send-pre are unpaused; the
-      // required final observation after the send context sees the pause.
-      protocolPaused: (observation) => observation >= 6,
+      // prepare, simulate, and send-pre are unpaused; the required final
+      // observation after the send context sees the pause.
+      protocolPaused: (observation) => observation >= 4,
       send,
     });
     await prepareSimulateAndSign(value);

@@ -98,12 +98,6 @@ export type TransactionWorkflowExecutionDependencies = Readonly<{
     minContextSlot: number,
   ) => Promise<{ observedSlot: number }>;
   getApiProtocolDomain: () => Promise<ApiProtocolDomain>;
-  requestWalletSignature: (
-    command: ReviewedTransactionCommand,
-    authenticatedDocument: AuthenticatedDocumentBinding,
-    onWalletInvocationStarted: () => void,
-    assertInvocationReady: () => Promise<void>,
-  ) => Promise<{ signedTransactionBase64: string }>;
   trustedSignerHandoff?: Readonly<{
     controller: Pick<
       TrustedSignerHandoffController,
@@ -760,19 +754,6 @@ export class TransactionWorkflowExecutor {
     });
   }
 
-  async #clearKnownFailedWalletPrompt(
-    claimed: TransactionWorkflowRecord,
-  ): Promise<TransactionWorkflowRecord> {
-    const current = await this.#dependencies.store.assertUnchanged(claimed);
-    const next = await updateTransactionWorkflowRecord(
-      current,
-      { walletPromptClaim: null },
-      this.#now(),
-    );
-    await this.#dependencies.store.replace(current, next);
-    return next;
-  }
-
   async #clearKnownFailedTrustedSignerLaunch(
     workflowId: string,
     requestId: string,
@@ -1262,6 +1243,12 @@ export class TransactionWorkflowExecutor {
         );
       }
       assertEconomicActionsEnabled(this.#dependencies.economicActionsEnabled);
+      if (this.#dependencies.trustedSignerHandoff === undefined) {
+        throw new SolanaClientError(
+          'INTENT_MISMATCH',
+          'Trusted signer handoff is unavailable for wallet prompting.',
+        );
+      }
       const prePromptChain = await this.#assertLiveDomain(record.reviewedTransaction);
       record = await this.#observeBlockHeight(record);
       action = getTransactionOrchestrationAction(record.orchestration);
@@ -1295,127 +1282,10 @@ export class TransactionWorkflowExecutor {
       );
       await this.#dependencies.store.replace(record, claimed);
 
-      if (this.#dependencies.trustedSignerHandoff !== undefined) {
-        return this.#launchTrustedSigner({
-          claimed,
-          prePromptObservedSlot: prePromptChain.observedSlot,
-        });
-      }
-
-      let response: { signedTransactionBase64: string };
-      let walletInvocationStarted = false;
-      try {
-        await this.#dependencies.store.assertUnchanged(claimed);
-        await this.#dependencies.assertExecutionContext(
-          claimed.reviewedTransaction,
-          'wallet_prompt',
-          claimed.authenticatedDocument,
-        );
-        await this.#assertFinalizedActionState(
-          claimed,
-          'wallet_prompt',
-          prePromptChain.observedSlot,
-        );
-        await this.#dependencies.store.assertUnchanged(claimed);
-        // Action-state RPC can outlive the reviewed page document. Recheck the
-        // exact background-authenticated document immediately before invoking
-        // the trusted signer.
-        await this.#dependencies.assertExecutionContext(
-          claimed.reviewedTransaction,
-          'wallet_prompt',
-          claimed.authenticatedDocument,
-        );
-        response = await this.#dependencies.requestWalletSignature(
-          claimed.reviewedTransaction,
-          claimed.authenticatedDocument,
-          () => {
-            walletInvocationStarted = true;
-          },
-          async () => {
-            const current = await this.#dependencies.store.assertUnchanged(claimed);
-            const immediateChain = await this.#assertLiveDomain(current.reviewedTransaction);
-            await this.#assertFinalizedActionState(
-              current,
-              'wallet_prompt',
-              immediateChain.observedSlot,
-            );
-            await this.#dependencies.store.assertUnchanged(claimed);
-            await this.#dependencies.assertExecutionContext(
-              current.reviewedTransaction,
-              'wallet_prompt',
-              current.authenticatedDocument,
-            );
-          },
-        );
-      } catch (error) {
-        if (!walletInvocationStarted) await this.#clearKnownFailedWalletPrompt(claimed);
-        throw error;
-      }
-
-      // Once the trusted transport was invoked, every failure below is
-      // ambiguous with respect to a real wallet prompt. Nothing clears the
-      // persisted claim; only a separate explicit ACK may do that.
-      const signedBytes = base64ToBytes(response.signedTransactionBase64);
-      const unsignedBytes = base64ToBytes(claimed.reviewedTransaction.transactionBase64);
-      assertWalletPreservedTransaction({
-        unsignedTransaction: unsignedBytes,
-        signedTransaction: signedBytes,
-        kind: claimed.reviewedTransaction.transactionKind,
-        expectedSigner: claimed.reviewedTransaction.address,
+      return this.#launchTrustedSigner({
+        claimed,
+        prePromptObservedSlot: prePromptChain.observedSlot,
       });
-      await assertWalletSignatureAuthentic({
-        signedTransaction: signedBytes,
-        kind: claimed.reviewedTransaction.transactionKind,
-        expectedSigner: claimed.reviewedTransaction.address,
-      });
-      await validateSignedReviewedTransactionCommand(
-        claimed.reviewedTransaction,
-        signedBytes,
-        undefined,
-        { rpcUrl: this.#dependencies.rpcUrl },
-      );
-      // A wallet prompt can last long enough for the RPC/API/config domain to
-      // change. Re-observe it before accepting any returned bytes.
-      const postPromptChain = await this.#assertLiveDomain(claimed.reviewedTransaction);
-      await this.#dependencies.assertExecutionContext(
-        claimed.reviewedTransaction,
-        'post_wallet',
-        claimed.authenticatedDocument,
-      );
-      await this.#assertFinalizedActionState(claimed, 'post_wallet', postPromptChain.observedSlot);
-      const signedTransactionDigest = await digestTransactionBytes(signedBytes);
-      const current = await this.#dependencies.store.assertUnchanged(claimed);
-      const signature = extractReviewedTransactionSignature(
-        signedBytes,
-        current.reviewedTransaction,
-      );
-      const orchestration = reduceTransactionOrchestration(current.orchestration, {
-        type: 'wallet_signed',
-        unsignedTransactionDigest: action.unsignedTransactionDigest,
-        recentBlockhash: action.recentBlockhash,
-        signedTransactionDigest,
-        signature,
-      });
-      const next = await updateTransactionWorkflowRecord(
-        current,
-        {
-          orchestration,
-          signedTransactionBase64: bytesToBase64(signedBytes),
-          walletPromptClaim: null,
-        },
-        this.#now(),
-      );
-      // Finalized post-prompt state validation and record construction are
-      // awaited. Recheck the exact document/session once more before accepting
-      // the signed bytes and clearing the ambiguous prompt claim.
-      await this.#dependencies.assertExecutionContext(
-        claimed.reviewedTransaction,
-        'post_wallet',
-        claimed.authenticatedDocument,
-      );
-      // Persist authenticated signed bytes and awaiting_send before any send.
-      await this.#dependencies.store.replace(current, next);
-      return next;
     });
   }
 

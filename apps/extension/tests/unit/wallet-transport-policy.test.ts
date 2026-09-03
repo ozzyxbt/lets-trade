@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import {
-  invokeTrustedWalletTransport,
-  TRUSTED_WALLET_TRANSPORT_AVAILABLE,
-  type EconomicWalletOperation,
-} from '../../src/bridge/wallet-transport-policy';
+import * as walletTransportPolicy from '../../src/bridge/wallet-transport-policy';
 
 describe('production wallet transport kill switch', () => {
   it('models why validating a MAIN-world proxy result after the prompt is insufficient', async () => {
@@ -26,19 +22,9 @@ describe('production wallet transport kill switch', () => {
     expect(realWallet).toHaveBeenCalledOnce();
   });
 
-  it('makes connect, signMessage, and signTransaction unreachable in marketplace MAIN world', async () => {
-    expect(TRUSTED_WALLET_TRANSPORT_AVAILABLE).toBe(false);
-    for (const operation of [
-      'connect',
-      'signMessage',
-      'signTransaction',
-    ] satisfies EconomicWalletOperation[]) {
-      const underlyingProvider = vi.fn(async () => ({ ok: true }));
-      await expect(invokeTrustedWalletTransport(operation)).rejects.toMatchObject({
-        code: 'TRUSTED_WALLET_TRANSPORT_REQUIRED',
-      });
-      expect(underlyingProvider).not.toHaveBeenCalled();
-      expect(invokeTrustedWalletTransport.toString()).not.toContain('unsafeMainWorldProvider');
-    }
+  it('exports only the literal-false availability gate and no callable provider seam', () => {
+    expect(walletTransportPolicy.TRUSTED_WALLET_TRANSPORT_AVAILABLE).toBe(false);
+    expect(Object.keys(walletTransportPolicy)).toEqual(['TRUSTED_WALLET_TRANSPORT_AVAILABLE']);
+    expect('invokeTrustedWalletTransport' in walletTransportPolicy).toBe(false);
   });
 });
