@@ -102,6 +102,7 @@ describe('trusted signer reviewed-workflow request boundary', () => {
         expectation: value.expectation,
         signerOrigin: SIGNER_ORIGIN,
         extensionId: EXTENSION_ID,
+        requestExpiresAtMs: 121_000,
         resourceExpiresAtMs: 601_000,
       }),
     ).resolves.toEqual(value.request);
@@ -158,6 +159,7 @@ describe('trusted signer reviewed-workflow request boundary', () => {
         expectation,
         signerOrigin: SIGNER_ORIGIN,
         extensionId: EXTENSION_ID,
+        requestExpiresAtMs: 121_000,
         resourceExpiresAtMs: 601_000,
       }),
     ).rejects.toThrow(/differs/);
@@ -172,7 +174,23 @@ describe('trusted signer reviewed-workflow request boundary', () => {
         expectation: value.expectation,
         signerOrigin: SIGNER_ORIGIN,
         extensionId: EXTENSION_ID,
+        requestExpiresAtMs: 121_000,
         resourceExpiresAtMs: 600_999,
+      }),
+    ).rejects.toThrow(/resource/);
+  });
+
+  it('rejects a live request that exceeds its separate provider deadline', async () => {
+    const value = await fixture();
+    await expect(
+      assertTrustedSignerRequestMatchesWorkflow({
+        rawRequest: value.request,
+        rawCorrelation: value.correlation,
+        expectation: value.expectation,
+        signerOrigin: SIGNER_ORIGIN,
+        extensionId: EXTENSION_ID,
+        requestExpiresAtMs: value.request.body.expiresAtMs - 1,
+        resourceExpiresAtMs: 601_000,
       }),
     ).rejects.toThrow(/resource/);
   });

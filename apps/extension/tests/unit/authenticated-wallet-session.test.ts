@@ -177,6 +177,7 @@ describe('authenticated wallet session coordinator', () => {
       confirmationId: SESSION_A,
       revision: 1,
       address: signer.address,
+      prelaunchVerifiedAtMs: ISSUED_AT_MS + 2_000,
       sessionExpiresAtMs: SESSION_EXPIRES_AT_MS,
     });
 

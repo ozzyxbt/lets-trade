@@ -41,6 +41,7 @@ const CLAIM_A = 'C'.repeat(43);
 const CLAIM_B = 'D'.repeat(43);
 const ISSUED_AT_MS = 1_700_000_000_000;
 const ACTIVATED_AT_MS = ISSUED_AT_MS + 1_000;
+const PRELAUNCH_VERIFIED_AT_MS = ISSUED_AT_MS + 1_500;
 const REQUEST_ISSUED_AT_MS = ISSUED_AT_MS + 2_000;
 const CLAIMED_AT_MS = ISSUED_AT_MS + 3_000;
 const REQUEST_EXPIRES_AT_MS = ISSUED_AT_MS + 62_000;
@@ -174,6 +175,7 @@ async function activeFixture(
     persistence?: MemoryPersistence;
     sessionIds?: readonly string[];
     now?: () => number;
+    sessionExpiresAtMs?: number;
   } = {},
 ) {
   const persistence = input.persistence ?? new MemoryPersistence();
@@ -185,7 +187,7 @@ async function activeFixture(
     sidePanelDocumentId: 'side-panel-document',
     issuedAtMs: ISSUED_AT_MS,
     expiresAtMs: CHALLENGE_EXPIRES_AT_MS,
-    sessionExpiresAtMs: SESSION_EXPIRES_AT_MS,
+    sessionExpiresAtMs: input.sessionExpiresAtMs ?? SESSION_EXPIRES_AT_MS,
   });
   const active = await sessions.activate({
     confirmationId: pending.transcript.confirmationId,
@@ -288,6 +290,7 @@ function claimInput(
     binding,
     authenticatedDocument,
     sidePanelDocumentId: 'side-panel-document',
+    prelaunchVerifiedAtMs: PRELAUNCH_VERIFIED_AT_MS,
     request,
     claimId: CLAIM_A,
     signerDocument,
@@ -327,6 +330,7 @@ async function withRecomputedUseClaimDigest(
     operation: useClaim.operation,
     reviewAction: useClaim.reviewAction,
     payloadDigestHex: useClaim.payloadDigestHex,
+    prelaunchVerifiedAtMs: useClaim.prelaunchVerifiedAtMs,
     requestIssuedAtMs: useClaim.requestIssuedAtMs,
     requestExpiresAtMs: useClaim.requestExpiresAtMs,
     requestContext: {
@@ -365,6 +369,25 @@ async function withRecomputedUseClaimDigest(
 }
 
 describe('authenticated wallet session provider-use claim', () => {
+  it('returns a post-write monotonic floor without persisting it into session state', async () => {
+    const persistedAtMs = CLAIMED_AT_MS + 2;
+    const { persistence, sessions } = await activeFixture({
+      now: clockSequence([CLAIMED_AT_MS, CLAIMED_AT_MS + 1, persistedAtMs]),
+    });
+
+    const authorization = await sessions.claimProviderPromptUseForAuthorization(
+      claimInput(await signMessageRequest()),
+    );
+
+    expect(authorization).toMatchObject({
+      record: { phase: 'use_claimed', revision: 2 },
+      persistedAtMs,
+    });
+    expect(Object.isFrozen(authorization)).toBe(true);
+    expect(persistence.values.get(SESSION_A)).toEqual(authorization.record);
+    expect(persistence.values.get(SESSION_A)).not.toHaveProperty('persistedAtMs');
+  });
+
   it('persists the exact one-shot claim before returning and retains no transport secret', async () => {
     const { persistence, sessions } = await activeFixture();
     const request = await signMessageRequest();
@@ -402,6 +425,7 @@ describe('authenticated wallet session provider-use claim', () => {
         operation: 'signMessage',
         reviewAction: 'offer',
         payloadDigestHex: messageDigestHex,
+        prelaunchVerifiedAtMs: PRELAUNCH_VERIFIED_AT_MS,
         requestIssuedAtMs: REQUEST_ISSUED_AT_MS,
         requestExpiresAtMs: REQUEST_EXPIRES_AT_MS,
         requestContext: request.body.context,
@@ -438,6 +462,16 @@ describe('authenticated wallet session provider-use claim', () => {
       phase: 'use_claimed',
       useClaim: { operation: 'signMessage', reviewAction: 'api_intent' },
     });
+  });
+
+  it('rejects a signer request whose prompt deadline exceeds the authenticated session', async () => {
+    const sessionExpiresAtMs = REQUEST_EXPIRES_AT_MS - 1;
+    const { persistence, sessions } = await activeFixture({ sessionExpiresAtMs });
+
+    await expect(
+      sessions.claimProviderPromptUse(claimInput(await signMessageRequest())),
+    ).rejects.toThrow(/differs|validity window/u);
+    expect(persistence.values.get(SESSION_A)).toMatchObject({ phase: 'active', revision: 1 });
   });
 
   it('rejects sequential replay with both the same and a different request/claim', async () => {
@@ -639,6 +673,8 @@ describe('authenticated wallet session provider-use claim', () => {
         },
       },
       { sidePanelDocumentId: 'changed-side-panel-document' },
+      { prelaunchVerifiedAtMs: ACTIVATED_AT_MS - 1 },
+      { prelaunchVerifiedAtMs: REQUEST_ISSUED_AT_MS + 1 },
     ];
 
     for (const mismatch of mismatches) {
@@ -715,6 +751,8 @@ describe('authenticated wallet session provider-use claim', () => {
         })),
       ),
       claimInput(request, { claimId: 'not-a-claim' }),
+      claimInput(request, { prelaunchVerifiedAtMs: -1 }),
+      claimInput(request, { prelaunchVerifiedAtMs: 1.5 }),
       claimInput(request, {
         signerDocument: { ...signerDocument, origin: OTHER_SIGNER_ORIGIN },
       }),
@@ -797,7 +835,7 @@ describe('authenticated wallet session provider-use claim', () => {
 
     const longRequest = await signMessageRequest({
       issuedAtMs: SESSION_EXPIRES_AT_MS - 60_000,
-      expiresAtMs: SESSION_EXPIRES_AT_MS + 60_000,
+      expiresAtMs: SESSION_EXPIRES_AT_MS,
       recoveryExpiresAtMs: SESSION_EXPIRES_AT_MS + 60_000,
     });
     const beforeSessionExpiry = await activeFixture({
@@ -817,7 +855,7 @@ describe('authenticated wallet session provider-use claim', () => {
         claimInput(longRequest, { nowMs: SESSION_EXPIRES_AT_MS }),
       ),
     ).rejects.toThrow();
-    expect(atSessionExpiry.persistence.values.has(SESSION_A)).toBe(false);
+    expect(atSessionExpiry.persistence.values.get(SESSION_A)).toMatchObject({ phase: 'active' });
   });
 
   it('preserves valid state when the claim clock rolls back', async () => {
@@ -855,7 +893,7 @@ describe('authenticated wallet session provider-use claim', () => {
       boundary: 'session',
       request: () =>
         signMessageRequest({
-          expiresAtMs: SESSION_EXPIRES_AT_MS + 1,
+          expiresAtMs: SESSION_EXPIRES_AT_MS,
           recoveryExpiresAtMs: SESSION_EXPIRES_AT_MS + 1,
           issuedAtMs: SESSION_EXPIRES_AT_MS - 60_000,
         }),
@@ -1106,6 +1144,14 @@ describe('authenticated wallet session provider-use claim', () => {
             ...record.useClaim.signerDocument,
             documentId: 'side-panel-document',
           },
+        }),
+      (record) =>
+        withRecomputedUseClaimDigest(record, {
+          prelaunchVerifiedAtMs: record.activatedAtMs - 1,
+        }),
+      (record) =>
+        withRecomputedUseClaimDigest(record, {
+          prelaunchVerifiedAtMs: record.useClaim.requestIssuedAtMs + 1,
         }),
       (record) =>
         withRecomputedUseClaimDigest(record, {

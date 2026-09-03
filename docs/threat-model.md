@@ -85,14 +85,14 @@ Undeployed two-document Desk signer scaffold
               | B: derived one-time resume bearer -> synchronous scrub -> one RESUME
               | [no provider, live wallet session, send, or activation]
 
-Dormant proof-of-control session-state core [not installed in background]
+Dormant proof-of-control session-state core [configured background only]
               | canonical address/page/document proof; session-only <= 15 min
               | pending -> active -> use_claimed; one exact economic request
               | irreversible/burn-on-ambiguity; raw claim/capability secrets omitted
-              | provider-free exact capability/claim correlation seam [uninstalled]
+              | v4 outer prompt reference -> provider-time correlation seam
 
 Future raw-sign wallet adapter [activation blocker]
-              | provider-time outer hook present; live session/helper wiring absent
+              | provider-time hook wired; live confirmation/provider absent
               +-----------------------------------------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
@@ -236,7 +236,11 @@ workflows to session-only capabilities and nonsecret outer correlation, and
 recovers completion or cancellation only by explicit pull. It persists a
 durable outer completion/cancellation receipt before exact session ACK and
 requires explicit abandonment instead of automatically re-prompting after an
-ambiguous launch. These controls do not authenticate or invoke a wallet.
+ambiguous launch. Before navigation, strict receipts also carry one monotonic
+clock floor through runtime capability persistence, both outer lifecycle
+writes, final live authorization, and the immediate pre-navigation sample;
+rollback or inclusive expiry suppresses the navigation. These controls do not
+authenticate or invoke a wallet.
 
 The inert hosted signer scaffold now separates secret redemption from every
 future provider-capable module. Document A at `/extension-wallet/v1/` has no
@@ -269,14 +273,25 @@ plus the pre-prompt, post-prompt, and pre-send checks specified by
 [ADR A12](adr/A12-trusted-wallet-transport.md). The current dormant
 provider-time `PROMPT_STARTED` path now serializes and re-authorizes the exact
 outer marketplace tab/document, route/domain, reviewed action and finalized
-state, then proves the claimed clean resume document is active and visible. A
-dormant local state core can re-verify a bounded proof of key control and burn
-it into one exact request-bound use claim. The runtime now projects the exact
-claim ID from its validated live capability snapshot, and an uninstalled
-provider-free helper can atomically correlate that snapshot with one exact
-revision-1 prelaunch session without a second capability read. There is still no
-durable outer-workflow session reference, installed helper, live provider-
-established wallet session, deployed signer origin/provider, or real-wallet E2E.
+state, then proves the claimed clean resume document is active and visible. The
+configured background installs the restricted local session store/coordinator.
+Version-4 outer prompt claims persist a minimum nonsecret session reference and
+reconstruct its full snapshot from digest-bound workflow fields after worker
+suspension. The runtime projects the exact claim ID from its validated live
+capability snapshot; the provider-free helper burns that session between two
+outer CAS checks. Browser/session-expiry proofs bracket the single-use capability
+commit while the outer workflow lock remains held, concurrent terminal
+transitions are rejected until that authorization settles, and the coordinator
+requires its final ACK clock to be no earlier than the second proof timestamp.
+The reference also retains the prelaunch clock floor; live request expiry is
+capped by session expiry, and the durable burn's post-write time must precede
+monotonic browser,
+capability-persistence, and ACK clocks. New reviewed-message state is first
+persisted with its prompt claim rather than as an empty deterministic-ID record.
+There is still no live wallet-confirmation creation path, provider-established
+wallet session, deployed signer origin/provider, or real-wallet E2E. The future
+signer must independently validate the exact ACK, clean current document, and
+deadline immediately on receipt and before invoking its provider.
 Both immutable activation flags must remain literal `false` until those
 remaining controls exist and pass a fresh review.
 
@@ -366,18 +381,24 @@ Native-local P0 candidate (narrow harness scope only):
       exact live outer workflow/document, route/domain/action/finalized state,
       inclusive TTL, and active-visible clean resume document before durable
       ACK.
-- [x] The uninstalled wallet-session state core canonicalizes and re-verifies a
+- [x] The wallet-session state core canonicalizes and re-verifies a
       short-lived exact account/page/document proof in trusted-context-only
       session storage, with replay, revoke, supersede, hostile-state and worker-
       recreation tests. It also irreversibly persists one exact request-bound
       provider-use claim with adversarial race, expiry, clock and ambiguous-
-      write coverage. A provider-free helper correlates a validated live
-      capability projection to one exact prelaunch snapshot without another
-      capability read, but remains uninstalled and non-authorizing by itself.
+      write coverage. Configured background builds persist its minimum reference
+      inside version-4 outer prompt claims and invoke the correlation helper
+      between exact workflow CAS checks. Request expiry cannot exceed session
+      expiry; prelaunch and post-write clocks remain explicit monotonic floors;
+      recovery remains session-free. The helper stays provider-free and
+      non-authorizing by itself.
 - [ ] The deployed signer origin, live provider-established wallet session,
-      durable outer-workflow session reference, installed prompt-correlation
-      helper, raw-sign adapter, visited-history/browser-restart/crash/session-
-      restore/BFCache evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
+      trusted confirmation/creation UI, raw-sign adapter, removal or equivalent
+      provider-time authorization of legacy direct callbacks, visited-history/
+      browser-restart/crash/session-restore/BFCache evidence, and real Chrome/
+      Brave wallet E2E pass a fresh security review. The signer-side ACK receipt
+      and immediate pre-provider correlation/document/deadline gates are part of
+      that required implementation.
       Activation is forbidden until this passes.
 
 Before any devnet demo is represented as complete:

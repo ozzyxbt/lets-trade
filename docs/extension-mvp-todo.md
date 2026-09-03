@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-09-02. A checked item means the
+Status: current working-tree checkpoint, 2026-09-03. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -53,23 +53,27 @@ the extension is release-ready or deployed.
       digest-bound nonsecret outer correlation, pull-only completion and
       cancellation recovery, explicit ambiguous-launch abandonment, and
       crash-safe durable-result/cancellation persistence before exact session
-      ACK. Unit tests exercise these paths; both immutable activation flags
-      remain literal `false`, so they cannot reach a wallet provider.
+      ACK. A strict receipt chain keeps runtime issuance, both outer writes,
+      final live authorization, and the immediate pre-navigation sample
+      monotonic and before inclusive expiry. Unit tests exercise these paths;
+      both immutable activation flags remain literal `false`, so they cannot
+      reach a wallet provider.
 - [x] Add the dormant serialized provider-time `PROMPT_STARTED` authorizer:
       exact outer request/workflow reconstruction, fresh semantic/domain/action,
       ownership and ALT checks, exact workflow/capability CAS, inclusive TTL,
       exact inactive marketplace document, and active-visible claimed resume
       document at its clean current URL. Configured builds alone add
-      `webNavigation`; blank builds remain unchanged. The authenticated
-      wallet-session gate still deliberately rejects.
+      `webNavigation`; blank builds remain unchanged. A valid exact wallet
+      session is now irreversibly claimed in this dormant path, but no runtime
+      confirmation/session-creation command or provider exists and both
+      activation flags remain false.
 - [x] Add the dormant authenticated-wallet proof/state substrate: canonical
       exact-address/origin/route/mint/chain/document challenge bytes, bounded
       challenge/session TTLs, Ed25519 re-verification after worker recreation,
       one-shot activation, revisioned revoke/supersede, and a dedicated
       trusted-context-only `chrome.storage.session` adapter. Focused unit tests
       cover replay, cross-instance races, hostile state, write failure and
-      inclusive expiry. It is not installed in background and cannot authorize
-      a provider prompt.
+      inclusive expiry. By itself it cannot authorize a provider prompt.
 - [x] Add the dormant one-shot provider-use claim to the wallet-session core:
       `active` revision 1 irreversibly becomes `use_claimed` revision 2 before
       return, bound to the exact economic request, account, marketplace/signer
@@ -81,9 +85,28 @@ the extension is release-ready or deployed.
       the raw claim ID only from its validated claimed-to-prompt-started snapshot,
       and a separate helper atomically burns one exact revision-1 prelaunch
       session snapshot into the existing request-bound use claim. It performs no
-      provider call and is not installed in background. A durable claim remains
-      non-authorizing until the outer workflow checks, final browser proof, and
-      transport capability CAS also succeed.
+      provider call. A durable claim remains non-authorizing until the outer
+      workflow checks, final browser proof, and transport capability CAS also
+      succeed.
+- [x] Persist the minimum exact prelaunch-session reference inside version-4
+      transaction and reviewed-message prompt claims, reconstruct it only from
+      the digest-bound outer account/page/document values after worker restart,
+      and install the correlation helper in configured background builds. New
+      prompts require the current side-panel document and an active exact-bound
+      session; provider time performs outer CAS, irreversible session burn,
+      outer CAS, pre-commit browser/session proof, capability commit, and
+      post-commit browser/session proof in that order. The persisted prelaunch
+      time is a monotonic floor, request expiry is capped by session expiry, and
+      a single-use commit keeps the outer lock through exact capability CAS and
+      persistence. Concurrent terminal transitions are rejected until
+      authorization settles; the post-commit proof timestamp advances the ACK
+      floor, and a final coordinator clock sample gates ACK creation. Those
+      checks cannot roll clocks back or acknowledge at either boundary. A new
+      reviewed-message workflow writes its prompt claim atomically with initial
+      creation.
+      Recovery remains pull-only and does not require a still-live session.
+      Obsolete workflow versions are purged, public projections expose none of
+      the reference, and both immutable activation flags remain literal `false`.
 - [x] Add the undeployed two-document signer scaffold. Secret-bearing document A
       is import-free/provider-free through durable `fragment_redeemed` and then
       replaced by full navigation; document B synchronously scrubs its derived
@@ -98,10 +121,11 @@ the extension is release-ready or deployed.
       gates are false.
 - [ ] Deploy and review the dedicated Desk signer origin with the exact
       two-document/header policy, establish the live wallet-confirmation UI and
-      provider-backed account session, persist an exact nonsecret prelaunch
-      session reference in each outer workflow, install the dormant correlation
-      helper at the existing provider-time hook, and add its pinned raw-sign
-      wallet adapter. Then pass browser
+      provider-backed account session, and add its pinned raw-sign wallet
+      adapter. Remove or equivalently authorize the legacy direct callback paths
+      before any provider can be installed. The signer must validate exact ACK
+      correlation, the clean current document, and both deadlines on ACK receipt
+      and immediately before the provider call. Then pass browser
       visited-history, restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.

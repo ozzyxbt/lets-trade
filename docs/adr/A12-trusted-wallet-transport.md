@@ -1,8 +1,8 @@
 # A12: Require a trusted wallet transport outside marketplace page world
 
-- Status: Accepted; dormant two-document handoff implemented, blocks economic activation
+- Status: Accepted; dormant workflow/session correlation implemented, blocks economic activation
 - Date: 2026-08-27
-- Last updated: 2026-09-02
+- Last updated: 2026-09-03
 
 ## Context
 
@@ -90,9 +90,13 @@ URL.
    workflow retains only a separately digest-bound, nonsecret lifecycle
    correlation; it never contains the capability or signer-document claim ID.
    The controller pre-creates an inactive blank signer tab, persists issuance
-   and launch-attempt state, then navigates that exact tab once. Only the public
-   extension ID and capability appear in the URL fragment; payload bytes never
-   enter a URL, referrer, log, or backend request.
+   and launch-attempt state, then navigates that exact tab once. Strict
+   persistence and authorization receipts carry a single monotonic clock floor
+   from runtime capability issuance through both outer writes and the final
+   live proof to the immediate pre-navigation sample. Clock rollback or
+   inclusive expiry at any boundary fails closed. Only the public extension ID
+   and capability appear in the URL fragment; payload bytes never enter a URL,
+   referrer, log, or backend request.
 3. The first signer document, exact path `/extension-wallet/v1/`, is an
    import-free and provider-free bootstrap. It validates the byte-exact launch
    URL and sends `TRUSTED_SIGNER_SECRET_HELLO`. Before acknowledging, the
@@ -129,7 +133,10 @@ URL.
    full request digest from the same signer document. Its strict parsed result
    remains in the bounded session record until exact downstream handoff, so a
    worker crash cannot make a consumed capability lose the signed bytes. Request
-   expiry forbids every new claim or prompt. A prompt started before that
+   expiry forbids every new claim or prompt, and each request deadline is capped
+   by the authenticated wallet-session expiry. The exact prelaunch verification
+   time is persisted, so neither request issuance nor any later authorization
+   clock may move behind it. A prompt started before that
    deadline may persist only its same-claim result until the earlier of the exact
    reviewed resource expiry and the 24-hour privacy cap; this covers a slow
    wallet prompt or sleeping MV3 worker without authorizing a second prompt. An
@@ -163,8 +170,8 @@ capabilities issued internally by an exact reviewed transaction or message
 workflow; external messages cannot issue, recover, hand off, prompt a provider,
 send, or change an activation flag.
 
-The extension also contains an uninstalled proof-of-control session-state
-substrate. It signs a canonical transcript over the expected account, isolated
+The extension also contains a proof-of-control session-state substrate. It
+signs a canonical transcript over the expected account, isolated
 signer origin, exact marketplace and side-panel documents, route, mint, chain,
 nonce and bounded session expiry. A dedicated trusted-context-only session
 store retains pending/active/terminal state for at most 15 minutes; active state
@@ -176,15 +183,17 @@ marketplace and signer documents, and both request/session expiry while storing
 only hashes of raw capability and claim secrets. Revisioned
 claim/revoke/supersede, hostile storage, ambiguous writes, cross-instance races,
 clock rollback and inclusive expiry are unit-tested. This is not a live wallet
-session: it is not installed in the background, has no runtime creation path,
-and neither its prelaunch snapshot nor a durable claim can authorize a provider
-call on its own. A dormant provider-free helper now accepts one exact revision-1
+session: configured background builds install its restricted store/coordinator,
+but there is no runtime creation or wallet-confirmation path, and neither its
+prelaunch snapshot nor a durable claim can authorize a provider call on its
+own. A provider-free helper accepts one exact revision-1
 prelaunch snapshot plus the request, raw claim ID, signer document, reserved tab,
 and transition time projected from the runtime's validated live capability
 snapshot. It delegates directly to the atomic use claim, so capability and claim
-secrets remain transient and only their hashes are persisted. The helper is not
-installed in background; an outer workflow check, final browser proof, and the
-capability coordinator's exact post-authorizer CAS are still required.
+secrets remain transient and only their hashes are persisted. The helper is
+installed only at the configured provider-time hook; an outer workflow check,
+final browser proof, and the capability coordinator's exact post-authorizer CAS
+are still required.
 
 The extension-side handoff controller and both reviewed workflow types now
 implement and unit-test session-only issuance, nonsecret outer correlation,
@@ -195,11 +204,12 @@ the signed result with a `consumed_pending_ack` receipt; cancellation similarly
 persists `cancelled_pending_ack`. Only then does the controller exact-ACK and
 delete the matching session record, so a worker crash can retry cleanup without
 another prompt or losing a durably accepted result. These paths are dormant
-because both immutable activation flags remain false. The repository contains
-an inert, undeployed two-document signer scaffold, but there is still no
-deployed signer origin, live provider-established wallet session, runtime
-creation/persistence path for an exact prelaunch-session reference, installed
-prompt-correlation helper, wallet adapter, provider invocation, or real-wallet
+because both immutable activation flags remain false. Version-4 transaction and
+message records now retain only a digest-bound nonsecret reference to the exact
+prelaunch session and reconstruct the full snapshot from their already-bound
+account/page/document fields after worker suspension. The repository still has
+no deployed signer origin, live provider-established wallet session, runtime
+confirmation/creation path, wallet adapter, provider invocation, or real-wallet
 evidence.
 
 The dormant configured runtime also installs a serialized provider-time
@@ -214,9 +224,21 @@ avoiding lock inversion with pull recovery. A fresh inclusive request-expiry
 check runs before persistence/ACK. The runtime projection now includes the
 validated capability snapshot's exact claim ID so the dormant helper can create
 the request-bound session receipt without another capability read or TOCTOU.
-The hook does not yet authenticate a live wallet account, persist an exact
-prelaunch-session reference in the outer workflow, or invoke that helper; its
-wallet-session gate deliberately rejects and both activation flags remain false.
+At provider time the outer workflow now exact-CASes before and after the helper
+irreversibly burns the referenced active session, then proves browser state and
+inclusive request/session expiry immediately before the capability commit. A
+single-use callback keeps the outer workflow lock held while the capability is
+exact-CASed and durably moved to `prompt_started`; the browser proof runs again
+after that write and returns its timestamp as the acknowledgement clock's lower
+bound; the coordinator samples the ACK clock after the authorizer returns.
+Concurrent completion/cancellation is rejected while prompt-start authorization
+remains active. The session burn exposes a fresh post-write clock floor; browser
+authorization, capability persistence, and ACK must remain monotonic from that
+floor and precede both expiries. A failed or ambiguous write stays burned and
+never permits a second prompt. The reviewed-message first write also includes
+its prompt claim instead of exposing a crash-strandable empty record. The hook
+still cannot authenticate a live wallet account because no confirmation creation
+path or provider adapter exists, and both activation flags remain false.
 
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:
@@ -261,12 +283,19 @@ until those items and the deployment controls below exist.
   `Referrer-Policy: no-referrer`, and opener isolation;
 - pin and review the exact Phantom Browser SDK/provider path and any Phantom
   Portal origin/app registration required by that version;
+- remove the legacy direct signing callbacks or route them through the same
+  durable provider-time session burn, live browser proof, exact capability CAS,
+  and post-write/ACK deadline gates. A shape-valid prelaunch snapshot alone is
+  never provider authority;
 - retain and independently review the provider-time `PROMPT_STARTED` hook that
   re-reads the live outer marketplace tab/document, route/domain, reviewed
   action and finalized state, then proves the exact clean resume document
-  remains the active visible top-level tab. Activation still requires binding
-  this hook to the future authenticated wallet-account session and deployed
-  adapter;
+  remains the active visible top-level tab on both sides of the capability
+  commit. Activation still requires binding this hook to the future
+  authenticated wallet-account session and deployed adapter;
+- require that future signer client to validate the exact ACK correlation,
+  current clean document, and request/session deadline when the ACK arrives and
+  again immediately before any provider call;
 - retain the two-document bootstrap boundary: the first secret-bearing document
   must remain import-free and provider-free, redemption must be durably
   acknowledged before cross-document replacement, the second document must

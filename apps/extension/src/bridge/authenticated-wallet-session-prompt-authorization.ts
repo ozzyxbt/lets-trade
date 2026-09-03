@@ -30,8 +30,13 @@ export type ClaimAuthenticatedWalletPromptUseInput = Readonly<{
 
 export type AuthenticatedWalletPromptUseSessions = Pick<
   AuthenticatedWalletSessionCoordinator,
-  'claimProviderPromptUse'
+  'claimProviderPromptUseForAuthorization'
 >;
+
+export type AuthenticatedWalletPromptUseAuthorization = Readonly<{
+  record: UseClaimedAuthenticatedWalletSessionRecord;
+  persistedAtMs: number;
+}>;
 
 function invalidCorrelation(): Error {
   return new Error(INVALID_CORRELATION_MESSAGE);
@@ -102,7 +107,7 @@ function sameRequestContext(
 export async function claimAuthenticatedWalletPromptUse(
   sessions: AuthenticatedWalletPromptUseSessions,
   input: ClaimAuthenticatedWalletPromptUseInput,
-): Promise<UseClaimedAuthenticatedWalletSessionRecord> {
+): Promise<AuthenticatedWalletPromptUseAuthorization> {
   const rawSession = input?.session;
   const signerDocument = TrustedSignerDocumentIdentitySchema.safeParse(input?.signerDocument);
   const request = TrustedSignerRequestSchema.safeParse(input?.request);
@@ -114,9 +119,11 @@ export async function claimAuthenticatedWalletPromptUse(
     rawSession === null ||
     typeof rawSession !== 'object' ||
     rawSession.revision !== 1 ||
+    !isNonnegativeSafeInteger(rawSession.prelaunchVerifiedAtMs) ||
     !isNonnegativeSafeInteger(rawSession.sessionExpiresAtMs) ||
     !isNonnegativeSafeInteger(input?.expectedSignerTabId) ||
     !isNonnegativeSafeInteger(input?.nowMs) ||
+    rawSession.prelaunchVerifiedAtMs > input.nowMs ||
     input.nowMs >= rawSession.sessionExpiresAtMs ||
     !signerDocument.success ||
     signerDocument.data.tabId !== input.expectedSignerTabId ||
@@ -134,10 +141,17 @@ export async function claimAuthenticatedWalletPromptUse(
     sidePanelDocumentId: rawSession.sidePanelDocumentId,
     binding: Object.freeze(binding.data),
     authenticatedDocument: Object.freeze(authenticatedDocument.data),
+    prelaunchVerifiedAtMs: rawSession.prelaunchVerifiedAtMs,
     sessionExpiresAtMs: rawSession.sessionExpiresAtMs,
   });
   const capturedRequest = request.data;
   if (capturedRequest.body.operation === 'connect') {
+    throw invalidCorrelation();
+  }
+  if (
+    capturedRequest.body.issuedAtMs < session.prelaunchVerifiedAtMs ||
+    capturedRequest.body.expiresAtMs > session.sessionExpiresAtMs
+  ) {
     throw invalidCorrelation();
   }
   const capturedClaimId = input.claimId;
@@ -145,14 +159,15 @@ export async function claimAuthenticatedWalletPromptUse(
   const capturedExpectedSignerTabId = input.expectedSignerTabId;
   const capturedNowMs = input.nowMs;
 
-  let rawNext: unknown;
+  let rawAuthorization: unknown;
   try {
-    rawNext = await sessions.claimProviderPromptUse({
+    rawAuthorization = await sessions.claimProviderPromptUseForAuthorization({
       confirmationId: session.confirmationId,
       expectedAddress: session.address,
       binding: session.binding,
       authenticatedDocument: session.authenticatedDocument,
       sidePanelDocumentId: session.sidePanelDocumentId,
+      prelaunchVerifiedAtMs: session.prelaunchVerifiedAtMs,
       request: capturedRequest,
       claimId: capturedClaimId,
       signerDocument: capturedSignerDocument,
@@ -161,7 +176,23 @@ export async function claimAuthenticatedWalletPromptUse(
   } catch {
     throw invalidCorrelation();
   }
-  const parsedNext = AuthenticatedWalletSessionRecordSchema.safeParse(rawNext);
+  let rawRecord: unknown;
+  let persistedAtMs: unknown;
+  try {
+    if (
+      typeof rawAuthorization !== 'object' ||
+      rawAuthorization === null ||
+      Object.keys(rawAuthorization).sort().join(',') !== 'persistedAtMs,record'
+    ) {
+      throw invalidCorrelation();
+    }
+    const authorization = rawAuthorization as Record<string, unknown>;
+    rawRecord = authorization.record;
+    persistedAtMs = authorization.persistedAtMs;
+  } catch {
+    throw invalidCorrelation();
+  }
+  const parsedNext = AuthenticatedWalletSessionRecordSchema.safeParse(rawRecord);
   const expectedPayloadDigestHex = capturedRequest.body.payloadDigestHex;
   if (
     !parsedNext.success ||
@@ -183,14 +214,19 @@ export async function claimAuthenticatedWalletPromptUse(
     parsedNext.data.useClaim.operation !== capturedRequest.body.operation ||
     parsedNext.data.useClaim.reviewAction !== capturedRequest.body.reviewAction ||
     parsedNext.data.useClaim.payloadDigestHex !== expectedPayloadDigestHex ||
+    parsedNext.data.useClaim.prelaunchVerifiedAtMs !== session.prelaunchVerifiedAtMs ||
     parsedNext.data.useClaim.requestIssuedAtMs !== capturedRequest.body.issuedAtMs ||
     parsedNext.data.useClaim.requestExpiresAtMs !== capturedRequest.body.expiresAtMs ||
     !sameRequestContext(parsedNext.data.useClaim.requestContext, capturedRequest.body.context) ||
     !sameSignerDocument(parsedNext.data.useClaim.signerDocument, capturedSignerDocument) ||
     parsedNext.data.useClaim.signerDocument.tabId !== capturedExpectedSignerTabId ||
-    parsedNext.data.useClaim.claimedAtMs < capturedNowMs
+    parsedNext.data.useClaim.claimedAtMs < capturedNowMs ||
+    !isNonnegativeSafeInteger(persistedAtMs) ||
+    persistedAtMs < parsedNext.data.useClaim.claimedAtMs ||
+    persistedAtMs >= capturedRequest.body.expiresAtMs ||
+    persistedAtMs >= session.sessionExpiresAtMs
   ) {
     throw invalidCorrelation();
   }
-  return parsedNext.data;
+  return Object.freeze({ record: parsedNext.data, persistedAtMs });
 }

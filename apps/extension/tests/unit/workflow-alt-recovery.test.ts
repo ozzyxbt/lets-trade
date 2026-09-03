@@ -13,6 +13,8 @@ import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
 import type { ReviewedTransactionCommand } from '../../src/bridge/reviewed-signing';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../../src/bridge/authenticated-wallet-session';
+import { WalletContextBindingSchema } from '../../src/bridge/wallet-session';
 import { TransactionWorkflowExecutor } from '../../src/transactions/workflow-execution';
 import {
   TransactionWorkflowStore,
@@ -215,9 +217,26 @@ async function altFixture(input: {
       status: 'not_found',
     }),
   });
+  const walletSession: AuthenticatedWalletSessionPrelaunchSnapshot = {
+    confirmationId: '11111111-1111-4111-8111-111111111111',
+    revision: 1,
+    address: command.address,
+    sidePanelDocumentId: 'side-panel-document',
+    binding: WalletContextBindingSchema.parse({
+      tabId: command.tabId,
+      origin: command.origin,
+      routeKey: command.routeKey,
+      targetMint: command.targetMint,
+      chain: command.chain,
+    }),
+    authenticatedDocument: AUTHENTICATED_DOCUMENT,
+    prelaunchVerifiedAtMs: NOW_MS,
+    sessionExpiresAtMs: NOW_MS + 15 * 60_000,
+  };
   return {
     command,
     executor,
+    walletSession,
     initialState: createAddressLookupTableLifecycleState(plan),
     plan,
     workflowId: `alt:${input.kind}`,
@@ -245,7 +264,7 @@ describe('ALT workflow recovery', () => {
     const value = await altFixture({ kind: 'create' });
     await prepareAlt(value);
     await value.executor.simulate(value.workflowId);
-    await value.executor.sign(value.workflowId);
+    await value.executor.sign(value.workflowId, value.walletSession);
     await value.executor.send(value.workflowId);
     const terminal = await value.executor.observe(value.workflowId);
     expect(terminal.orchestration.phase).toBe('needs_rebuild');
@@ -261,7 +280,7 @@ describe('ALT workflow recovery', () => {
       const value = await altFixture({ kind });
       await prepareAlt(value);
       await value.executor.simulate(value.workflowId);
-      await value.executor.sign(value.workflowId);
+      await value.executor.sign(value.workflowId, value.walletSession);
       await value.executor.send(value.workflowId);
       const terminal = await value.executor.observe(value.workflowId);
       expect(terminal.orchestration.phase).toBe('needs_rebuild');

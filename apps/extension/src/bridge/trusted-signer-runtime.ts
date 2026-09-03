@@ -13,13 +13,17 @@ import {
   TrustedSignerExternalMessageSchema,
   TrustedSignerFragmentRedeemedResponseSchema,
   TrustedSignerPromptStartedAckSchema,
+  TrustedSignerCapabilityRecordSchema,
   type TrustedSignerCapabilityRecord,
   type TrustedSignerDocumentIdentity,
   type TrustedSignerExternalErrorCode,
   type TrustedSignerExternalMessage,
   type TrustedSignerExternalResponse,
+  type TrustedSignerCommitPromptStarted,
+  type TrustedSignerPromptStartAcknowledgement,
   type TrustedSignerRequest,
 } from '@desk/wallet-transport';
+import { z } from 'zod';
 
 import {
   restrictTrustedSignerSessionStorage,
@@ -32,6 +36,7 @@ const EXTENSION_ID_PATTERN = /^[a-p]{32}$/u;
 const REQUEST_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const REQUEST_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
+const NonnegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
 // Shared across accidental duplicate runtime instances in one MV3 worker.
 // Issuance and the two-document redeem/resume sequence use the same tab queue
@@ -65,13 +70,21 @@ export type TrustedSignerPromptStartedAuthorizer = (input: {
   signerDocument: TrustedSignerDocumentIdentity;
   expectedSignerTabId: number;
   nowMs: number;
-}) => Promise<void>;
+  commitPromptStarted: TrustedSignerCommitPromptStarted;
+}) => TrustedSignerPromptStartAcknowledgement | Promise<TrustedSignerPromptStartAcknowledgement>;
 
 type CoordinatorIssueInput = Parameters<TrustedSignerCapabilityCoordinator['issue']>[0];
 export type TrustedSignerRuntimeIssueInput = Omit<
   CoordinatorIssueInput,
   'signerOrigin' | 'extensionId' | 'allowDevelopmentLoopback'
 >;
+export const TrustedSignerRuntimeIssueResultSchema = z
+  .object({
+    record: TrustedSignerCapabilityRecordSchema,
+    persistedAtMs: NonnegativeSafeIntegerSchema,
+  })
+  .strict();
+export type TrustedSignerRuntimeIssueResult = z.infer<typeof TrustedSignerRuntimeIssueResultSchema>;
 type CoordinatorRecoverInput = Parameters<
   TrustedSignerCapabilityCoordinator['recoverCompleted']
 >[0];
@@ -279,15 +292,15 @@ export class TrustedSignerRuntime {
       },
       {
         now: input.now,
-        authorizePromptStart: async ({ next }) => {
-          await input.authorizePromptStarted({
+        authorizePromptStart: ({ next, commitPromptStarted }) =>
+          input.authorizePromptStarted({
             request: next.request,
             claimId: next.claimId,
             signerDocument: next.signerDocument,
             expectedSignerTabId: next.expectedSignerTabId,
             nowMs: next.promptStartedAtMs,
-          });
-        },
+            commitPromptStarted,
+          }),
       },
     );
     this.#now = input.now;
@@ -343,19 +356,30 @@ export class TrustedSignerRuntime {
     return inspected.flatMap((entry) => (entry.status === 'valid' ? [entry.record] : []));
   }
 
-  async issue(input: TrustedSignerRuntimeIssueInput): Promise<TrustedSignerCapabilityRecord> {
+  async issue(input: TrustedSignerRuntimeIssueInput): Promise<TrustedSignerRuntimeIssueResult> {
     await this.#awaitReady();
     return this.#serializedSignerTab(input.expectedSignerTabId, async () => {
-      await this.#coordinator.purgeMalformedOrExpired(this.#now());
+      const inputNowMs = NonnegativeSafeIntegerSchema.parse(input.nowMs);
+      const operationNowMs = NonnegativeSafeIntegerSchema.parse(this.#now());
+      if (operationNowMs < inputNowMs || operationNowMs >= input.request.body.expiresAtMs) {
+        throw new Error('Trusted signer issue clock is outside the exact request bounds');
+      }
+      await this.#coordinator.purgeMalformedOrExpired(operationNowMs);
       const records = await this.#strictStoredRecords();
       if (records.some((record) => record.expectedSignerTabId === input.expectedSignerTabId)) {
         throw new Error('Trusted signer tab already has a session reservation');
       }
-      return this.#coordinator.issue({
+      const record = await this.#coordinator.issue({
         ...input,
+        nowMs: operationNowMs,
         signerOrigin: this.#signerOrigin,
         extensionId: this.#extensionId,
       });
+      const persistedAtMs = NonnegativeSafeIntegerSchema.parse(this.#now());
+      if (persistedAtMs < operationNowMs || persistedAtMs >= input.request.body.expiresAtMs) {
+        throw new Error('Trusted signer issue expired while persistence completed');
+      }
+      return TrustedSignerRuntimeIssueResultSchema.parse({ record, persistedAtMs });
     });
   }
 

@@ -14,6 +14,13 @@ describe('public transaction workflow projection', () => {
           generation: 2,
           requestId: '7de4ba54-d1c8-4df3-9e3d-6b3047160f72',
           requestedAtMs: 1_800_000_000_000,
+          walletSession: {
+            confirmationId: '11111111-1111-4111-8111-111111111111',
+            revision: 1,
+            sidePanelDocumentId: 'side-panel-document',
+            prelaunchVerifiedAtMs: 1_800_000_000_000,
+            sessionExpiresAtMs: 1_800_000_600_000,
+          },
         },
         trustedSignerHandoff: {
           version: 1,
@@ -48,6 +55,10 @@ describe('public transaction workflow projection', () => {
       'expectedSignerTabId',
       'capability',
       'claimId',
+      'confirmationId',
+      'sidePanelDocumentId',
+      'prelaunchVerifiedAtMs',
+      'sessionExpiresAtMs',
     ]) {
       expect(serialized).not.toContain(forbidden);
     }

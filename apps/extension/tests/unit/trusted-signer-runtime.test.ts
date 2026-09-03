@@ -231,7 +231,15 @@ async function installed(
     extensionId: EXTENSION_ID,
     storageSession: storage,
     onMessageExternal: event,
-    authorizePromptStarted: input.authorizePromptStarted ?? (async () => undefined),
+    authorizePromptStarted:
+      input.authorizePromptStarted ??
+      (async (authorizationInput) => {
+        await authorizationInput.commitPromptStarted({
+          notBeforeMs: authorizationInput.nowMs,
+          expiresAtMs: authorizationInput.request.body.expiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: authorizationInput.nowMs };
+      }),
     now: input.now ?? (() => 1_000),
     createClaimId: () => CLAIM_ID,
   });
@@ -321,7 +329,13 @@ describe('trusted signer extension runtime', () => {
       extensionId: EXTENSION_ID,
       storageSession: storage,
       onMessageExternal: event,
-      authorizePromptStarted: async () => undefined,
+      authorizePromptStarted: async (authorizationInput) => {
+        await authorizationInput.commitPromptStarted({
+          notBeforeMs: authorizationInput.nowMs,
+          expiresAtMs: authorizationInput.request.body.expiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: authorizationInput.nowMs };
+      },
     });
     expect(runtime).not.toBeNull();
     // Listener registration is synchronous even though readiness later fails.
@@ -460,8 +474,50 @@ describe('trusted signer extension runtime', () => {
         expectedSignerTabId: TAB_ID,
         nowMs: now,
       }),
-    ).resolves.toMatchObject({ phase: 'pending', expectedSignerTabId: TAB_ID });
+    ).resolves.toMatchObject({
+      record: { phase: 'pending', expectedSignerTabId: TAB_ID },
+      persistedAtMs: now,
+    });
     expect(storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`]).toBeUndefined();
+  });
+
+  it.each([
+    ['clock rollback', 999],
+    ['inclusive expiry', 10_000],
+  ] as const)('fails closed after capability persistence on %s', async (_label, afterWriteMs) => {
+    let nowMs = 1_000;
+    const storage = new MemorySessionStorage();
+    storage.afterSet = () => {
+      nowMs = afterWriteMs;
+    };
+    const { runtime } = await installed({ storage, now: () => nowMs });
+    const trustedRequest = await request();
+
+    await expect(
+      runtime.issue({ request: trustedRequest, expectedSignerTabId: TAB_ID, nowMs: 1_000 }),
+    ).rejects.toThrow(/persistence|expired/u);
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ),
+    ).toMatchObject({ phase: 'pending', request: trustedRequest });
+  });
+
+  it('returns the exact post-write persistence receipt from inside the signer-tab lock', async () => {
+    let nowMs = 1_001;
+    const storage = new MemorySessionStorage();
+    storage.afterSet = () => {
+      nowMs = 1_002;
+    };
+    const { runtime } = await installed({ storage, now: () => nowMs });
+    const trustedRequest = await request();
+
+    await expect(
+      runtime.issue({ request: trustedRequest, expectedSignerTabId: TAB_ID, nowMs: 1_000 }),
+    ).resolves.toMatchObject({
+      record: { phase: 'pending', request: trustedRequest },
+      persistedAtMs: 1_002,
+    });
   });
 
   it('rejects a persisted resume digest or phase history that is not derived exactly', async () => {
@@ -646,11 +702,20 @@ describe('trusted signer extension runtime', () => {
 
   it('passes the exact claimed request and signer document to provider-time authorization', async () => {
     let allow = false;
-    const authorizations: Parameters<TrustedSignerPromptStartedAuthorizer>[0][] = [];
+    const authorizations: Omit<
+      Parameters<TrustedSignerPromptStartedAuthorizer>[0],
+      'commitPromptStarted'
+    >[] = [];
     const { runtime, storage, event } = await installed({
       authorizePromptStarted: async (input) => {
-        authorizations.push(input);
+        const { commitPromptStarted, ...authorization } = input;
+        authorizations.push(authorization);
         if (!allow) throw new Error('outer workflow changed');
+        await commitPromptStarted({
+          notBeforeMs: input.nowMs,
+          expiresAtMs: input.request.body.expiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: input.nowMs };
       },
     });
     const trustedRequest = await issue(runtime, signMessageRequest());
@@ -712,6 +777,47 @@ describe('trusted signer extension runtime', () => {
       ok: true,
     });
     expect(authorizations).toHaveLength(2);
+  });
+
+  it('carries the completed authorizer clock floor into the final capability CAS', async () => {
+    let nowMs = 1_000;
+    const { runtime, storage, event } = await installed({
+      now: () => nowMs,
+      authorizePromptStarted: async (input) => {
+        // Model a successful irreversible claim/final browser check at 1_010,
+        // followed by a wall-clock rollback that remains above input.nowMs.
+        nowMs = 1_005;
+        await input.commitPromptStarted({
+          notBeforeMs: 1_010,
+          expiresAtMs: input.request.body.expiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: 1_010 };
+      },
+    });
+    const trustedRequest = await issue(runtime, signMessageRequest());
+    const claimed = await claim(event);
+    if (claimed.type !== 'TRUSTED_SIGNER_CLAIMED') throw new Error('Expected claim');
+
+    await expect(
+      dispatch(event, {
+        protocol: 'desk-trusted-wallet',
+        version: 1,
+        type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+        capability: CAPABILITY,
+        requestId: trustedRequest.body.requestId,
+        requestDigestHex: trustedRequest.requestDigestHex,
+        claimId: claimed.claimId,
+      }),
+    ).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'TRANSITION_REJECTED',
+    });
+    expect(
+      TrustedSignerCapabilityRecordSchema.parse(
+        storage.values[`${TRUSTED_SIGNER_SESSION_STORAGE_PREFIX}${CAPABILITY}`],
+      ),
+    ).toMatchObject({ phase: 'claimed', revision: 2 });
   });
 
   it('purges an inclusively expired claimed request before reporting nonterminal state', async () => {

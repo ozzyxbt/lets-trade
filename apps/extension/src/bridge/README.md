@@ -97,7 +97,12 @@ appear in their two exact URL fragments; capability and claim also cross
 transient validated response memory. The outer local workflow persists only
 separately digest-bound, nonsecret lifecycle correlation. Results are pull-only:
 a second explicit user action recovers completion or cancellation, and no retry
-automatically prompts.
+automatically prompts. Before the first signer navigation, strict timestamp
+receipts carry one monotonic floor through runtime capability persistence,
+outer issuance persistence, the durable launch-attempt marker, final live
+authorization, and the immediate pre-navigation clock. Rollback or inclusive
+expiry at any boundary suppresses navigation; a persisted launch marker remains
+an intentional ambiguity burn.
 After the existing cryptographic, semantic, and live-state checks accept a
 completion, the workflow atomically persists the signed result with a
 `consumed_pending_ack` receipt before exact session ACK/deletion. Cancellation
@@ -116,17 +121,34 @@ capability and claim secrets. The core re-verifies the Ed25519 proof and claim
 digest after an MV3 worker recreation, rejects replay and exact-boundary
 expiry, and keeps its 15-minute-maximum record in a dedicated
 `TRUSTED_CONTEXTS` storage namespace. A claimed record continues to occupy its
-document scope and cannot be revoked or replaced before expiry. This core is
-not installed in the background and exposes no runtime command or provider.
-Its prelaunch snapshot remains non-authorizing. A provider-free correlation
+document scope and cannot be revoked or replaced before expiry. Configured
+background builds now install the restricted store and coordinator, but expose
+no runtime session-creation command or provider. Its prelaunch snapshot remains
+non-authorizing. A provider-free correlation
 helper can now consume that exact revision-1 snapshot using the request, raw
 claim ID, signer document, reserved signer tab, and transition time projected
 from the runtime's validated claimed-to-prompt-started capability snapshot. It
 delegates directly to the atomic durable claim and never reads or invokes a
-provider. The helper is deliberately not installed in background, and even its
-successful receipt is not authority until the outer workflow, browser proof,
-and exact transport CAS all succeed, so the unconditional wallet-session gates
-below must continue to reject.
+provider. Version-4 transaction and reviewed-message prompt claims persist only
+its minimum nonsecret reference, including the exact prelaunch verification
+time. A new signer request cannot predate that check or outlive the wallet
+session; terminal pull recovery keeps the longer reviewed-workflow deadline
+because it cannot open a provider prompt. At provider time the configured
+background exact-CASes the outer workflow, invokes the irreversible claim,
+exact-CASes again, and performs a browser/session-expiry proof immediately
+before the capability commit. Without releasing that outer workflow lock, a
+single-use commit callback exact-CASes and persists `prompt_started`; a second
+browser/session proof then detects navigation or focus changes during that
+write. Its timestamp becomes the acknowledgement clock's lower bound. The
+coordinator rejects concurrent completion/cancellation while this prompt-start
+authorization is active and samples the clock again after the authorizer
+returns. The session burn returns a fresh post-write clock floor,
+and every later browser, capability-persistence, and ACK observation must remain
+monotonic and strictly before both request and session expiry. Even a successful
+claim receipt is not authority until both browser proofs and the exact transport
+CAS also succeed. A first reviewed-message launch likewise persists its prompt
+claim in the initial storage write, so a worker interruption cannot strand an
+empty deterministic-ID record between creation and claiming.
 
 This integration remains unusable for economic signing. The runtime now blocks
 `PROMPT_STARTED` on a serialized provider-time authorizer that reconstructs the
@@ -136,11 +158,15 @@ the exact claimed resume document is the active visible top-level tab at the
 clean `/extension-wallet/v1/resume/` URL. Configured builds add `webNavigation`
 only for this browser-owned document proof; blank builds do not. The hook is
 still dormant: the local scaffold is not deployed, and there is no production
-signer domain, live provider-established wallet session, restart-safe outer
-workflow reference to an exact prelaunch session, installed correlation helper,
-wallet adapter, or provider invocation. The wallet-session assertion deliberately
-rejects. No adapter may call a provider, and neither immutable flag may change,
-until those remaining controls and real Chrome/Brave wallet E2E exist.
+signer domain, live provider-established wallet session or confirmation path,
+wallet adapter, or provider invocation. No adapter may call a provider, and
+neither immutable flag may change, until those remaining controls and real
+Chrome/Brave wallet E2E exist. The older direct callback seams are not wired by
+the configured trusted-signer path, but a legacy transaction callback remains
+wired as the no-signer fallback. It is unreachable while the immutable economic
+flag is false and the current transport is provider-free; it must be removed or
+made equivalently provider-time-authorized before activation rather than treated
+as authority from a shape-valid session snapshot.
 
 ## Required replacement before enablement
 
@@ -156,8 +182,11 @@ the following:
 - retain and independently review the provider-time `PROMPT_STARTED` hook that
   re-authenticates the live outer marketplace tab/document, route/domain, and
   reviewed action before invoking the wallet adapter, then confirms the exact
-  clean resume document is still the active visible top-level tab as its final
-  pre-ACK check;
+  clean resume document is still the active visible top-level tab both before
+  and after the irreversible capability commit;
+- require the future signer client to validate the exact prompt-start ACK,
+  current clean document, and request/session deadline immediately on receipt
+  and again immediately before it invokes the provider;
 - retain the two-document bootstrap exactly: the first secret-bearing document
   stays import-free/provider-free until a durable redemption ACK permits a
   full-document replacement; the second document synchronously scrubs the

@@ -115,6 +115,7 @@ beforeAll(async () => {
 class MemoryWalletPersistence implements AuthenticatedWalletSessionPersistence {
   readonly values = new Map<string, unknown>();
   writes = 0;
+  afterWrite: ((record: AuthenticatedWalletSessionRecord) => void | Promise<void>) | null = null;
 
   async read(confirmationId: string): Promise<unknown | null> {
     return this.values.get(confirmationId) ?? null;
@@ -123,6 +124,7 @@ class MemoryWalletPersistence implements AuthenticatedWalletSessionPersistence {
   async write(confirmationId: string, record: AuthenticatedWalletSessionRecord): Promise<void> {
     this.writes += 1;
     this.values.set(confirmationId, record);
+    await this.afterWrite?.(record);
   }
 
   async remove(confirmationId: string): Promise<void> {
@@ -136,6 +138,7 @@ class MemoryWalletPersistence implements AuthenticatedWalletSessionPersistence {
 
 function walletSessions(
   persistence: AuthenticatedWalletSessionPersistence,
+  now: () => number = () => PROMPT_STARTED_AT_MS,
 ): AuthenticatedWalletSessionCoordinator {
   return new AuthenticatedWalletSessionCoordinator(
     persistence,
@@ -143,7 +146,7 @@ function walletSessions(
     {
       createConfirmationId: () => SESSION_ID,
       createNonceBase64: () => bytesToBase64(new Uint8Array(32).fill(9)),
-      now: () => PROMPT_STARTED_AT_MS,
+      now,
     },
   );
 }
@@ -164,17 +167,20 @@ async function walletProof(
   };
 }
 
-async function activeWalletSession() {
+async function activeWalletSession(
+  sessionExpiresAtMs = SESSION_EXPIRES_AT_MS,
+  now: () => number = () => PROMPT_STARTED_AT_MS,
+) {
   const persistence = new MemoryWalletPersistence();
-  const sessions = walletSessions(persistence);
+  const sessions = walletSessions(persistence, now);
   const pending = await sessions.issue({
     expectedAddress: signer.address,
     binding,
     authenticatedDocument,
     sidePanelDocumentId: SIDE_PANEL_DOCUMENT_ID,
     issuedAtMs: SESSION_ISSUED_AT_MS,
-    expiresAtMs: SESSION_ISSUED_AT_MS + 60_000,
-    sessionExpiresAtMs: SESSION_EXPIRES_AT_MS,
+    expiresAtMs: Math.min(SESSION_ISSUED_AT_MS + 60_000, sessionExpiresAtMs),
+    sessionExpiresAtMs,
   });
   await sessions.activate({
     confirmationId: SESSION_ID,
@@ -211,6 +217,7 @@ async function economicRequest(
     capability: string;
     expectedAddress: string;
     context: TrustedSignerContext;
+    expiresAtMs: number;
   }> = {},
 ): Promise<TrustedSignerRequest> {
   return createTrustedSignerRequest({
@@ -219,7 +226,7 @@ async function economicRequest(
     requestId: REQUEST_ID,
     capability: overrides.capability ?? CAPABILITY,
     issuedAtMs: REQUEST_ISSUED_AT_MS,
-    expiresAtMs: REQUEST_EXPIRES_AT_MS,
+    expiresAtMs: overrides.expiresAtMs ?? REQUEST_EXPIRES_AT_MS,
     recoveryExpiresAtMs: SESSION_EXPIRES_AT_MS,
     context: overrides.context ?? requestContext(),
     operation: 'signMessage',
@@ -403,7 +410,7 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
   it('durably claims one exact live request and retains only capability and claim digests', async () => {
     const { persistence, sessions, session } = await activeWalletSession();
     const request = await economicRequest();
-    const claim = vi.spyOn(sessions, 'claimProviderPromptUse');
+    const claim = vi.spyOn(sessions, 'claimProviderPromptUseForAuthorization');
 
     const claimed = await claimAuthenticatedWalletPromptUse(
       sessions,
@@ -412,25 +419,29 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
 
     expect(claim).toHaveBeenCalledOnce();
     expect(claimed).toMatchObject({
-      phase: 'use_claimed',
-      revision: 2,
-      previousRevision: 1,
-      previousPhase: 'active',
-      transcript: { confirmationId: SESSION_ID },
-      useClaim: {
-        requestId: REQUEST_ID,
-        requestDigestHex: request.requestDigestHex,
-        signerDocument,
-        claimedAtMs: PROMPT_STARTED_AT_MS,
+      persistedAtMs: PROMPT_STARTED_AT_MS,
+      record: {
+        phase: 'use_claimed',
+        revision: 2,
+        previousRevision: 1,
+        previousPhase: 'active',
+        transcript: { confirmationId: SESSION_ID },
+        useClaim: {
+          requestId: REQUEST_ID,
+          requestDigestHex: request.requestDigestHex,
+          signerDocument,
+          prelaunchVerifiedAtMs: session.prelaunchVerifiedAtMs,
+          claimedAtMs: PROMPT_STARTED_AT_MS,
+        },
       },
     });
-    expect(claimed.useClaim.capabilityDigestHex).toBe(
+    expect(claimed.record.useClaim.capabilityDigestHex).toBe(
       bytesToHex(await sha256(new TextEncoder().encode(CAPABILITY))),
     );
-    expect(claimed.useClaim.claimIdDigestHex).toBe(
+    expect(claimed.record.useClaim.claimIdDigestHex).toBe(
       bytesToHex(await sha256(new TextEncoder().encode(CLAIM_ID))),
     );
-    expect(persistence.values.get(SESSION_ID)).toEqual(claimed);
+    expect(persistence.values.get(SESSION_ID)).toEqual(claimed.record);
     expect(persistence.writes).toBe(3);
     expect(JSON.stringify(claimed)).not.toContain(CAPABILITY);
     expect(JSON.stringify(claimed)).not.toContain(CLAIM_ID);
@@ -439,11 +450,12 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
   it.each([
     ['non-active snapshot revision', { session: { revision: 0 } }],
     ['different expected signer tab', { expectedSignerTabId: SIGNER_TAB_ID + 1 }],
+    ['prelaunch clock rollback', { nowMs: REQUEST_ISSUED_AT_MS - 1 }],
     ['inclusive session expiry', { nowMs: SESSION_EXPIRES_AT_MS }],
   ] as const)('rejects %s before delegating to the session core', async (_label, change) => {
     const { sessions, session } = await activeWalletSession();
     const request = await economicRequest();
-    const claim = vi.spyOn(sessions, 'claimProviderPromptUse');
+    const claim = vi.spyOn(sessions, 'claimProviderPromptUseForAuthorization');
     const changedSession = 'session' in change ? { ...session, ...change.session } : session;
 
     await expect(
@@ -551,7 +563,15 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       now: () => nowMs,
       authorizePromptStarted: async (input) => {
         observedClaimId = input.claimId;
-        await claimAuthenticatedWalletPromptUse(sessions, { session, ...input });
+        const useClaim = await claimAuthenticatedWalletPromptUse(sessions, { session, ...input });
+        await input.commitPromptStarted({
+          notBeforeMs: useClaim.persistedAtMs,
+          expiresAtMs: Math.min(
+            useClaim.record.transcript.sessionExpiresAtMs,
+            input.request.body.expiresAtMs,
+          ),
+        });
+        return { acknowledgementNotBeforeMs: nowMs };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -594,6 +614,85 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
     });
   });
 
+  it('suppresses the ACK but retains both burns when session expiry is reached during prompt persistence', async () => {
+    const sessionExpiresAtMs = SESSION_ISSUED_AT_MS + 10_000;
+    const { persistence, sessions, session } = await activeWalletSession(sessionExpiresAtMs);
+    const request = await economicRequest({ expiresAtMs: sessionExpiresAtMs });
+    let nowMs = REQUEST_ISSUED_AT_MS;
+    const value = await trustedSignerHarness({
+      request,
+      now: () => nowMs,
+      authorizePromptStarted: async (input) => {
+        const useClaim = await claimAuthenticatedWalletPromptUse(sessions, { session, ...input });
+        await input.commitPromptStarted({
+          notBeforeMs: useClaim.persistedAtMs,
+          expiresAtMs: useClaim.record.transcript.sessionExpiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: nowMs };
+      },
+    });
+    nowMs = PROMPT_STARTED_AT_MS;
+    value.storage.beforePromptStartedWrite = async () => {
+      nowMs = sessionExpiresAtMs;
+    };
+
+    await expect(dispatch(value.event, value.prompt, value.sender)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'TRANSITION_REJECTED',
+    });
+    expect(persistence.values.get(SESSION_ID)).toMatchObject({ phase: 'use_claimed', revision: 2 });
+    expect(storedCapability(value.storage)).toMatchObject({
+      phase: 'prompt_started',
+      revision: 3,
+      promptStartedAtMs: PROMPT_STARTED_AT_MS,
+    });
+  });
+
+  it('carries the session post-write clock floor through a later transport clock rollback', async () => {
+    let walletNowMs = PROMPT_STARTED_AT_MS;
+    const { persistence, sessions, session } = await activeWalletSession(
+      SESSION_EXPIRES_AT_MS,
+      () => walletNowMs,
+    );
+    const persistedAtMs = PROMPT_STARTED_AT_MS + 10;
+    persistence.afterWrite = (record) => {
+      if (record.phase === 'use_claimed') walletNowMs = persistedAtMs;
+    };
+    const request = await economicRequest();
+    let transportNowMs = REQUEST_ISSUED_AT_MS;
+    let observedPersistedAtMs: number | null = null;
+    const value = await trustedSignerHarness({
+      request,
+      now: () => transportNowMs,
+      authorizePromptStarted: async (input) => {
+        const authorization = await claimAuthenticatedWalletPromptUse(sessions, {
+          session,
+          ...input,
+        });
+        observedPersistedAtMs = authorization.persistedAtMs;
+        // Remains after the inbound timestamp but rolls behind the durable
+        // session write's immediately-after-persistence observation.
+        transportNowMs = authorization.persistedAtMs - 1;
+        await input.commitPromptStarted({
+          notBeforeMs: authorization.persistedAtMs,
+          expiresAtMs: input.request.body.expiresAtMs,
+        });
+        return { acknowledgementNotBeforeMs: authorization.persistedAtMs };
+      },
+    });
+    transportNowMs = PROMPT_STARTED_AT_MS;
+
+    await expect(dispatch(value.event, value.prompt, value.sender)).resolves.toMatchObject({
+      type: 'TRUSTED_SIGNER_ERROR',
+      ok: false,
+      code: 'TRANSITION_REJECTED',
+    });
+    expect(observedPersistedAtMs).toBe(persistedAtMs);
+    expect(persistence.values.get(SESSION_ID)).toMatchObject({ phase: 'use_claimed', revision: 2 });
+    expect(storedCapability(value.storage)).toMatchObject({ phase: 'claimed', revision: 2 });
+  });
+
   it('keeps the wallet burn and claimed capability when transport expires after authorization', async () => {
     const { persistence, sessions, session } = await activeWalletSession();
     const request = await economicRequest();
@@ -603,11 +702,19 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       request,
       now: () => nowMs,
       authorizePromptStarted: async (input) => {
-        await claimAuthenticatedWalletPromptUse(sessions, {
+        const useClaim = await claimAuthenticatedWalletPromptUse(sessions, {
           session,
           ...input,
         });
         nowMs = request.body.expiresAtMs;
+        await input.commitPromptStarted({
+          notBeforeMs: useClaim.persistedAtMs,
+          expiresAtMs: Math.min(
+            useClaim.record.transcript.sessionExpiresAtMs,
+            input.request.body.expiresAtMs,
+          ),
+        });
+        return { acknowledgementNotBeforeMs: nowMs };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -630,8 +737,20 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
     const value = await trustedSignerHarness({
       request,
       now: () => nowMs,
-      authorizePromptStarted: (input) =>
-        claimAuthenticatedWalletPromptUse(sessions, { session, ...input }).then(() => undefined),
+      authorizePromptStarted: async (input) => {
+        const useClaim = await claimAuthenticatedWalletPromptUse(sessions, {
+          session,
+          ...input,
+        });
+        await input.commitPromptStarted({
+          notBeforeMs: useClaim.persistedAtMs,
+          expiresAtMs: Math.min(
+            useClaim.record.transcript.sessionExpiresAtMs,
+            input.request.body.expiresAtMs,
+          ),
+        });
+        return { acknowledgementNotBeforeMs: nowMs };
+      },
     });
     nowMs = PROMPT_STARTED_AT_MS;
     value.storage.failPromptStartedWrite = true;
@@ -651,10 +770,20 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       extensionId: EXTENSION_ID,
       storageSession: value.storage,
       onMessageExternal: restartedEvent,
-      authorizePromptStarted: (input) =>
-        claimAuthenticatedWalletPromptUse(recreatedSessions, { session, ...input }).then(
-          () => undefined,
-        ),
+      authorizePromptStarted: async (input) => {
+        const useClaim = await claimAuthenticatedWalletPromptUse(recreatedSessions, {
+          session,
+          ...input,
+        });
+        await input.commitPromptStarted({
+          notBeforeMs: useClaim.persistedAtMs,
+          expiresAtMs: Math.min(
+            useClaim.record.transcript.sessionExpiresAtMs,
+            input.request.body.expiresAtMs,
+          ),
+        });
+        return { acknowledgementNotBeforeMs: nowMs };
+      },
       now: () => nowMs,
       createClaimId: () => CLAIM_ID,
     });

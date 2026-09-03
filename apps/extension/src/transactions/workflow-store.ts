@@ -20,15 +20,22 @@ import {
   type AuthenticatedDocumentBinding,
 } from '../bridge/authenticated-document';
 import {
+  authenticatedWalletSessionReferenceFromSnapshot,
+  authenticatedWalletSessionSnapshotFromReference,
+  AuthenticatedWalletSessionReferenceSchema,
+} from '../bridge/authenticated-wallet-session-reference';
+import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../bridge/authenticated-wallet-session';
+import {
   TrustedSignerOuterCorrelationSchema,
   type TrustedSignerOuterCorrelation,
 } from '../bridge/trusted-signer-handoff';
+import { WalletContextBindingSchema, type WalletContextBinding } from '../bridge/wallet-session';
 
-export const TRANSACTION_WORKFLOW_RECORD_VERSION = 3 as const;
+export const TRANSACTION_WORKFLOW_RECORD_VERSION = 4 as const;
 export const MAX_TRANSACTION_WORKFLOW_TTL_MS = 24 * 60 * 60_000;
 export const MAX_TRANSACTION_WORKFLOW_RECOVERY_MS = 24 * 60 * 60_000;
 export const TERMINAL_TRANSACTION_WORKFLOW_RETENTION_MS = 24 * 60 * 60_000;
-const STORAGE_PREFIX = 'desk:transaction-workflow:v3:';
+const STORAGE_PREFIX = 'desk:transaction-workflow:v4:';
 const STORAGE_FAMILY_PREFIX = 'desk:transaction-workflow:';
 
 const WorkflowIdSchema = z
@@ -56,6 +63,7 @@ const WalletPromptClaimSchema = z
     generation: NonnegativeSafeIntegerSchema,
     requestId: z.string().uuid(),
     requestedAtMs: NonnegativeSafeIntegerSchema,
+    walletSession: AuthenticatedWalletSessionReferenceSchema,
   })
   .strict();
 
@@ -181,23 +189,70 @@ async function computeWalletPromptClaimBindingDigest(
   claim: WalletPromptClaim,
 ): Promise<string> {
   return digestStableJson([
-    'desk:transaction-wallet-prompt-claim:v1',
+    'desk:transaction-wallet-prompt-claim:v2',
     workflowBindingDigest,
     claim,
   ]);
+}
+
+function transactionWalletBinding(command: ReviewedTransactionCommand): WalletContextBinding {
+  return WalletContextBindingSchema.parse({
+    tabId: command.tabId,
+    origin: command.origin,
+    routeKey: command.routeKey,
+    targetMint: command.targetMint,
+    chain: command.chain,
+  });
+}
+
+function reconstructTransactionWalletSession(input: {
+  claim: WalletPromptClaim;
+  reviewedTransaction: ReviewedTransactionCommand;
+  authenticatedDocument: AuthenticatedDocumentBinding;
+}): AuthenticatedWalletSessionPrelaunchSnapshot {
+  try {
+    return authenticatedWalletSessionSnapshotFromReference({
+      reference: input.claim.walletSession,
+      address: input.reviewedTransaction.address,
+      binding: transactionWalletBinding(input.reviewedTransaction),
+      authenticatedDocument: input.authenticatedDocument,
+    });
+  } catch (cause) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Authenticated wallet session reference differs from the transaction workflow.',
+      cause,
+    );
+  }
 }
 
 export function createTransactionWalletPromptPrelaunchClaim(input: {
   record: TransactionWorkflowRecord;
   requestId: string;
   requestedAtMs: number;
+  walletSession: AuthenticatedWalletSessionPrelaunchSnapshot;
 }): WalletPromptClaim {
-  return WalletPromptClaimSchema.parse({
-    phase: 'prelaunch',
-    generation: input.record.orchestration.generation,
-    requestId: input.requestId,
-    requestedAtMs: input.requestedAtMs,
-  });
+  try {
+    return WalletPromptClaimSchema.parse({
+      phase: 'prelaunch',
+      generation: input.record.orchestration.generation,
+      requestId: input.requestId,
+      requestedAtMs: input.requestedAtMs,
+      walletSession: authenticatedWalletSessionReferenceFromSnapshot({
+        session: input.walletSession,
+        expectedAddress: input.record.reviewedTransaction.address,
+        binding: transactionWalletBinding(input.record.reviewedTransaction),
+        authenticatedDocument: input.record.authenticatedDocument,
+        nowMs: input.requestedAtMs,
+      }),
+    });
+  } catch (cause) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'A current exact-bound authenticated wallet session is required before prompting.',
+      cause,
+    );
+  }
 }
 
 export async function bindTransactionTrustedSignerHandoff(input: {
@@ -376,6 +431,22 @@ export async function parseTransactionWorkflowRecord(
   ) {
     throw new SolanaClientError('INTENT_MISMATCH', 'Persisted wallet prompt claim is invalid.');
   }
+  if (record.walletPromptClaim !== null) {
+    const walletSession = reconstructTransactionWalletSession({
+      claim: record.walletPromptClaim,
+      reviewedTransaction,
+      authenticatedDocument: record.authenticatedDocument,
+    });
+    if (
+      record.walletPromptClaim.requestedAtMs < walletSession.prelaunchVerifiedAtMs ||
+      record.walletPromptClaim.requestedAtMs >= walletSession.sessionExpiresAtMs
+    ) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Persisted wallet prompt claim was created outside its verified session lifetime.',
+      );
+    }
+  }
   if (
     (record.walletPromptClaim === null) !== (record.walletPromptClaimBindingDigest === null) ||
     (record.walletPromptClaim !== null &&
@@ -405,7 +476,14 @@ export async function parseTransactionWorkflowRecord(
       handoff.expectedAddress !== reviewedTransaction.address ||
       handoff.payloadDigestHex !== orchestration.unsignedTransactionDigest ||
       handoff.issuedAtMs > record.updatedAtMs ||
+      (record.walletPromptClaim !== null &&
+        (handoff.issuedAtMs < record.walletPromptClaim.walletSession.prelaunchVerifiedAtMs ||
+          handoff.issuedAtMs >= record.walletPromptClaim.walletSession.sessionExpiresAtMs ||
+          handoff.expiresAtMs > record.walletPromptClaim.walletSession.sessionExpiresAtMs)) ||
       (handoff.phase !== 'issued' && handoff.launchAttemptedAtMs > record.updatedAtMs) ||
+      (handoff.phase === 'launch_attempted' &&
+        record.walletPromptClaim !== null &&
+        handoff.launchAttemptedAtMs >= record.walletPromptClaim.walletSession.sessionExpiresAtMs) ||
       (handoff.phase === 'consumed_pending_ack' && handoff.consumedAtMs > record.updatedAtMs) ||
       (handoff.phase === 'cancelled_pending_ack' && handoff.cancelledAtMs > record.updatedAtMs) ||
       handoff.recoveryExpiresAtMs > record.expiresAtMs ||
@@ -522,12 +600,6 @@ export async function createTransactionWorkflowRecord(input: {
   );
 }
 
-type LegacyTransactionWalletPromptClaim = Readonly<{
-  generation: number;
-  requestId: string;
-  requestedAtMs: number;
-}>;
-
 export async function updateTransactionWorkflowRecord(
   current: TransactionWorkflowRecord,
   changes: Partial<
@@ -536,21 +608,24 @@ export async function updateTransactionWorkflowRecord(
       'orchestration' | 'signedTransactionBase64' | 'sendClaim' | 'altLifecycleState'
     >
   > & {
-    walletPromptClaim?: WalletPromptClaim | LegacyTransactionWalletPromptClaim | null;
+    walletPromptClaim?: WalletPromptClaim | null;
     trustedSignerHandoff?: TrustedSignerOuterCorrelation | null;
   },
   nowMs = Date.now(),
 ): Promise<TransactionWorkflowRecord> {
+  if (!Number.isSafeInteger(nowMs) || nowMs < current.updatedAtMs) {
+    throw new SolanaClientError(
+      'INTENT_MISMATCH',
+      'Transaction workflow clock moved backwards before update.',
+    );
+  }
   const { walletPromptClaim, trustedSignerHandoff, ...otherChanges } = changes;
   const normalizedPromptClaim =
     walletPromptClaim === undefined
       ? current.walletPromptClaim
       : walletPromptClaim === null
         ? null
-        : WalletPromptClaimSchema.parse({
-            phase: 'prelaunch',
-            ...walletPromptClaim,
-          });
+        : WalletPromptClaimSchema.parse(walletPromptClaim);
   const walletPromptClaimBindingDigest =
     normalizedPromptClaim === null
       ? null
@@ -668,11 +743,22 @@ export class TransactionWorkflowStore {
     return `${STORAGE_PREFIX}${WorkflowIdSchema.parse(workflowId)}`;
   }
 
+  #assertCanonicalStorageKey(key: string, record: TransactionWorkflowRecord): void {
+    if (key !== this.#key(record.workflowId)) {
+      throw new SolanaClientError(
+        'INTENT_MISMATCH',
+        'Transaction workflow storage key differs from its embedded workflow ID.',
+      );
+    }
+  }
+
   async get(workflowId: string): Promise<TransactionWorkflowRecord | null> {
     const key = this.#key(workflowId);
     const values = await this.#storage.get(key);
     if (!(key in values)) return null;
-    return parseTransactionWorkflowRecord(values[key], this.#now());
+    const record = await parseTransactionWorkflowRecord(values[key], this.#now());
+    this.#assertCanonicalStorageKey(key, record);
+    return record;
   }
 
   /**
@@ -700,7 +786,7 @@ export class TransactionWorkflowStore {
       let record: TransactionWorkflowRecord;
       try {
         record = await parseTransactionWorkflowRecord(raw, this.#now());
-        if (key !== this.#key(record.workflowId)) throw new Error('Aliased workflow storage key');
+        this.#assertCanonicalStorageKey(key, record);
       } catch {
         throw new SolanaClientError(
           'INTENT_MISMATCH',
@@ -881,7 +967,9 @@ export class TransactionWorkflowStore {
     for (const [key, raw] of Object.entries(values)) {
       if (!key.startsWith(STORAGE_PREFIX)) continue;
       try {
-        records.push(await parseTransactionWorkflowRecord(raw, this.#now()));
+        const record = await parseTransactionWorkflowRecord(raw, this.#now());
+        this.#assertCanonicalStorageKey(key, record);
+        records.push(record);
       } catch {
         await this.#storage.remove(key);
       }
@@ -902,7 +990,7 @@ export class TransactionWorkflowStore {
       if (!key.startsWith(STORAGE_FAMILY_PREFIX)) continue;
       if (!key.startsWith(STORAGE_PREFIX)) {
         // Obsolete exact-family records may contain signed bytes or old signer
-        // claims. They cannot be migrated into the v3 nonsecret handoff model.
+        // claims. They cannot be migrated into the v4 wallet-session-bound model.
         await this.#storage.remove(key);
         removed += 1;
         continue;
@@ -910,6 +998,7 @@ export class TransactionWorkflowStore {
       let record: TransactionWorkflowRecord;
       try {
         record = await parseTransactionWorkflowRecord(raw, this.#now());
+        this.#assertCanonicalStorageKey(key, record);
       } catch {
         await this.#storage.remove(key);
         removed += 1;

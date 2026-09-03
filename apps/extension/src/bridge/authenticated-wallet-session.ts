@@ -110,6 +110,7 @@ const ProviderPromptUseClaimSchema = z
       'atomic_fill',
     ]),
     payloadDigestHex: DigestSchema,
+    prelaunchVerifiedAtMs: NonnegativeSafeIntegerSchema,
     requestIssuedAtMs: NonnegativeSafeIntegerSchema,
     requestExpiresAtMs: NonnegativeSafeIntegerSchema,
     requestContext: TrustedSignerContextSchema,
@@ -167,7 +168,10 @@ const UseClaimedRecordSchema = z
     if (
       record.activatedAtMs < transcript.issuedAtMs ||
       record.activatedAtMs >= transcript.expiresAtMs ||
+      useClaim.prelaunchVerifiedAtMs < record.activatedAtMs ||
+      useClaim.requestIssuedAtMs < useClaim.prelaunchVerifiedAtMs ||
       useClaim.requestIssuedAtMs < record.activatedAtMs ||
+      useClaim.requestExpiresAtMs > transcript.sessionExpiresAtMs ||
       useClaim.claimedAtMs < useClaim.requestIssuedAtMs ||
       useClaim.claimedAtMs >= useClaim.requestExpiresAtMs ||
       useClaim.claimedAtMs >= transcript.sessionExpiresAtMs
@@ -335,6 +339,13 @@ export type UseClaimedAuthenticatedWalletSessionRecord = Extract<
   { phase: 'use_claimed' }
 >;
 
+export type AuthenticatedWalletSessionProviderUseAuthorization = Readonly<{
+  /** Exact durable record written before the provider-time authorization returns. */
+  record: UseClaimedAuthenticatedWalletSessionRecord;
+  /** Fresh clock observed immediately after that durable write completed. */
+  persistedAtMs: number;
+}>;
+
 export interface AuthenticatedWalletSessionPersistence {
   read(confirmationId: string): Promise<unknown | null>;
   write(confirmationId: string, record: AuthenticatedWalletSessionRecord): Promise<void>;
@@ -349,6 +360,8 @@ export type AuthenticatedWalletSessionPrelaunchSnapshot = Readonly<{
   sidePanelDocumentId: string;
   binding: Readonly<WalletContextBinding>;
   authenticatedDocument: Readonly<AuthenticatedDocumentBinding>;
+  /** Clock floor captured by the successful persisted-session prelaunch check. */
+  prelaunchVerifiedAtMs: number;
   sessionExpiresAtMs: number;
 }>;
 
@@ -412,6 +425,7 @@ export type ClaimProviderPromptUseInput = Readonly<{
   binding: WalletContextBinding;
   authenticatedDocument: AuthenticatedDocumentBinding;
   sidePanelDocumentId: string;
+  prelaunchVerifiedAtMs: number;
   request: TrustedSignerRequest;
   claimId: string;
   signerDocument: TrustedSignerDocumentIdentity;
@@ -484,6 +498,7 @@ async function providerPromptUseClaimDigestHex(input: {
     operation: useClaim.operation,
     reviewAction: useClaim.reviewAction,
     payloadDigestHex: useClaim.payloadDigestHex,
+    prelaunchVerifiedAtMs: useClaim.prelaunchVerifiedAtMs,
     requestIssuedAtMs: useClaim.requestIssuedAtMs,
     requestExpiresAtMs: useClaim.requestExpiresAtMs,
     requestContext: {
@@ -897,6 +912,7 @@ export class AuthenticatedWalletSessionCoordinator {
         sidePanelDocumentId: record.transcript.sidePanelDocumentId,
         binding: Object.freeze({ ...record.transcript.binding }),
         authenticatedDocument: Object.freeze({ ...record.transcript.authenticatedDocument }),
+        prelaunchVerifiedAtMs: nowMs,
         sessionExpiresAtMs: record.transcript.sessionExpiresAtMs,
       };
       return Object.freeze(snapshot);
@@ -913,6 +929,23 @@ export class AuthenticatedWalletSessionCoordinator {
   async claimProviderPromptUse(
     input: ClaimProviderPromptUseInput,
   ): Promise<UseClaimedAuthenticatedWalletSessionRecord> {
+    return (await this.#claimProviderPromptUse(input)).record;
+  }
+
+  /**
+   * Provider-bound form of the one-shot transition. In addition to the exact
+   * persisted record it carries the post-write clock observation that later
+   * browser and transport gates must preserve as their monotonic floor.
+   */
+  async claimProviderPromptUseForAuthorization(
+    input: ClaimProviderPromptUseInput,
+  ): Promise<AuthenticatedWalletSessionProviderUseAuthorization> {
+    return this.#claimProviderPromptUse(input);
+  }
+
+  async #claimProviderPromptUse(
+    input: ClaimProviderPromptUseInput,
+  ): Promise<AuthenticatedWalletSessionProviderUseAuthorization> {
     return serialized(async () => {
       const nowMs = parseNow(input.nowMs);
       const confirmationId = AuthenticatedWalletSessionIdSchema.parse(input.confirmationId);
@@ -922,6 +955,7 @@ export class AuthenticatedWalletSessionCoordinator {
         input.authenticatedDocument,
       );
       const sidePanelDocumentId = DocumentIdSchema.parse(input.sidePanelDocumentId);
+      const prelaunchVerifiedAtMs = parseNow(input.prelaunchVerifiedAtMs);
       const claimId = TrustedSignerCapabilitySchema.parse(input.claimId);
       const signerDocument = TrustedSignerDocumentIdentitySchema.parse(input.signerDocument);
       const request = await validateTrustedSignerRequest(input.request, {
@@ -980,6 +1014,9 @@ export class AuthenticatedWalletSessionCoordinator {
         !sameWalletContextBinding(transcript.binding, binding) ||
         !sameAuthenticatedDocument(transcript.authenticatedDocument, authenticatedDocument) ||
         request.body.expectedAddress !== expectedAddress ||
+        prelaunchVerifiedAtMs < current.activatedAtMs ||
+        request.body.issuedAtMs < prelaunchVerifiedAtMs ||
+        request.body.expiresAtMs > transcript.sessionExpiresAtMs ||
         requestContext.extensionId !== transcript.extensionId ||
         requestContext.signerOrigin !== transcript.signerOrigin ||
         requestContext.signerPath !== TRUSTED_SIGNER_PATH ||
@@ -1029,6 +1066,7 @@ export class AuthenticatedWalletSessionCoordinator {
         operation: request.body.operation,
         reviewAction,
         payloadDigestHex: request.body.payloadDigestHex,
+        prelaunchVerifiedAtMs,
         requestIssuedAtMs: request.body.issuedAtMs,
         requestExpiresAtMs: request.body.expiresAtMs,
         requestContext,
@@ -1086,7 +1124,7 @@ export class AuthenticatedWalletSessionCoordinator {
           'Provider use expired while its durable claim was being persisted',
         );
       }
-      return next;
+      return Object.freeze({ record: next, persistedAtMs: immediatelyAfterWriteMs });
     });
   }
 
