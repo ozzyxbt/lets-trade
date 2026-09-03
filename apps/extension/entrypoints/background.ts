@@ -22,10 +22,7 @@ import {
   AuthenticatedWalletSessionStore,
   restrictAuthenticatedWalletSessionStorage,
 } from '../src/bridge/authenticated-wallet-session-store';
-import {
-  invokeTrustedWalletTransport,
-  TRUSTED_WALLET_TRANSPORT_AVAILABLE,
-} from '../src/bridge/wallet-transport-policy';
+import { TRUSTED_WALLET_TRANSPORT_AVAILABLE } from '../src/bridge/wallet-transport-policy';
 import { installTrustedSignerRuntime } from '../src/bridge/trusted-signer-runtime';
 import type { TrustedSignerPromptStartedAuthorizer } from '../src/bridge/trusted-signer-runtime';
 import { TrustedSignerHandoffController } from '../src/bridge/trusted-signer-handoff';
@@ -38,16 +35,7 @@ import {
   type ReviewedOfferSigningCommand,
   type ValidatedReviewedMessage,
 } from '../src/bridge/reviewed-message-signing';
-import {
-  P0_SAFE_MAX_GIVE_NFTS,
-  validateSignedReviewedTransactionCommand,
-  validateReviewedTransactionCommand,
-  type ReviewedTransactionCommand,
-} from '../src/bridge/reviewed-signing';
-import {
-  assertWalletPreservedTransaction,
-  assertWalletSignatureAuthentic,
-} from '../src/bridge/transaction-integrity';
+import { P0_SAFE_MAX_GIVE_NFTS } from '../src/bridge/reviewed-signing';
 import {
   isTrustedSidePanelSender,
   sidePanelInstanceKey,
@@ -667,11 +655,6 @@ function requireSidePanelDocumentId(value: string | null): string {
   return value;
 }
 
-type TrustedSignedTransactionResult = Readonly<{
-  address: string;
-  signedTransactionBase64: string;
-}>;
-
 async function assertReviewedDomainLive(input: {
   programId: string;
   expectedClusterGenesisHash: string;
@@ -739,131 +722,6 @@ async function assertReviewedDomainLive(input: {
     );
   }
   return rpc.observedSlot;
-}
-
-async function handleReviewedTransaction(
-  message: ReviewedTransactionCommand,
-  expectedDocument: AuthenticatedDocumentBinding,
-  onWalletInvocationStarted: () => void,
-  assertInvocationReady: () => Promise<void>,
-): Promise<unknown> {
-  const {
-    binding,
-    state: initialState,
-    authenticatedDocument,
-  } = await assertTrustedWalletTransportReviewedPage(message, expectedDocument);
-
-  const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.min(message.timeoutMs, 8_000));
-  try {
-    await validateReviewedTransactionCommand(
-      message,
-      BigInt(Math.floor(Date.now() / 1_000)),
-      rpcUrl ? { rpcUrl, signal: controller.signal } : undefined,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  await assertReviewedDomainLive({
-    programId: message.review.programId,
-    expectedClusterGenesisHash: message.review.expectedClusterGenesisHash,
-    canonicalOfferBase64: message.review.canonicalOfferBase64,
-    allowPaused: message.review.action === 'cancel',
-  });
-  await assertActiveWalletBinding(binding, authenticatedDocument);
-  if (!initialState.context?.economicActionsEnabled) {
-    return commandError(
-      'ECONOMIC_ACTIONS_DISABLED',
-      `Signing is disabled for this asset: ${initialState.context?.disabledReason ?? 'UNKNOWN'}.`,
-    );
-  }
-  if (!TRUSTED_WALLET_TRANSPORT_AVAILABLE) {
-    return commandError(
-      'TRUSTED_WALLET_TRANSPORT_REQUIRED',
-      'Economic wallet prompts require an extension-controlled trusted signer origin.',
-    );
-  }
-  // Only the taker accepting an atomic fill must freshly own the target NFT.
-  // Maker ALT/create/cancel actions are authorized by the confirmed session
-  // payer plus their exact canonical offer/domain review.
-  if (message.review.action === 'atomic_fill') {
-    const ownership = await handleOwnershipCheck(message.address);
-    if (!ownership.owned) {
-      return commandError(
-        'GET_ASSET_OWNER_MISMATCH',
-        'The connected wallet is not the freshly verified owner of the active target NFT.',
-      );
-    }
-  }
-  // Nested semantic/domain/ownership reads above can outlive action state or
-  // storage. The executor reruns complete finalized action state, exact record
-  // CAS, and document/session here, immediately adjacent to the provider call.
-  await assertInvocationReady();
-  onWalletInvocationStarted();
-  const walletResult =
-    await invokeTrustedWalletTransport<TrustedSignedTransactionResult>('signTransaction');
-  if (walletResult.address !== message.address) {
-    throw new WalletBoundaryError(
-      'INVALID_WALLET_RESULT',
-      'The trusted wallet returned a different reviewed account.',
-    );
-  }
-  const unsignedTransaction = base64ToBytes(message.transactionBase64);
-  const signedTransaction = base64ToBytes(walletResult.signedTransactionBase64);
-  assertWalletPreservedTransaction({
-    unsignedTransaction,
-    signedTransaction,
-    kind: message.transactionKind,
-    expectedSigner: message.address,
-  });
-  await assertWalletSignatureAuthentic({
-    signedTransaction,
-    kind: message.transactionKind,
-    expectedSigner: message.address,
-  });
-
-  // Re-run semantic, frozen-ALT, page, cluster, program, ownership, and
-  // authenticated-session checks after the wallet prompt. MAIN-world output is
-  // never accepted across a tab, route, document, or chain state transition.
-  const postController = new AbortController();
-  const postTimer = setTimeout(() => postController.abort(), Math.min(message.timeoutMs, 8_000));
-  try {
-    await validateSignedReviewedTransactionCommand(
-      message,
-      signedTransaction,
-      BigInt(Math.floor(Date.now() / 1_000)),
-      rpcUrl ? { rpcUrl, signal: postController.signal } : undefined,
-    );
-  } finally {
-    clearTimeout(postTimer);
-  }
-  await assertReviewedDomainLive({
-    programId: message.review.programId,
-    expectedClusterGenesisHash: message.review.expectedClusterGenesisHash,
-    canonicalOfferBase64: message.review.canonicalOfferBase64,
-    allowPaused: message.review.action === 'cancel',
-  });
-  await assertActiveWalletBinding(binding, authenticatedDocument);
-  await assertTrustedWalletTransportReviewedPage(message, authenticatedDocument);
-  if (message.review.action === 'atomic_fill') {
-    const postOwnership = await handleOwnershipCheck(message.address);
-    if (!postOwnership.owned) {
-      throw new WalletBoundaryError(
-        'GET_ASSET_OWNER_MISMATCH',
-        'Asset ownership changed during the wallet prompt.',
-      );
-    }
-  }
-  return {
-    ok: true,
-    result: {
-      address: message.address,
-      signedTransactionBase64: walletResult.signedTransactionBase64,
-      transactionKind: message.transactionKind,
-      authorization: 'reviewed-trusted-origin',
-    },
-  };
 }
 
 function reviewedMessageWorkflowExpiryMs(
@@ -1194,32 +1052,6 @@ function getWorkflowExecutor(): TransactionWorkflowExecutor {
         feeBps: config.feeBps,
         maxGiveNfts: config.maxGiveNfts,
       };
-    },
-    requestWalletSignature: async (
-      command,
-      authenticatedDocument,
-      onWalletInvocationStarted,
-      assertInvocationReady,
-    ) => {
-      const response = (await handleReviewedTransaction(
-        command,
-        authenticatedDocument,
-        onWalletInvocationStarted,
-        assertInvocationReady,
-      )) as {
-        ok?: unknown;
-        result?: { signedTransactionBase64?: unknown };
-        error?: { code?: unknown; message?: unknown };
-      };
-      if (response.ok !== true || typeof response.result?.signedTransactionBase64 !== 'string') {
-        throw new WalletBoundaryError(
-          typeof response.error?.code === 'string' ? response.error.code : 'WALLET_BOUNDARY_FAILED',
-          typeof response.error?.message === 'string'
-            ? response.error.message
-            : 'Reviewed transaction signing failed closed.',
-        );
-      }
-      return { signedTransactionBase64: response.result.signedTransactionBase64 };
     },
     ...(trustedSignerHandoff === undefined ? {} : { trustedSignerHandoff }),
   });

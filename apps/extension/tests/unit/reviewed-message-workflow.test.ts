@@ -500,7 +500,7 @@ describe('persisted reviewed-message prompt workflow', () => {
     });
   });
 
-  it('requires one exact nonexpired wallet session before either message prompt path', async () => {
+  it('requires one exact nonexpired wallet session before a trusted message prompt', async () => {
     const data = await fixture();
     const invalidSessions = [
       walletSessionFor(data, DOCUMENT_A, { address: key(99) }),
@@ -512,24 +512,6 @@ describe('persisted reviewed-message prompt workflow', () => {
     ];
 
     for (const walletSession of invalidSessions) {
-      const direct = setup();
-      const requestSignature = vi.fn(data.response);
-      await expect(
-        direct.coordinator.sign({
-          signingId: data.signingId,
-          command: data.command,
-          authenticatedDocument: DOCUMENT_A,
-          validated: data.validated,
-          expiresAtMs: NOW_MS + 300_000,
-          walletSession,
-          requestSignature,
-          assertExecutionContext: async () => undefined,
-          assertPostPrompt: async () => data.validated,
-        }),
-      ).rejects.toThrow(/wallet session reference is invalid/i);
-      expect(requestSignature).not.toHaveBeenCalled();
-      await expect(direct.store.get(data.signingId)).resolves.toMatchObject({ promptClaim: null });
-
       const controller = new FakeReviewedMessageTrustedSignerController({
         status: 'unavailable',
       });
@@ -783,7 +765,8 @@ describe('persisted reviewed-message prompt workflow', () => {
   });
 
   it('durably marks exact cancellation and never turns it into a new prompt', async () => {
-    const value = setup();
+    const controller = new FakeReviewedMessageTrustedSignerController({ status: 'unavailable' });
+    const value = setup(controller);
     const data = await fixture();
     const created = await createReviewedMessageWorkflowRecord({
       signingId: data.signingId,
@@ -856,21 +839,18 @@ describe('persisted reviewed-message prompt workflow', () => {
       NOW_MS + 2,
     );
     await value.store.replace(launched, cancelled);
-    const requestSignature = vi.fn(data.response);
     await expect(
-      value.coordinator.sign({
+      value.coordinator.launchTrustedSigner({
         signingId: data.signingId,
         command: data.command,
         authenticatedDocument: DOCUMENT_A,
         validated: data.validated,
         expiresAtMs: created.expiresAtMs,
         walletSession: walletSessionFor(data),
-        requestSignature,
-        assertExecutionContext: async () => undefined,
-        assertPostPrompt: async () => data.validated,
+        assertLaunchContext: async () => undefined,
       }),
     ).rejects.toMatchObject({ code: 'TRUSTED_SIGNER_RECOVERY_REQUIRED' });
-    expect(requestSignature).not.toHaveBeenCalled();
+    expect(controller.startCalls).toBe(0);
     const recoverable = await value.store.listInterrupted();
     expect(recoverable).toEqual([
       expect.objectContaining({ trustedSignerHandoffPhase: 'cancelled_pending_ack' }),
@@ -1979,37 +1959,29 @@ describe('persisted reviewed-message prompt workflow', () => {
     );
   });
 
-  it('serializes concurrent calls, prompts once, and reuses the authenticated completion', async () => {
+  it('exposes no direct message-sign callback and creates no state without a handoff', async () => {
     const value = setup();
     const data = await fixture();
-    const requestSignature = vi.fn(data.response);
-    const input = {
-      signingId: data.signingId,
-      command: data.command,
-      authenticatedDocument: DOCUMENT_A,
-      validated: data.validated,
-      expiresAtMs: NOW_MS + 300_000,
-      walletSession: walletSessionFor(data),
-      requestSignature,
-      assertExecutionContext: async () => undefined,
-      assertPostPrompt: async () => data.validated,
-    };
-    const [first, second] = await Promise.all([
-      value.coordinator.sign(input),
-      value.coordinator.sign(input),
-    ]);
-    expect(requestSignature).toHaveBeenCalledTimes(1);
-    expect(second).toEqual(first);
 
-    const restarted = new ReviewedMessageSigningCoordinator(value.store, () => NOW_MS);
-    await expect(restarted.sign(input)).resolves.toEqual(first);
-    expect(requestSignature).toHaveBeenCalledTimes(1);
+    expect(Reflect.has(value.coordinator, 'sign')).toBe(false);
+    await expect(
+      value.coordinator.launchTrustedSigner({
+        signingId: data.signingId,
+        command: data.command,
+        authenticatedDocument: DOCUMENT_A,
+        validated: data.validated,
+        expiresAtMs: NOW_MS + 300_000,
+        walletSession: walletSessionFor(data),
+        assertLaunchContext: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: 'TRUSTED_SIGNER_UNAVAILABLE' });
+    await expect(value.store.get(data.signingId)).resolves.toBeNull();
   });
 
-  it('requires explicit acknowledgement after an MV3 crash claim before another prompt', async () => {
+  it('only clears a legacy interrupted message claim through explicit no-prompt recovery', async () => {
     const value = setup();
     const data = await fixture();
-    const record = await createReviewedMessageWorkflowRecord({
+    const created = await createReviewedMessageWorkflowRecord({
       signingId: data.signingId,
       command: data.command,
       authenticatedDocument: DOCUMENT_A,
@@ -2017,12 +1989,12 @@ describe('persisted reviewed-message prompt workflow', () => {
       expiresAtMs: NOW_MS + 300_000,
       nowMs: NOW_MS,
     });
-    await value.store.create(record);
+    await value.store.create(created);
     const claimed = await updateReviewedMessageWorkflowRecord(
-      record,
+      created,
       {
         promptClaim: createReviewedMessagePromptPrelaunchClaim({
-          record,
+          record: created,
           requestId: '92e6069c-6a1d-42b8-bc5d-03c02cdff076',
           requestedAtMs: NOW_MS,
           walletSession: walletSessionFor(data),
@@ -2030,229 +2002,18 @@ describe('persisted reviewed-message prompt workflow', () => {
       },
       NOW_MS,
     );
-    await value.store.replace(record, claimed);
-    const requestSignature = vi.fn(data.response);
-    const input = {
-      signingId: data.signingId,
-      command: data.command,
-      authenticatedDocument: DOCUMENT_A,
-      validated: data.validated,
-      expiresAtMs: NOW_MS + 300_000,
-      walletSession: walletSessionFor(data),
-      requestSignature,
-      assertExecutionContext: async () => undefined,
-      assertPostPrompt: async () => data.validated,
-    };
-    await expect(value.coordinator.sign(input)).rejects.toMatchObject({
-      code: 'INTERRUPTED_MESSAGE_PROMPT',
-    });
-    expect(requestSignature).not.toHaveBeenCalled();
-    await expect(value.store.listInterrupted()).resolves.toEqual([
-      expect.objectContaining({
-        signingId: data.signingId,
-        reviewedMessage: data.command,
-        trustedSignerHandoffPhase: null,
-      }),
-    ]);
-    await value.coordinator.acknowledgeInterrupted(input);
-    await expect(value.store.listInterrupted()).resolves.toEqual([]);
-    await expect(value.coordinator.sign(input)).resolves.toMatchObject({ address: data.address });
-    expect(requestSignature).toHaveBeenCalledOnce();
-  });
+    await value.store.replace(created, claimed);
 
-  it('allows no prompt on an old document and binds the next explicit click to the reload', async () => {
-    const value = setup();
-    const data = await fixture();
-    let currentDocument = DOCUMENT_B;
-    const requestSignature = vi.fn(data.response);
-    const sign = (authenticatedDocument: typeof DOCUMENT_A | typeof DOCUMENT_B) =>
-      value.coordinator.sign({
+    expect(Reflect.has(value.coordinator, 'sign')).toBe(false);
+    await expect(
+      value.coordinator.acknowledgeInterrupted({
         signingId: data.signingId,
         command: data.command,
-        authenticatedDocument,
         validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data, authenticatedDocument),
-        requestSignature,
-        assertExecutionContext: async (expectedDocument) => {
-          if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
-            throw new Error('DOCUMENT_CHANGED');
-          }
-        },
-        assertPostPrompt: async () => data.validated,
-      });
-
-    await expect(sign(DOCUMENT_A)).rejects.toThrow(/DOCUMENT_CHANGED/);
-    expect(requestSignature).not.toHaveBeenCalled();
+        expiresAtMs: claimed.expiresAtMs,
+      }),
+    ).resolves.toMatchObject({ promptClaim: null, completion: null });
     await expect(value.store.get(data.signingId)).resolves.toBeNull();
-
-    currentDocument = DOCUMENT_B;
-    await expect(sign(DOCUMENT_B)).resolves.toMatchObject({ address: data.address });
-    expect(requestSignature).toHaveBeenCalledOnce();
-  });
-
-  it('prompts zero times when finalized asset ownership fails in the immediate preprompt check', async () => {
-    const value = setup();
-    const data = await fixture();
-    const requestSignature = vi.fn(data.response);
-    await expect(
-      value.coordinator.sign({
-        signingId: data.signingId,
-        command: data.command,
-        authenticatedDocument: DOCUMENT_A,
-        validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data),
-        requestSignature,
-        assertExecutionContext: async (_document, phase) => {
-          if (phase === 'wallet_prompt') throw new Error('TARGET_OWNER_MISMATCH');
-        },
-        assertPostPrompt: async () => data.validated,
-      }),
-    ).rejects.toThrow(/TARGET_OWNER_MISMATCH/);
-    expect(requestSignature).not.toHaveBeenCalled();
-    await expect(value.store.get(data.signingId)).resolves.toBeNull();
-  });
-
-  it('retains an ambiguous asset-preference claim when ownership changes during the prompt', async () => {
-    const value = setup();
-    const data = await fixture();
-    const requestSignature = vi.fn(data.response);
-    await expect(
-      value.coordinator.sign({
-        signingId: data.signingId,
-        command: data.command,
-        authenticatedDocument: DOCUMENT_A,
-        validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data),
-        requestSignature,
-        assertExecutionContext: async () => undefined,
-        assertPostPrompt: async () => {
-          throw new Error('TARGET_OWNER_MISMATCH');
-        },
-      }),
-    ).rejects.toThrow(/TARGET_OWNER_MISMATCH/);
-    expect(requestSignature).toHaveBeenCalledOnce();
-    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
-      promptClaim: expect.any(Object),
-      completion: null,
-    });
-  });
-
-  it('retains a post-prompt reload claim until explicit ACK, then requires a new click', async () => {
-    const value = setup();
-    const data = await fixture();
-    let currentDocument: AuthenticatedDocumentBinding = DOCUMENT_A;
-    const requestSignature = vi.fn(data.response);
-    const sign = (authenticatedDocument: typeof DOCUMENT_A | typeof DOCUMENT_B) =>
-      value.coordinator.sign({
-        signingId: data.signingId,
-        command: data.command,
-        authenticatedDocument,
-        validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data, authenticatedDocument),
-        requestSignature,
-        assertExecutionContext: async (expectedDocument, phase) => {
-          if (phase === 'post_wallet') currentDocument = DOCUMENT_B;
-          if (expectedDocument.documentEpoch !== currentDocument.documentEpoch) {
-            throw new Error('DOCUMENT_CHANGED');
-          }
-        },
-        assertPostPrompt: async () => data.validated,
-      });
-
-    await expect(sign(DOCUMENT_A)).rejects.toThrow(/DOCUMENT_CHANGED/);
-    expect(requestSignature).toHaveBeenCalledOnce();
-    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
-      promptClaim: expect.any(Object),
-      completion: null,
-      authenticatedDocument: DOCUMENT_A,
-    });
-    await expect(sign(DOCUMENT_B)).rejects.toMatchObject({
-      code: 'MESSAGE_WORKFLOW_COLLISION',
-    });
-    expect(requestSignature).toHaveBeenCalledOnce();
-
-    await value.coordinator.acknowledgeInterrupted({
-      signingId: data.signingId,
-      command: data.command,
-      validated: data.validated,
-      expiresAtMs: NOW_MS + 300_000,
-    });
-    await expect(value.store.get(data.signingId)).resolves.toBeNull();
-    await expect(sign(DOCUMENT_B)).resolves.toMatchObject({ address: data.address });
-    expect(requestSignature).toHaveBeenCalledTimes(2);
-  });
-
-  it('rejects altered wallet bytes and retains an ambiguous prompt claim until explicit ACK', async () => {
-    const value = setup();
-    const data = await fixture();
-    await expect(
-      value.coordinator.sign({
-        signingId: data.signingId,
-        command: data.command,
-        authenticatedDocument: DOCUMENT_A,
-        validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data),
-        requestSignature: async () => ({
-          ...(await data.response()),
-          signedMessageBase64: bytesToBase64(new TextEncoder().encode('changed')),
-        }),
-        assertExecutionContext: async () => undefined,
-        assertPostPrompt: async () => data.validated,
-      }),
-    ).rejects.toThrow(/changed the reviewed confirmation message/);
-    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
-      promptClaim: expect.any(Object),
-      completion: null,
-    });
-    const input = {
-      signingId: data.signingId,
-      command: data.command,
-      authenticatedDocument: DOCUMENT_A,
-      validated: data.validated,
-      expiresAtMs: NOW_MS + 300_000,
-      walletSession: walletSessionFor(data),
-      requestSignature: vi.fn(data.response),
-      assertExecutionContext: async () => undefined,
-      assertPostPrompt: async () => data.validated,
-    };
-    await expect(value.coordinator.sign(input)).rejects.toMatchObject({
-      code: 'INTERRUPTED_MESSAGE_PROMPT',
-    });
-    expect(input.requestSignature).not.toHaveBeenCalled();
-    await value.coordinator.acknowledgeInterrupted(input);
-    await expect(value.coordinator.sign(input)).resolves.toMatchObject({ address: data.address });
-    expect(input.requestSignature).toHaveBeenCalledOnce();
-  });
-
-  it('retains an ambiguous claim when finalized maker readiness drifts after the prompt', async () => {
-    const value = setup();
-    const data = await fixture();
-    const requestSignature = vi.fn(data.response);
-    await expect(
-      value.coordinator.sign({
-        signingId: data.signingId,
-        command: data.command,
-        authenticatedDocument: DOCUMENT_A,
-        validated: data.validated,
-        expiresAtMs: NOW_MS + 300_000,
-        walletSession: walletSessionFor(data),
-        requestSignature,
-        assertExecutionContext: async () => undefined,
-        assertPostPrompt: async () => {
-          throw new Error('SOURCE_DELEGATE_MISSING');
-        },
-      }),
-    ).rejects.toThrow(/SOURCE_DELEGATE_MISSING/);
-    expect(requestSignature).toHaveBeenCalledOnce();
-    await expect(value.store.get(data.signingId)).resolves.toMatchObject({
-      promptClaim: expect.any(Object),
-      completion: null,
-    });
   });
 
   it('rejects persisted full-command tamper even when the message fields look reusable', async () => {

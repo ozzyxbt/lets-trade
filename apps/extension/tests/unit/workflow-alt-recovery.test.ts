@@ -5,7 +5,9 @@ import {
   CLASSIC_TOKEN_PROGRAM_ID,
   createAddressLookupTableLifecycleState,
   deriveOfferCreationAtomicFillLookupAddresses,
+  digestTransactionBytes,
   planFrozenAddressLookupTableLifecycle,
+  reduceTransactionOrchestration,
   serializeFrozenAddressLookupTableLifecyclePlan,
   type AddressLookupTableLifecycleObservation,
 } from '@desk/solana-client';
@@ -13,11 +15,11 @@ import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import { describe, expect, it } from 'vitest';
 
 import type { ReviewedTransactionCommand } from '../../src/bridge/reviewed-signing';
-import type { AuthenticatedWalletSessionPrelaunchSnapshot } from '../../src/bridge/authenticated-wallet-session';
-import { WalletContextBindingSchema } from '../../src/bridge/wallet-session';
 import { TransactionWorkflowExecutor } from '../../src/transactions/workflow-execution';
 import {
   TransactionWorkflowStore,
+  extractReviewedTransactionSignature,
+  updateTransactionWorkflowRecord,
   type TransactionWorkflowStorage,
 } from '../../src/transactions/workflow-store';
 
@@ -197,18 +199,6 @@ async function altFixture(input: {
     getBlockHeight: async () => '10',
     getAltObservation: async () => observation,
     simulate: async () => ({ observedSlot: 101, unitsConsumed: 100 }),
-    requestWalletSignature: async (
-      reviewedCommand,
-      _authenticatedDocument,
-      onWalletInvocationStarted,
-    ) => {
-      onWalletInvocationStarted();
-      const transaction = VersionedTransaction.deserialize(
-        base64ToBytes(reviewedCommand.transactionBase64),
-      );
-      transaction.sign([maker]);
-      return { signedTransactionBase64: bytesToBase64(transaction.serialize()) };
-    },
     send: async ({ transaction }) =>
       encodeBase58(VersionedTransaction.deserialize(transaction).signatures[0]!),
     getSignatureObservation: async () => ({
@@ -217,26 +207,11 @@ async function altFixture(input: {
       status: 'not_found',
     }),
   });
-  const walletSession: AuthenticatedWalletSessionPrelaunchSnapshot = {
-    confirmationId: '11111111-1111-4111-8111-111111111111',
-    revision: 1,
-    address: command.address,
-    sidePanelDocumentId: 'side-panel-document',
-    binding: WalletContextBindingSchema.parse({
-      tabId: command.tabId,
-      origin: command.origin,
-      routeKey: command.routeKey,
-      targetMint: command.targetMint,
-      chain: command.chain,
-    }),
-    authenticatedDocument: AUTHENTICATED_DOCUMENT,
-    prelaunchVerifiedAtMs: NOW_MS,
-    sessionExpiresAtMs: NOW_MS + 15 * 60_000,
-  };
   return {
     command,
     executor,
-    walletSession,
+    maker,
+    store,
     initialState: createAddressLookupTableLifecycleState(plan),
     plan,
     workflowId: `alt:${input.kind}`,
@@ -254,6 +229,31 @@ async function prepareAlt(value: Awaited<ReturnType<typeof altFixture>>) {
   });
 }
 
+async function persistSignedAlt(value: Awaited<ReturnType<typeof altFixture>>): Promise<void> {
+  const simulated = await value.executor.simulate(value.workflowId);
+  const transaction = VersionedTransaction.deserialize(
+    base64ToBytes(value.command.transactionBase64),
+  );
+  transaction.sign([value.maker]);
+  const signedBytes = transaction.serialize();
+  const signedTransactionBase64 = bytesToBase64(signedBytes);
+  const signedTransactionDigest = await digestTransactionBytes(signedBytes);
+  const signature = extractReviewedTransactionSignature(signedBytes, value.command);
+  const orchestration = reduceTransactionOrchestration(simulated.orchestration, {
+    type: 'wallet_signed',
+    unsignedTransactionDigest: simulated.orchestration.unsignedTransactionDigest,
+    recentBlockhash: simulated.orchestration.recentBlockhash,
+    signedTransactionDigest,
+    signature,
+  });
+  const signed = await updateTransactionWorkflowRecord(
+    simulated,
+    { orchestration, signedTransactionBase64 },
+    NOW_MS,
+  );
+  await value.store.replace(simulated, signed);
+}
+
 describe('ALT workflow recovery', () => {
   it('rejects a missing-table create plan whose deterministic recentSlot is stale', async () => {
     const value = await altFixture({ kind: 'create', recentSlot: 1, observedSlot: 200 });
@@ -263,8 +263,7 @@ describe('ALT workflow recovery', () => {
   it('keeps an expired absent create in-flight and requires a fresh plan/table review', async () => {
     const value = await altFixture({ kind: 'create' });
     await prepareAlt(value);
-    await value.executor.simulate(value.workflowId);
-    await value.executor.sign(value.workflowId, value.walletSession);
+    await persistSignedAlt(value);
     await value.executor.send(value.workflowId);
     const terminal = await value.executor.observe(value.workflowId);
     expect(terminal.orchestration.phase).toBe('needs_rebuild');
@@ -279,8 +278,7 @@ describe('ALT workflow recovery', () => {
     async (kind) => {
       const value = await altFixture({ kind });
       await prepareAlt(value);
-      await value.executor.simulate(value.workflowId);
-      await value.executor.sign(value.workflowId, value.walletSession);
+      await persistSignedAlt(value);
       await value.executor.send(value.workflowId);
       const terminal = await value.executor.observe(value.workflowId);
       expect(terminal.orchestration.phase).toBe('needs_rebuild');

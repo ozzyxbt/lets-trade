@@ -392,9 +392,12 @@ Native-local P0 candidate (narrow harness scope only):
       expiry; prelaunch and post-write clocks remain explicit monotonic floors;
       recovery remains session-free. The helper stays provider-free and
       non-authorizing by itself.
+- [x] Legacy direct transaction and message-signing callback APIs are removed.
+      Reviewed workflows expose only configured trusted-signer launch/recovery
+      and explicit no-prompt abandonment, while the wallet-transport policy
+      exposes no callable provider operation.
 - [ ] The deployed signer origin, live provider-established wallet session,
-      trusted confirmation/creation UI, raw-sign adapter, removal or equivalent
-      provider-time authorization of legacy direct callbacks, visited-history/
+      trusted confirmation/creation UI, raw-sign adapter, visited-history/
       browser-restart/crash/session-restore/BFCache evidence, and real Chrome/
       Brave wallet E2E pass a fresh security review. The signer-side ACK receipt
       and immediate pre-provider correlation/document/deadline gates are part of

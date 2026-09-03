@@ -18,11 +18,10 @@ can trigger any different real-wallet prompt. Provider name, discovery,
 `window.solana`, Wallet Standard registration, account candidates, and connect
 results are never authentication or authorization boundaries.
 
-`wallet-transport-policy.ts` therefore keeps every marketplace `MAIN`-world
-wallet method unreachable. `economicActionsEnabled` also remains literal
-`false`. Unit tests prove all three operations stop before the underlying
-provider callback and separately model the hostile proxy/exfiltration attack.
-The independent `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and
+`wallet-transport-policy.ts` therefore exports no callable wallet method, only
+the literal-false availability gate. Unit and built-bundle tests prove that the
+old callback seam is absent and separately model the hostile proxy/exfiltration
+attack. The independent `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and
 `ECONOMIC_ACTIONS_ENABLED` constants are both immutable literal `false` in the
 background integration.
 
@@ -161,12 +160,11 @@ still dormant: the local scaffold is not deployed, and there is no production
 signer domain, live provider-established wallet session or confirmation path,
 wallet adapter, or provider invocation. No adapter may call a provider, and
 neither immutable flag may change, until those remaining controls and real
-Chrome/Brave wallet E2E exist. The older direct callback seams are not wired by
-the configured trusted-signer path, but a legacy transaction callback remains
-wired as the no-signer fallback. It is unreachable while the immutable economic
-flag is false and the current transport is provider-free; it must be removed or
-made equivalently provider-time-authorized before activation rather than treated
-as authority from a shape-valid session snapshot.
+Chrome/Brave wallet E2E exist. The older direct transaction and message callback
+seams have been removed: workflow executors can only launch or recover the
+configured handoff, and the wallet-transport policy exports no callable provider
+API. A shape-valid session snapshot is therefore never a fallback provider
+authority.
 
 ## Required replacement before enablement
 
