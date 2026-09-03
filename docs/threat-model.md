@@ -89,9 +89,10 @@ Dormant proof-of-control session-state core [not installed in background]
               | canonical address/page/document proof; session-only <= 15 min
               | pending -> active -> use_claimed; one exact economic request
               | irreversible/burn-on-ambiguity; raw claim/capability secrets omitted
+              | provider-free exact capability/claim correlation seam [uninstalled]
 
 Future raw-sign wallet adapter [activation blocker]
-              | provider-time outer hook present; live session/claim cross-check absent
+              | provider-time outer hook present; live session/helper wiring absent
               +-----------------------------------------------> Solana runtime
 Maker signMessage -> DESK_OFFER_HASH/v1/hash envelope -> Ed25519 precompile -> desk_settlement program
                                                         -> token/metadata programs
@@ -270,11 +271,14 @@ provider-time `PROMPT_STARTED` path now serializes and re-authorizes the exact
 outer marketplace tab/document, route/domain, reviewed action and finalized
 state, then proves the claimed clean resume document is active and visible. A
 dormant local state core can re-verify a bounded proof of key control and burn
-it into one exact request-bound use claim, but it is not installed or connected
-to the hook's live transport capability. There is still no live
-provider-established wallet session, deployed signer origin/provider, or
-real-wallet E2E. Both immutable activation flags must remain literal `false`
-until those remaining controls exist and pass a fresh review.
+it into one exact request-bound use claim. The runtime now projects the exact
+claim ID from its validated live capability snapshot, and an uninstalled
+provider-free helper can atomically correlate that snapshot with one exact
+revision-1 prelaunch session without a second capability read. There is still no
+durable outer-workflow session reference, installed helper, live provider-
+established wallet session, deployed signer origin/provider, or real-wallet E2E.
+Both immutable activation flags must remain literal `false` until those
+remaining controls exist and pass a fresh review.
 
 ### Chain projection
 
@@ -367,11 +371,13 @@ Native-local P0 candidate (narrow harness scope only):
       session storage, with replay, revoke, supersede, hostile-state and worker-
       recreation tests. It also irreversibly persists one exact request-bound
       provider-use claim with adversarial race, expiry, clock and ambiguous-
-      write coverage. The isolated claim has no provider-time use authority.
+      write coverage. A provider-free helper correlates a validated live
+      capability projection to one exact prelaunch snapshot without another
+      capability read, but remains uninstalled and non-authorizing by itself.
 - [ ] The deployed signer origin, live provider-established wallet session,
-      live transport-capability cross-check for the dormant request-bound claim,
-      raw-sign adapter, visited-history/browser-restart/crash/session-restore/
-      BFCache evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
+      durable outer-workflow session reference, installed prompt-correlation
+      helper, raw-sign adapter, visited-history/browser-restart/crash/session-
+      restore/BFCache evidence, and real Chrome/Brave wallet E2E pass a fresh security review.
       Activation is forbidden until this passes.
 
 Before any devnet demo is represented as complete:

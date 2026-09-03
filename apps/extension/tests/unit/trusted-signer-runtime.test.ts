@@ -666,6 +666,20 @@ describe('trusted signer extension runtime', () => {
       claimId: claimed.claimId,
     };
 
+    for (const [hostilePrompt, code] of [
+      [{ ...prompt, claimId: 'D'.repeat(43) }, 'TRANSITION_REJECTED'],
+      [{ ...prompt, requestId: '33333333-3333-4333-8333-333333333333' }, 'TRANSITION_REJECTED'],
+      [{ ...prompt, requestDigestHex: '0'.repeat(64) }, 'TRANSITION_REJECTED'],
+      [{ ...prompt, capability: 'B'.repeat(43) }, 'CAPABILITY_UNAVAILABLE'],
+    ] as const) {
+      await expect(dispatch(event, hostilePrompt)).resolves.toMatchObject({
+        type: 'TRUSTED_SIGNER_ERROR',
+        ok: false,
+        code,
+      });
+    }
+    expect(authorizations).toHaveLength(0);
+
     await expect(dispatch(event, prompt)).resolves.toMatchObject({
       type: 'TRUSTED_SIGNER_ERROR',
       ok: false,
@@ -679,6 +693,7 @@ describe('trusted signer extension runtime', () => {
     expect(authorizations).toHaveLength(1);
     expect(authorizations[0]).toEqual({
       request: trustedRequest,
+      claimId: CLAIM_ID,
       signerDocument: {
         origin: SIGNER_ORIGIN,
         pathname: '/extension-wallet/v1/resume/',

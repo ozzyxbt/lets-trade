@@ -177,8 +177,14 @@ only hashes of raw capability and claim secrets. Revisioned
 claim/revoke/supersede, hostile storage, ambiguous writes, cross-instance races,
 clock rollback and inclusive expiry are unit-tested. This is not a live wallet
 session: it is not installed in the background, has no runtime creation path,
-and neither its prelaunch snapshot nor a claim without the matching live
-transport capability can authorize a provider call.
+and neither its prelaunch snapshot nor a durable claim can authorize a provider
+call on its own. A dormant provider-free helper now accepts one exact revision-1
+prelaunch snapshot plus the request, raw claim ID, signer document, reserved tab,
+and transition time projected from the runtime's validated live capability
+snapshot. It delegates directly to the atomic use claim, so capability and claim
+secrets remain transient and only their hashes are persisted. The helper is not
+installed in background; an outer workflow check, final browser proof, and the
+capability coordinator's exact post-authorizer CAS are still required.
 
 The extension-side handoff controller and both reviewed workflow types now
 implement and unit-test session-only issuance, nonsecret outer correlation,
@@ -192,8 +198,8 @@ another prompt or losing a durably accepted result. These paths are dormant
 because both immutable activation flags remain false. The repository contains
 an inert, undeployed two-document signer scaffold, but there is still no
 deployed signer origin, live provider-established wallet session, runtime
-connection between the dormant request-bound session claim and the live
-transport capability, wallet adapter, provider invocation, or real-wallet
+creation/persistence path for an exact prelaunch-session reference, installed
+prompt-correlation helper, wallet adapter, provider invocation, or real-wallet
 evidence.
 
 The dormant configured runtime also installs a serialized provider-time
@@ -205,10 +211,12 @@ exists and the exact claimed resume document is the active visible top-level tab
 at the clean `/extension-wallet/v1/resume/` URL. The capability queue is
 released while the workflow lock is held and exact-CASed again afterward,
 avoiding lock inversion with pull recovery. A fresh inclusive request-expiry
-check runs before persistence/ACK. This hook does not authenticate a live wallet
-account or yet consume and cross-check the dormant request-bound session claim
-against the live transport capability; its wallet-session gate deliberately
-rejects and both activation flags remain false.
+check runs before persistence/ACK. The runtime projection now includes the
+validated capability snapshot's exact claim ID so the dormant helper can create
+the request-bound session receipt without another capability read or TOCTOU.
+The hook does not yet authenticate a live wallet account, persist an exact
+prelaunch-session reference in the outer workflow, or invoke that helper; its
+wallet-session gate deliberately rejects and both activation flags remain false.
 
 The capability store is explicitly restricted to Chrome trusted extension
 contexts. It supports worker-suspension recovery, not browser-restart recovery:

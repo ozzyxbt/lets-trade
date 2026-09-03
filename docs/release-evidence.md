@@ -15,23 +15,23 @@ they are not deployment evidence and do not make the project release-ready.
 | Workspace lint                      | All 14 child-project lint gates plus root scripts/config                            | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Workspace type safety               | All 14 child-project typecheck gates                                                | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Workspace build                     | All 14 child-project build gates                                                    | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                            | 598 passed in 79 files and 6 conditional tests skipped in 2 files, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                            | 610 passed in 80 files and 6 conditional tests skipped in 2 files, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | PostgreSQL migration and repository | Real PostgreSQL 17 migration; gated `@desk/db` suite on fresh and upgrade paths     | The immediately preceding checkpoint passed fresh and populated-upgrade migrations plus 17/17 real-database tests. No database source, schema, migration, or database dependency changed in this combined continuation, so the real-database command was not rerun.                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Deployment verifier                 | Unit/adversarial tests plus disposable native Agave 2.3.0 integration               | 41/41 verifier tests and 8/8 localnet-harness tests passed. After validator restart, the live verifier passed all 48 required deployment observations. This is disposable-local candidate evidence, not persistent deployment or release proof.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Browser integration                 | Playwright persistent-context suites                                                | The exact-current unpacked MV3 output passed the read-only Chrome for Testing 151 4/4 and Brave 152 4/4 suites. The signer fragment-hygiene suite separately passed 1/1 in real Chromium with BFCache available; it proves one secret HELLO and one resume, a clean current B URL, browser-owned sender/Navigation Timing retention, and no replay after back/forward/reload. These suites invoke no wallet or transaction, and browser restart/session restore remains a gate. Branded stable Chrome 152 ignored command-line unpacked-extension loading and timed out before the extension service worker appeared; this remains a harness/distribution limitation, not a passing Chrome-stable claim. |
-| Local extension package             | Final `pnpm package:extension:local` policy run                                     | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 333,401 bytes, 1,195,387 bytes uncompressed, SHA-256 `20117cf2b9e92bcb658c2930c3a0ac64e0e170a8449a75d550002744728740fa`. The retained default manifest omits `externally_connectable` and `webNavigation`; its permissions remain `sidePanel`, `storage`, `activeTab`, and `scripting`.                                                                                                                                                                                                                                                                               |
-| Secret scan                         | Gitleaks 8.24.3 over the non-ignored working-tree file set                          | The predecessor PR #7 and following `main` runs passed with no findings; a fresh full-history scan for this exact use-claim PR head remains required before merge. Ignored local validator keys, raw evidence, dependencies, and build outputs are not release artifacts.                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Production dependency audit         | `pnpm audit --prod --audit-level high`                                              | This use-claim slice changes no dependency or lockfile. The preceding CI checkpoint had 0 critical, 0 high, and the documented moderate `uuid@8.3.2` advisory. A successful CI audit for the exact pull-request head remains required.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Local extension package             | Final `pnpm package:extension:local` policy run                                     | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 333,405 bytes, 1,195,405 bytes uncompressed, SHA-256 `88d21bf3a9c051fc654a1e96f0892cd8b29d1ddfdb9de69affd8c708929309b1`. The retained default manifest omits `externally_connectable` and `webNavigation`; its permissions remain `sidePanel`, `storage`, `activeTab`, and `scripting`.                                                                                                                                                                                                                                                                               |
+| Secret scan                         | Gitleaks 8.24.3 over the non-ignored working-tree file set                          | PR #8 and its following `main` run passed with no findings; a fresh full-history scan for this exact prompt-correlation head remains required before merge. Ignored local validator keys, raw evidence, dependencies, and build outputs are not release artifacts.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Production dependency audit         | `pnpm audit --prod --audit-level high`                                              | This prompt-correlation slice changes no dependency or lockfile. The preceding CI checkpoint had 0 critical, 0 high, and the documented moderate `uuid@8.3.2` advisory. A successful CI audit for the exact pull-request head remains required.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Rust static and unit gates          | Locked Rust formatting, Clippy with warnings denied, workspace tests, and IDL check | Formatting, Clippy, and IDL check passed; 20/20 Rust tests passed. No Rust/program source changed after those recorded gates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Reproducible Anchor build           | Two clean builds using official `solanafoundation/anchor:v0.32.1`                   | Both builds passed and produced byte-identical program, IDL, and generated TypeScript outputs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-The 598 normal-run JavaScript tests break down as follows:
+The 610 normal-run JavaScript tests break down as follows:
 
 | Package                     |  Passed | Skipped in normal run |
 | --------------------------- | ------: | --------------------: |
 | `@desk/domain`              |      44 |                     0 |
 | `@desk/solana-client`       |      54 |                     0 |
-| `@desk/extension`           |     333 |                     0 |
+| `@desk/extension`           |     345 |                     0 |
 | `@desk/signer`              |      12 |                     0 |
 | `@desk/api`                 |      32 |                     1 |
 | `@desk/indexer`             |      26 |                     0 |
@@ -43,7 +43,7 @@ The 598 normal-run JavaScript tests break down as follows:
 | `@desk/testkit`             |       0 |                     0 |
 | `@desk/ui`                  |       0 |                     0 |
 | `@desk/wallet-transport`    |      25 |                     0 |
-| **Total**                   | **598** |                 **6** |
+| **Total**                   | **610** |                 **6** |
 
 ## Checkpoint artifact digests
 
@@ -55,18 +55,18 @@ artifacts and not proof that the scaffold program ID was deployed.
 | Anchor program `.so`        | 514,192 bytes | `11c3be69cf63d16826ea5fa95f006150276ae09ffe787a3d1be348a78c872c4d` |
 | Anchor IDL                  |  22,944 bytes | `35354efa0b8c040931dc9cf262bd78d28815c8ee54f8d40c43b0441da712755c` |
 | Generated TypeScript client |  23,120 bytes | `5279db70f99291008b1e3c1167f86388f0d5ad31e03064b6955c9b1d46e0840d` |
-| Chrome MV3 extension ZIP    | 333,401 bytes | `20117cf2b9e92bcb658c2930c3a0ac64e0e170a8449a75d550002744728740fa` |
+| Chrome MV3 extension ZIP    | 333,405 bytes | `88d21bf3a9c051fc654a1e96f0892cd8b29d1ddfdb9de69affd8c708929309b1` |
 
 ## CI context
 
-[PR #7 run 33624551825](https://github.com/ozzyxbt/desk-swap/actions/runs/33624551825)
-passed all four jobs for authenticated-wallet-session head `4652fb0`. Its merge
-to `main` as `192de18` was followed by
-[main run 33658124486](https://github.com/ozzyxbt/desk-swap/actions/runs/33658124486),
+[PR #8 run 33736422048](https://github.com/ozzyxbt/desk-swap/actions/runs/33736422048)
+passed all four jobs for request-bound wallet-session use-claim head `3a3c536`.
+Its merge to `main` as `3e7866b` was followed by
+[main run 33738618147](https://github.com/ozzyxbt/desk-swap/actions/runs/33738618147),
 which also passed all four jobs. Those runs cover the dormant proof/session core
-before the current request-bound one-shot use claim. A green workflow for the
-exact current pull-request head and a green `main` workflow after merge remain
-release gates.
+and irreversible one-shot use claim before the current prompt-correlation seam.
+A green workflow for the exact current pull-request head and a green `main`
+workflow after merge remain release gates.
 
 ## Native local-validator P0 candidate
 
@@ -133,18 +133,20 @@ the tracked sanitized summary SHA-256 is
   It persists only hashes of raw capability/claim secrets and has adversarial
   evidence for replay, revoke/supersede, cross-config namespace isolation,
   clock rollback, exact expiry, ambiguous writes and worker recreation. Those
-  tests are substrate evidence only: there is no runtime creation path or live
-  transport-capability cross-check, and they do not authenticate
-  Phantom/provider provenance.
+  tests are substrate evidence only. A new provider-free seam projects the
+  validated capability snapshot's exact claim ID and can atomically correlate
+  one exact revision-1 prelaunch snapshot with that request without another
+  capability read. It remains uninstalled and non-authorizing: there is no
+  runtime creation path, durable outer-workflow session reference, or live
+  provider provenance.
   An undeployed, inert two-document signer scaffold keeps A import/provider-free
   while it durably redeems the capability before a full replace; B synchronously
   scrubs before its imported client consumes the derived SHA-256 resume bearer
   exactly once. Real Chromium confirms that immutable sender and
   Navigation Timing snapshots can retain launch URLs, so neither value is
   treated as erased by `replaceState`. There is still no deployed signer
-  app/domain, live provider-established wallet session, wiring from the dormant
-  use claim to the live transport capability, wallet adapter, provider call, or
-  enabled flag. The serialized provider-time
+  app/domain, live provider-established wallet session, installed correlation
+  seam, wallet adapter, provider call, or enabled flag. The serialized provider-time
   `PROMPT_STARTED` hook revalidates
   the exact outer workflow, live finalized state, inactive marketplace
   document, active-visible clean resume document, and inclusive TTL, but its
