@@ -1,6 +1,6 @@
 # Release evidence
 
-Snapshot date: 2026-09-03 (Europe/Istanbul).
+Snapshot date: 2026-09-04 (Europe/Istanbul).
 
 This file records the local verification checkpoint for the current tree.
 The results and digests below are reproducibility evidence for that exact tree;
@@ -15,24 +15,24 @@ they are not deployment evidence and do not make the project release-ready.
 | Workspace lint                      | All 14 child-project lint gates plus root scripts/config                            | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Workspace type safety               | All 14 child-project typecheck gates                                                | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Workspace build                     | All 14 child-project build gates                                                    | Passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                            | 696 passed in 82 files and 6 conditional tests skipped in 2 files, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| JavaScript tests                    | All workspace Vitest suites, then foundation smoke tests                            | 714 passed in 83 files and 6 conditional tests skipped in 2 files, followed by 7/7 foundation tests. The skips were 1 live Solana-validator API gate and 5 PostgreSQL-gated database tests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | PostgreSQL migration and repository | Real PostgreSQL 17 migration; gated `@desk/db` suite on fresh and upgrade paths     | The immediately preceding checkpoint passed fresh and populated-upgrade migrations plus 17/17 real-database tests. No database source, schema, migration, or database dependency changed in this combined continuation, so the real-database command was not rerun.                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Deployment verifier                 | Unit/adversarial tests plus disposable native Agave 2.3.0 integration               | 41/41 verifier tests and 8/8 localnet-harness tests passed. After validator restart, the live verifier passed all 48 required deployment observations. This is disposable-local candidate evidence, not persistent deployment or release proof.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Browser integration                 | Playwright persistent-context suites                                                | The exact-current unpacked MV3 output passed the read-only Chrome for Testing 151 4/4 and Brave 152 4/4 suites. The signer fragment-hygiene suite separately passed 1/1 in real Chromium with BFCache available; it proves one secret HELLO and one resume, a clean current B URL, browser-owned sender/Navigation Timing retention, and no replay after back/forward/reload. These suites invoke no wallet or transaction, and browser restart/session restore remains a gate. Branded stable Chrome 152 ignored command-line unpacked-extension loading and timed out before the extension service worker appeared; this remains a harness/distribution limitation, not a passing Chrome-stable claim. |
-| Local extension package             | Final `pnpm package:extension:local` policy run                                     | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 336,402 bytes, 1,210,707 bytes uncompressed, SHA-256 `ec7377f48a67d6a9d66dbdae771bb1a541eb9711ff7ba73e1e818f3b0122d8d8`. The retained default manifest omits `externally_connectable` and `webNavigation`; its permissions remain `sidePanel`, `storage`, `activeTab`, and `scripting`.                                                                                                                                                                                                                                                                               |
-| Secret scan                         | Gitleaks 8.24.3 over the non-ignored working tree and full Git history              | Passed with no findings for the exact legacy-callback-removal change set and repository history. Ignored local validator keys, raw evidence, dependencies, and build outputs are not release artifacts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Browser integration                 | Playwright persistent-context suites                                                | The exact-current unpacked MV3 output passed the read-only Chrome for Testing 151 4/4 and Brave 152 4/4 suites. The signer suite separately passed 2/2 in real Chromium with BFCache available; in addition to fragment hygiene and replay rejection, it proves lifecycle loss while the dynamically imported application chunk is stalled yields zero RESUME messages. These suites invoke no wallet or transaction, and browser restart/session restore remains a gate. Branded stable Chrome 152 again ignored command-line unpacked-extension loading and timed out before the extension service worker appeared; this remains a harness/distribution limitation, not a passing Chrome-stable claim. |
+| Local extension package             | Final `pnpm package:extension:local` policy run                                     | Passed and produced a seven-entry ZIP with deterministic 1980 timestamps: `apps/extension/.output/deskextension-0.1.0-chrome.zip`, 336,591 bytes, 1,211,352 bytes uncompressed, SHA-256 `cb6195bd275095b268b64b1854ae49771605a6579508c71d5eaf1ea64277b172`. The retained default manifest omits `externally_connectable` and `webNavigation`; its permissions remain `sidePanel`, `storage`, `activeTab`, and `scripting`.                                                                                                                                                                                                                                                                               |
+| Secret scan                         | Gitleaks over the non-ignored working tree and full Git history                     | The preceding checkpoint passed locally with no findings. Gitleaks is unavailable on this host for the exact continuation tree, so a green exact-head CI scan remains required. Ignored local validator keys, raw evidence, dependencies, and build outputs are not release artifacts.                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Production dependency audit         | `pnpm audit --prod --audit-level high`                                              | The exact local tree passed the high-severity threshold with 0 critical/high and 3 moderate findings on the documented transitive `uuid@8.3.2` advisory paths. This slice changes no dependency or lockfile; CI must repeat the audit for the exact pull-request head.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Rust static and unit gates          | Locked Rust formatting, Clippy with warnings denied, workspace tests, and IDL check | Formatting, Clippy, and IDL check passed; 20/20 Rust tests passed. No Rust/program source changed after those recorded gates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Reproducible Anchor build           | Two clean builds using official `solanafoundation/anchor:v0.32.1`                   | Both builds passed and produced byte-identical program, IDL, and generated TypeScript outputs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-The 696 normal-run JavaScript tests break down as follows:
+The 714 normal-run JavaScript tests break down as follows:
 
 | Package                     |  Passed | Skipped in normal run |
 | --------------------------- | ------: | --------------------: |
 | `@desk/domain`              |      44 |                     0 |
 | `@desk/solana-client`       |      54 |                     0 |
 | `@desk/extension`           |     414 |                     0 |
-| `@desk/signer`              |      12 |                     0 |
+| `@desk/signer`              |      28 |                     0 |
 | `@desk/api`                 |      32 |                     1 |
 | `@desk/indexer`             |      26 |                     0 |
 | `@desk/db`                  |      12 |                     5 |
@@ -42,8 +42,8 @@ The 696 normal-run JavaScript tests break down as follows:
 | `@desk/localnet-p0`         |       8 |                     0 |
 | `@desk/testkit`             |       0 |                     0 |
 | `@desk/ui`                  |       0 |                     0 |
-| `@desk/wallet-transport`    |      42 |                     0 |
-| **Total**                   | **696** |                 **6** |
+| `@desk/wallet-transport`    |      44 |                     0 |
+| **Total**                   | **714** |                 **6** |
 
 ## Checkpoint artifact digests
 
@@ -55,7 +55,7 @@ artifacts and not proof that the scaffold program ID was deployed.
 | Anchor program `.so`        | 514,192 bytes | `11c3be69cf63d16826ea5fa95f006150276ae09ffe787a3d1be348a78c872c4d` |
 | Anchor IDL                  |  22,944 bytes | `35354efa0b8c040931dc9cf262bd78d28815c8ee54f8d40c43b0441da712755c` |
 | Generated TypeScript client |  23,120 bytes | `5279db70f99291008b1e3c1167f86388f0d5ad31e03064b6955c9b1d46e0840d` |
-| Chrome MV3 extension ZIP    | 336,402 bytes | `ec7377f48a67d6a9d66dbdae771bb1a541eb9711ff7ba73e1e818f3b0122d8d8` |
+| Chrome MV3 extension ZIP    | 336,591 bytes | `cb6195bd275095b268b64b1854ae49771605a6579508c71d5eaf1ea64277b172` |
 
 ## CI context
 
@@ -153,8 +153,7 @@ the tracked sanitized summary SHA-256 is
   reference, old workflow versions are purged, and terminal pull recovery
   requires no live session. This remains non-authorizing without all later
   checks and the exact transport CAS; there is still no runtime confirmation/
-  creation path, live provider provenance, or signer-side ACK-receipt/
-  pre-provider deadline gate.
+  creation path or live provider provenance.
   An undeployed, inert two-document signer scaffold keeps A import/provider-free
   while it durably redeems the capability before a full replace; B synchronously
   scrubs before its imported client consumes the derived SHA-256 resume bearer
@@ -166,12 +165,26 @@ the tracked sanitized summary SHA-256 is
   `PROMPT_STARTED` hook revalidates the exact outer workflow, live finalized
   state, irreversible wallet-session use, inactive marketplace document,
   active-visible clean resume document, and inclusive request/session TTL. ADR
-  A12 therefore remains an activation blocker. Legacy direct transaction and
-  message-signing callbacks are removed; configured reviewed workflows can only
-  launch or recover the handoff, and the wallet-transport policy exports no
-  callable provider API. Both activation flags remain literal `false`.
-- The signer Chromium suite is fragment-hygiene evidence only. It uses a
-  test-only receiver, invokes no provider, and does not cover visited-history
+  A12 therefore remains an activation blocker. The signer-side dormant gate now
+  preserves the `v1` paths/wire version, accepts `CLAIMED` revision 2, sends one
+  `PROMPT_STARTED` with `expectedRevision: 2`, and requires the exact correlated
+  revision-3 ACK receipt with
+  `promptStartedAtMs <= authorizedAtMs < providerExpiresAtMs`. It captures a
+  pre-import exact-document guard and a clean
+  same-document/top-level/no-opener/visible/focused witness before RESUME,
+  invalidates them on lifecycle loss including chunk loading, enforces monotonic
+  send/ACK/pre-provider deadlines, and burns an opaque `WeakMap`-backed RAM
+  permit before synchronous callback entry. The main/UI does not request that
+  permit. The generic helper
+  proves callback entry only, not the actual provider invocation; activation
+  requires a pinned concrete adapter with no await/then/import/discovery/storage/
+  network/user-callback gap after the final check, an AST policy test, and
+  real-wallet E2E. Legacy direct transaction and message-signing callbacks are
+  removed, and the wallet-transport policy exports no callable provider API.
+  `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and `ECONOMIC_ACTIONS_ENABLED` remain
+  literal `false`.
+- The signer Chromium suite is fragment/lifecycle hygiene evidence only. It uses
+  a test-only receiver, invokes no provider, and does not cover visited-history
   database deletion, browser restart/crash/session restore, real Chrome/Brave
   wallets, or an economic transaction. There is no local-validator wallet or
   economic browser E2E, signed extension transaction, or indexer-convergence

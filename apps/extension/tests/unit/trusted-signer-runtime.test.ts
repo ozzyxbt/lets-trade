@@ -234,11 +234,16 @@ async function installed(
     authorizePromptStarted:
       input.authorizePromptStarted ??
       (async (authorizationInput) => {
-        await authorizationInput.commitPromptStarted({
+        const providerExpiresAtMs = authorizationInput.request.body.expiresAtMs;
+        const committed = await authorizationInput.commitPromptStarted({
           notBeforeMs: authorizationInput.nowMs,
-          expiresAtMs: authorizationInput.request.body.expiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: authorizationInput.nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: authorizationInput.nowMs,
+          providerExpiresAtMs,
+        };
       }),
     now: input.now ?? (() => 1_000),
     createClaimId: () => CLAIM_ID,
@@ -330,11 +335,16 @@ describe('trusted signer extension runtime', () => {
       storageSession: storage,
       onMessageExternal: event,
       authorizePromptStarted: async (authorizationInput) => {
-        await authorizationInput.commitPromptStarted({
+        const providerExpiresAtMs = authorizationInput.request.body.expiresAtMs;
+        const committed = await authorizationInput.commitPromptStarted({
           notBeforeMs: authorizationInput.nowMs,
-          expiresAtMs: authorizationInput.request.body.expiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: authorizationInput.nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: authorizationInput.nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     expect(runtime).not.toBeNull();
@@ -622,6 +632,7 @@ describe('trusted signer extension runtime', () => {
       protocol: 'desk-trusted-wallet',
       version: 1,
       type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
       capability: CAPABILITY,
       requestId: trustedRequest.body.requestId,
       requestDigestHex: trustedRequest.requestDigestHex,
@@ -665,6 +676,11 @@ describe('trusted signer extension runtime', () => {
       type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
       ok: true,
       revision: 3,
+      receipt: {
+        promptStartedAtMs: 1_000,
+        authorizedAtMs: 1_000,
+        providerExpiresAtMs: 10_000,
+      },
     });
   });
 
@@ -677,6 +693,7 @@ describe('trusted signer extension runtime', () => {
       protocol: 'desk-trusted-wallet',
       version: 1,
       type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
       capability: CAPABILITY,
       requestId: trustedRequest.body.requestId,
       requestDigestHex: trustedRequest.requestDigestHex,
@@ -687,6 +704,11 @@ describe('trusted signer extension runtime', () => {
       type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
       ok: true,
       revision: 3,
+      receipt: {
+        promptStartedAtMs: 1_000,
+        authorizedAtMs: 1_000,
+        providerExpiresAtMs: 10_000,
+      },
     });
     expect(
       TrustedSignerCapabilityRecordSchema.parse(
@@ -711,11 +733,16 @@ describe('trusted signer extension runtime', () => {
         const { commitPromptStarted, ...authorization } = input;
         authorizations.push(authorization);
         if (!allow) throw new Error('outer workflow changed');
-        await commitPromptStarted({
+        const providerExpiresAtMs = input.request.body.expiresAtMs;
+        const committed = await commitPromptStarted({
           notBeforeMs: input.nowMs,
-          expiresAtMs: input.request.body.expiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: input.nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: input.nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     const trustedRequest = await issue(runtime, signMessageRequest());
@@ -725,11 +752,23 @@ describe('trusted signer extension runtime', () => {
       protocol: 'desk-trusted-wallet',
       version: 1,
       type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
       capability: CAPABILITY,
       requestId: trustedRequest.body.requestId,
       requestDigestHex: trustedRequest.requestDigestHex,
       claimId: claimed.claimId,
     };
+
+    const missingRevision: Partial<typeof prompt> = { ...prompt };
+    delete missingRevision.expectedRevision;
+    for (const invalidPrompt of [{ ...prompt, expectedRevision: 1 }, missingRevision]) {
+      await expect(dispatch(event, invalidPrompt)).resolves.toMatchObject({
+        type: 'TRUSTED_SIGNER_ERROR',
+        ok: false,
+        code: 'INVALID_MESSAGE',
+      });
+    }
+    expect(authorizations).toHaveLength(0);
 
     for (const [hostilePrompt, code] of [
       [{ ...prompt, claimId: 'D'.repeat(43) }, 'TRANSITION_REJECTED'],
@@ -787,11 +826,16 @@ describe('trusted signer extension runtime', () => {
         // Model a successful irreversible claim/final browser check at 1_010,
         // followed by a wall-clock rollback that remains above input.nowMs.
         nowMs = 1_005;
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = input.request.body.expiresAtMs;
+        const committed = await input.commitPromptStarted({
           notBeforeMs: 1_010,
-          expiresAtMs: input.request.body.expiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: 1_010 };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: 1_010,
+          providerExpiresAtMs,
+        };
       },
     });
     const trustedRequest = await issue(runtime, signMessageRequest());
@@ -803,6 +847,7 @@ describe('trusted signer extension runtime', () => {
         protocol: 'desk-trusted-wallet',
         version: 1,
         type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+        expectedRevision: 2,
         capability: CAPABILITY,
         requestId: trustedRequest.body.requestId,
         requestDigestHex: trustedRequest.requestDigestHex,
@@ -855,6 +900,7 @@ describe('trusted signer extension runtime', () => {
       protocol: 'desk-trusted-wallet',
       version: 1,
       type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
       capability: CAPABILITY,
       requestId: trustedRequest.body.requestId,
       requestDigestHex: trustedRequest.requestDigestHex,
@@ -894,7 +940,11 @@ describe('trusted signer extension runtime', () => {
       requestDigestHex: trustedRequest.requestDigestHex,
       claimId: claimed.claimId,
     };
-    await dispatch(first.event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    await dispatch(first.event, {
+      ...common,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
+    });
     uninstallTrustedSignerRuntime(first.runtime, first.event);
 
     now = 2_000;
@@ -1021,7 +1071,11 @@ describe('trusted signer extension runtime', () => {
       requestDigestHex: trustedRequest.requestDigestHex,
       claimId: claimed.claimId,
     };
-    await dispatch(event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    await dispatch(event, {
+      ...common,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
+    });
     storage.failNextSet = true;
 
     await expect(
@@ -1096,7 +1150,11 @@ describe('trusted signer extension runtime', () => {
       requestDigestHex: trustedRequest.requestDigestHex,
       claimId: claimed.claimId,
     };
-    await dispatch(event, { ...common, type: 'TRUSTED_SIGNER_PROMPT_STARTED' });
+    await dispatch(event, {
+      ...common,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+      expectedRevision: 2,
+    });
     now = 2_000;
     const responses = await Promise.all([
       dispatch(event, {

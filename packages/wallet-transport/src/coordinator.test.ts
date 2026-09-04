@@ -97,8 +97,30 @@ function promptStartAuthorization(
   };
 }
 
-function promptStartAcknowledgement(acknowledgementNotBeforeMs: number) {
-  return { acknowledgementNotBeforeMs };
+function promptAuthorizationReceipt(
+  promptStartedAtMs: number,
+  authorizedAtMs: number,
+  providerExpiresAtMs = nowMs + 60_000,
+) {
+  return { promptStartedAtMs, authorizedAtMs, providerExpiresAtMs };
+}
+
+function defaultPromptStartOptions(): TrustedSignerCapabilityCoordinatorOptions {
+  return {
+    now: () => nowMs + 3,
+    authorizePromptStart: async ({ current, commitPromptStarted }) => {
+      const authorization = promptStartAuthorization({
+        notBeforeMs: nowMs + 3,
+        expiresAtMs: current.request.body.expiresAtMs,
+      });
+      const committed = await commitPromptStarted(authorization);
+      return promptAuthorizationReceipt(
+        committed.promptStartedAtMs,
+        nowMs + 3,
+        authorization.expiresAtMs,
+      );
+    },
+  };
 }
 
 async function request(requestCapability = capability) {
@@ -223,6 +245,32 @@ async function persistCompleted(
 }
 
 describe('trusted signer serialized coordinator', () => {
+  it('fails closed without a provider-time prompt authorizer', async () => {
+    const persistence = new YieldingMemoryPersistence();
+    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const issued = await coordinator.issue({
+      request: await request(),
+      expectedSignerTabId: signerDocument.tabId,
+      nowMs,
+      signerOrigin: signerDocument.origin,
+      extensionId,
+    });
+    await persistClaimed(coordinator);
+
+    await expect(
+      coordinator.markPromptStarted({
+        capability,
+        claimId,
+        requestId: issued.request.body.requestId,
+        requestDigestHex: issued.request.requestDigestHex,
+        signerDocument,
+        nowMs: nowMs + 3,
+      }),
+    ).rejects.toThrow(/requires provider-time authorization/u);
+    expect(persistence.records.get(capability)).toMatchObject({ phase: 'claimed', revision: 2 });
+    expect(persistence.writes).toBe(3);
+  });
+
   it('authorizes one prompt start between a serialized snapshot and durable transition', async () => {
     const persistence = new YieldingMemoryPersistence();
     let authorizationCalls = 0;
@@ -248,8 +296,13 @@ describe('trusted signer serialized coordinator', () => {
         nextPhaseDuringAuthorization = next.phase;
         signalAuthorizationEntered();
         await authorizationRelease;
-        await commitPromptStarted(promptStartAuthorization());
-        return promptStartAcknowledgement(nowMs + 10);
+        const authorization = promptStartAuthorization();
+        const committed = await commitPromptStarted(authorization);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 10,
+          authorization.expiresAtMs,
+        );
       },
     };
     const coordinator = new TrustedSignerCapabilityCoordinator(
@@ -312,7 +365,7 @@ describe('trusted signer serialized coordinator', () => {
       now: () => nowMs + 10,
       authorizePromptStart: async ({ commitPromptStarted }) => {
         lateCommit = commitPromptStarted;
-        return promptStartAcknowledgement(nowMs + 10);
+        return promptAuthorizationReceipt(nowMs + 10, nowMs + 10);
       },
     });
     const issued = await coordinator.issue({
@@ -363,7 +416,7 @@ describe('trusted signer serialized coordinator', () => {
           () => 'unexpected success',
           (error: unknown) => (error instanceof Error ? error.message : String(error)),
         );
-        return promptStartAcknowledgement(nowMs + 10);
+        return promptAuthorizationReceipt(nowMs + 10, nowMs + 10);
       },
     });
     const issued = await coordinator.issue({
@@ -399,7 +452,9 @@ describe('trusted signer serialized coordinator', () => {
     await expect(duplicateResult).resolves.toMatch(/single-use/u);
 
     releaseCommitWrite();
-    await expect(prompt).resolves.toMatchObject({ phase: 'prompt_started', revision: 3 });
+    await expect(prompt).resolves.toMatchObject({
+      record: { phase: 'prompt_started', revision: 3 },
+    });
   });
 
   it('settles a started commit before returning the authorizer error', async () => {
@@ -500,8 +555,13 @@ describe('trusted signer serialized coordinator', () => {
       now: () => nowMs + 2,
       authorizePromptStart: ({ commitPromptStarted }) =>
         withWorkflowLock(async () => {
-          await commitPromptStarted(promptStartAuthorization());
-          return promptStartAcknowledgement(nowMs + 2);
+          const authorization = promptStartAuthorization();
+          const committed = await commitPromptStarted(authorization);
+          return promptAuthorizationReceipt(
+            committed.promptStartedAtMs,
+            nowMs + 2,
+            authorization.expiresAtMs,
+          );
         }),
     });
     const issued = await coordinator.issue({
@@ -548,7 +608,9 @@ describe('trusted signer serialized coordinator', () => {
     expect(competingWorkflowEntered).toBe(false);
 
     releaseCommitWrite();
-    await expect(prompt).resolves.toMatchObject({ phase: 'prompt_started', revision: 3 });
+    await expect(prompt).resolves.toMatchObject({
+      record: { phase: 'prompt_started', revision: 3 },
+    });
     await expect(competingWorkflow).resolves.toBeUndefined();
     expect(competingWorkflowEntered).toBe(true);
   });
@@ -573,8 +635,13 @@ describe('trusted signer serialized coordinator', () => {
           await authorizationRelease;
           throw new Error('live provider-time authorization rejected');
         }
-        await commitPromptStarted(promptStartAuthorization());
-        return promptStartAcknowledgement(nowMs + 2);
+        const authorization = promptStartAuthorization();
+        const committed = await commitPromptStarted(authorization);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 2,
+          authorization.expiresAtMs,
+        );
       },
     };
     const coordinator = new TrustedSignerCapabilityCoordinator(
@@ -623,8 +690,7 @@ describe('trusted signer serialized coordinator', () => {
     expect(persistence.writes).toBe(3);
 
     await expect(coordinator.markPromptStarted(promptInput)).resolves.toMatchObject({
-      phase: 'prompt_started',
-      revision: 3,
+      record: { phase: 'prompt_started', revision: 3 },
     });
     expect(authorizationCalls).toBe(2);
     expect(persistence.writes).toBe(4);
@@ -637,8 +703,13 @@ describe('trusted signer serialized coordinator', () => {
       now: () => freshNowMs,
       authorizePromptStart: async ({ current, commitPromptStarted }) => {
         freshNowMs = current.request.body.expiresAtMs;
-        await commitPromptStarted(promptStartAuthorization());
-        return promptStartAcknowledgement(freshNowMs);
+        const authorization = promptStartAuthorization();
+        const committed = await commitPromptStarted(authorization);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          freshNowMs,
+          authorization.expiresAtMs,
+        );
       },
     });
     const issued = await coordinator.issue({
@@ -671,10 +742,16 @@ describe('trusted signer serialized coordinator', () => {
       // authorizer's final fresh observation after all irreversible checks.
       now: () => nowMs + 5,
       authorizePromptStart: async ({ commitPromptStarted }) => {
-        await commitPromptStarted(
-          promptStartAuthorization({ notBeforeMs: nowMs + 10, expiresAtMs: nowMs + 30_000 }),
+        const authorization = promptStartAuthorization({
+          notBeforeMs: nowMs + 10,
+          expiresAtMs: nowMs + 30_000,
+        });
+        const committed = await commitPromptStarted(authorization);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 10,
+          authorization.expiresAtMs,
         );
-        return promptStartAcknowledgement(nowMs + 10);
       },
     });
     const issued = await coordinator.issue({
@@ -716,7 +793,7 @@ describe('trusted signer serialized coordinator', () => {
         now: () => nowMs + 10,
         authorizePromptStart: async ({ commitPromptStarted }) => {
           await commitPromptStarted(bounds as never);
-          return promptStartAcknowledgement(nowMs + 10);
+          return promptAuthorizationReceipt(nowMs + 10, nowMs + 10);
         },
       });
       const issued = await coordinator.issue({
@@ -742,18 +819,20 @@ describe('trusted signer serialized coordinator', () => {
     }
   });
 
-  it('rejects void, malformed, or stale acknowledgement proofs after retaining the burn', async () => {
-    const invalidAcknowledgements: unknown[] = [
+  it('rejects void, malformed, stale, or mismatched receipts after retaining the burn', async () => {
+    const invalidReceipts: unknown[] = [
       undefined,
       null,
       {},
-      { acknowledgementNotBeforeMs: nowMs + 10, extra: true },
-      { acknowledgementNotBeforeMs: nowMs + 10.5 },
-      { acknowledgementNotBeforeMs: -1 },
-      { acknowledgementNotBeforeMs: nowMs + 9 },
+      { ...promptAuthorizationReceipt(nowMs + 10, nowMs + 10, nowMs + 30_000), extra: true },
+      promptAuthorizationReceipt(nowMs + 10.5, nowMs + 11, nowMs + 30_000),
+      promptAuthorizationReceipt(-1, nowMs + 10, nowMs + 30_000),
+      promptAuthorizationReceipt(nowMs + 9, nowMs + 10, nowMs + 30_000),
+      promptAuthorizationReceipt(nowMs + 10, nowMs + 4, nowMs + 30_000),
+      promptAuthorizationReceipt(nowMs + 10, nowMs + 10, nowMs + 30_001),
     ];
 
-    for (const acknowledgement of invalidAcknowledgements) {
+    for (const receipt of invalidReceipts) {
       const persistence = new YieldingMemoryPersistence();
       const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
         now: () => nowMs + 10,
@@ -761,7 +840,7 @@ describe('trusted signer serialized coordinator', () => {
           await commitPromptStarted(
             promptStartAuthorization({ notBeforeMs: nowMs + 5, expiresAtMs: nowMs + 30_000 }),
           );
-          return acknowledgement as never;
+          return receipt as never;
         },
       });
       const issued = await coordinator.issue({
@@ -782,7 +861,7 @@ describe('trusted signer serialized coordinator', () => {
           signerDocument,
           nowMs: nowMs + 2,
         }),
-      ).rejects.toThrow(/acknowledgement proof is invalid/u);
+      ).rejects.toThrow(/authorization receipt is invalid/u);
       expect(persistence.records.get(capability)).toMatchObject({
         phase: 'prompt_started',
         revision: 3,
@@ -807,13 +886,16 @@ describe('trusted signer serialized coordinator', () => {
       const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
         now: () => freshNowMs,
         authorizePromptStart: async ({ commitPromptStarted }) => {
-          await commitPromptStarted(
-            promptStartAuthorization({
-              notBeforeMs: nowMs + 5,
-              expiresAtMs: authorizationExpiresAtMs,
-            }),
+          const authorization = promptStartAuthorization({
+            notBeforeMs: nowMs + 5,
+            expiresAtMs: authorizationExpiresAtMs,
+          });
+          const committed = await commitPromptStarted(authorization);
+          return promptAuthorizationReceipt(
+            committed.promptStartedAtMs,
+            nowMs + 10,
+            authorization.expiresAtMs,
           );
-          return promptStartAcknowledgement(nowMs + 10);
         },
       });
       const issued = await coordinator.issue({
@@ -856,16 +938,19 @@ describe('trusted signer serialized coordinator', () => {
       const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
         now: () => freshNowMs,
         authorizePromptStart: async ({ commitPromptStarted }) => {
-          await commitPromptStarted(
-            promptStartAuthorization({
-              notBeforeMs: nowMs + 5,
-              expiresAtMs: authorizationExpiresAtMs,
-            }),
-          );
+          const authorization = promptStartAuthorization({
+            notBeforeMs: nowMs + 5,
+            expiresAtMs: authorizationExpiresAtMs,
+          });
+          const committed = await commitPromptStarted(authorization);
           // This models additional awaited work while the outer workflow lock
           // remains held after the durable capability burn.
           freshNowMs = afterAuthorizerNowMs;
-          return promptStartAcknowledgement(nowMs + 10);
+          return promptAuthorizationReceipt(
+            committed.promptStartedAtMs,
+            nowMs + 10,
+            authorization.expiresAtMs,
+          );
         },
       });
       const issued = await coordinator.issue({
@@ -902,13 +987,19 @@ describe('trusted signer serialized coordinator', () => {
     const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
       now: () => freshNowMs,
       authorizePromptStart: async ({ commitPromptStarted }) => {
-        await commitPromptStarted(
-          promptStartAuthorization({ notBeforeMs: nowMs + 100, expiresAtMs: nowMs + 30_000 }),
-        );
+        const authorization = promptStartAuthorization({
+          notBeforeMs: nowMs + 100,
+          expiresAtMs: nowMs + 30_000,
+        });
+        const committed = await commitPromptStarted(authorization);
         // First proof: +100; capability commit: +101; final outer proof:
         // +110. The coordinator then observes a rollback to +105.
         freshNowMs = nowMs + 105;
-        return promptStartAcknowledgement(nowMs + 110);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 110,
+          authorization.expiresAtMs,
+        );
       },
     });
     const issued = await coordinator.issue({
@@ -947,13 +1038,19 @@ describe('trusted signer serialized coordinator', () => {
     const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
       now: () => freshNowMs,
       authorizePromptStart: async ({ commitPromptStarted }) => {
-        await commitPromptStarted(
-          promptStartAuthorization({ notBeforeMs: nowMs + 100, expiresAtMs: nowMs + 30_000 }),
-        );
+        const authorization = promptStartAuthorization({
+          notBeforeMs: nowMs + 100,
+          expiresAtMs: nowMs + 30_000,
+        });
+        const committed = await commitPromptStarted(authorization);
         // The write's successful post-persistence observation was +110, so
         // neither a +105 second proof nor the +106 ACK clock may move backward.
         freshNowMs = nowMs + 106;
-        return promptStartAcknowledgement(nowMs + 105);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 105,
+          authorization.expiresAtMs,
+        );
       },
     });
     const issued = await coordinator.issue({
@@ -974,7 +1071,7 @@ describe('trusted signer serialized coordinator', () => {
         signerDocument,
         nowMs: nowMs + 100,
       }),
-    ).rejects.toThrow(/acknowledgement proof is invalid/u);
+    ).rejects.toThrow(/authorization receipt is invalid/u);
     expect(persistence.records.get(capability)).toMatchObject({
       phase: 'prompt_started',
       revision: 3,
@@ -992,11 +1089,17 @@ describe('trusted signer serialized coordinator', () => {
     const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
       now: () => freshNowMs,
       authorizePromptStart: async ({ commitPromptStarted }) => {
-        await commitPromptStarted(
-          promptStartAuthorization({ notBeforeMs: nowMs + 100, expiresAtMs: nowMs + 30_000 }),
-        );
+        const authorization = promptStartAuthorization({
+          notBeforeMs: nowMs + 100,
+          expiresAtMs: nowMs + 30_000,
+        });
+        const committed = await commitPromptStarted(authorization);
         freshNowMs = nowMs + 112;
-        return promptStartAcknowledgement(nowMs + 111);
+        return promptAuthorizationReceipt(
+          committed.promptStartedAtMs,
+          nowMs + 111,
+          authorization.expiresAtMs,
+        );
       },
     });
     const issued = await coordinator.issue({
@@ -1018,9 +1121,16 @@ describe('trusted signer serialized coordinator', () => {
         nowMs: nowMs + 100,
       }),
     ).resolves.toMatchObject({
-      phase: 'prompt_started',
-      revision: 3,
-      promptStartedAtMs: nowMs + 101,
+      record: {
+        phase: 'prompt_started',
+        revision: 3,
+        promptStartedAtMs: nowMs + 101,
+      },
+      receipt: {
+        promptStartedAtMs: nowMs + 101,
+        authorizedAtMs: nowMs + 111,
+        providerExpiresAtMs: nowMs + 30_000,
+      },
     });
     expect(persistence.writes).toBe(4);
   });
@@ -1040,12 +1150,18 @@ describe('trusted signer serialized coordinator', () => {
       const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding, {
         now: () => nowMs + 10,
         authorizePromptStart: async ({ commitPromptStarted }) => {
-          await commitPromptStarted(
-            promptStartAuthorization({ notBeforeMs: nowMs + 5, expiresAtMs: nowMs + 30_000 }),
-          );
+          const authorization = promptStartAuthorization({
+            notBeforeMs: nowMs + 5,
+            expiresAtMs: nowMs + 30_000,
+          });
+          const committed = await commitPromptStarted(authorization);
           signalCommitFinished();
           await authorizerRelease;
-          return promptStartAcknowledgement(nowMs + 10);
+          return promptAuthorizationReceipt(
+            committed.promptStartedAtMs,
+            nowMs + 10,
+            authorization.expiresAtMs,
+          );
         },
       });
       const issued = await coordinator.issue({
@@ -1102,8 +1218,7 @@ describe('trusted signer serialized coordinator', () => {
 
       releaseAuthorizer();
       await expect(promptStart).resolves.toMatchObject({
-        phase: 'prompt_started',
-        revision: 3,
+        record: { phase: 'prompt_started', revision: 3 },
       });
       expect(terminalOutcome.status).toBe('rejected');
       expect(terminalOutcome.error).toBeInstanceOf(Error);
@@ -1120,10 +1235,16 @@ describe('trusted signer serialized coordinator', () => {
 
   it('persists only one of two concurrent claims and prompt starts', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const options = defaultPromptStartOptions();
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
     const duplicateCoordinator = new TrustedSignerCapabilityCoordinator(
       persistence,
       coordinatorBinding,
+      options,
     );
     const issued = await coordinator.issue({
       request: await request(),
@@ -1186,7 +1307,11 @@ describe('trusted signer serialized coordinator', () => {
 
   it('acks an identical completion idempotently without another write', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      defaultPromptStartOptions(),
+    );
     const issued = await coordinator.issue({
       request: await request(),
       expectedSignerTabId: signerDocument.tabId,
@@ -1234,7 +1359,11 @@ describe('trusted signer serialized coordinator', () => {
 
   it('never acknowledges failed persistence and permits an exact retry after restart', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      defaultPromptStartOptions(),
+    );
     const requestValue = await request();
 
     persistence.failNextWrite = true;
@@ -1421,10 +1550,16 @@ describe('trusted signer serialized coordinator', () => {
 
   it('removes only one exact downstream handoff under an acknowledgement race', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const options = defaultPromptStartOptions();
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      options,
+    );
     const duplicateCoordinator = new TrustedSignerCapabilityCoordinator(
       persistence,
       coordinatorBinding,
+      options,
     );
     const { completed, result } = await persistCompleted(coordinator);
     const handoff = {
@@ -1458,7 +1593,11 @@ describe('trusted signer serialized coordinator', () => {
 
   it('safely inspects and purges malformed keys, tampered records, and inclusive expiry', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      defaultPromptStartOptions(),
+    );
     const promptedCapability = 'C'.repeat(43);
     const completedCapability = 'D'.repeat(43);
     const malformedCapability = 'E'.repeat(43);
@@ -1517,7 +1656,11 @@ describe('trusted signer serialized coordinator', () => {
 
   it('rejects and purges canonical-integrity or configured-binding tampering on every read', async () => {
     const persistence = new YieldingMemoryPersistence();
-    const coordinator = new TrustedSignerCapabilityCoordinator(persistence, coordinatorBinding);
+    const coordinator = new TrustedSignerCapabilityCoordinator(
+      persistence,
+      coordinatorBinding,
+      defaultPromptStartOptions(),
+    );
     const messageCapability = 'I'.repeat(43);
     const digestCapability = 'J'.repeat(43);
     const transactionCapability = 'K'.repeat(43);

@@ -8,7 +8,22 @@ import {
   type TrustedSignerRequest,
 } from '@desk/wallet-transport';
 
-export type ExternalMessageSender = (extensionId: string, message: unknown) => Promise<unknown>;
+import {
+  captureTrustedSignerDocumentWitness,
+  createTrustedSignerProviderPromptRequester,
+  type TrustedSignerBootstrapDocumentGuard,
+  type ExternalMessageSender,
+  type TrustedSignerDocumentScope,
+  type TrustedSignerProviderPermit,
+} from './provider-authorization';
+
+export type {
+  ExternalMessageSender,
+  TrustedSignerBootstrapDocumentGuard,
+  TrustedSignerDocumentScope,
+  TrustedSignerProviderCommand,
+  TrustedSignerProviderPermit,
+} from './provider-authorization';
 
 type ChromeRuntimeLastError = Readonly<{ message?: string }>;
 
@@ -31,10 +46,26 @@ export type SafeClaimedRequestMetadata = Readonly<{
   expiresAtMs: number;
 }>;
 
+export type ResumedTrustedSignerRequest = Readonly<{
+  metadata: SafeClaimedRequestMetadata;
+  requestProviderPromptPermit: () => Promise<TrustedSignerProviderPermit>;
+}>;
+
 const EXTERNAL_MESSAGE_TIMEOUT_MS = 10_000;
 
 function unavailable(): Error {
   return new Error('Trusted signer request unavailable');
+}
+
+function exactNow(now: () => number): number {
+  let value: number;
+  try {
+    value = now();
+  } catch {
+    throw unavailable();
+  }
+  if (!Number.isSafeInteger(value) || value < 0) throw unavailable();
+  return value;
 }
 
 function isDevelopmentLoopback(origin: string): boolean {
@@ -95,29 +126,45 @@ export function createChromeExternalMessageSender(
 }
 
 export async function resumeTrustedSignerRequest(input: {
+  bootstrapDocumentGuard: TrustedSignerBootstrapDocumentGuard;
   capturedHash: string;
   signerOrigin: string;
-  nowMs?: number;
+  now?: () => number;
+  documentScope?: TrustedSignerDocumentScope;
   sendExternal?: ExternalMessageSender;
-}): Promise<SafeClaimedRequestMetadata> {
+}): Promise<ResumedTrustedSignerRequest> {
+  // Capture the document identity before parsing or the first external await.
+  // Any lifecycle transition while RESUME is in flight permanently poisons it.
+  const documentWitness = captureTrustedSignerDocumentWitness({
+    bootstrapGuard: input.bootstrapDocumentGuard,
+    signerOrigin: input.signerOrigin,
+    ...(input.documentScope === undefined ? {} : { documentScope: input.documentScope }),
+  });
+  const now = input.now ?? Date.now;
   const resume = parseTrustedSignerResumeFragment(input.capturedHash);
   const sendExternal = input.sendExternal ?? createChromeExternalMessageSender();
-  const rawResponse = await sendExternal(resume.extensionId, {
-    protocol: TRUSTED_SIGNER_PROTOCOL,
-    version: TRUSTED_SIGNER_PROTOCOL_VERSION,
-    type: 'TRUSTED_SIGNER_RESUME',
-    resumeDigestHex: resume.resumeDigestHex,
-  });
+  let rawResponse: unknown;
+  try {
+    rawResponse = await sendExternal(resume.extensionId, {
+      protocol: TRUSTED_SIGNER_PROTOCOL,
+      version: TRUSTED_SIGNER_PROTOCOL_VERSION,
+      type: 'TRUSTED_SIGNER_RESUME',
+      resumeDigestHex: resume.resumeDigestHex,
+    });
+  } catch {
+    throw unavailable();
+  }
 
   const response = TrustedSignerExternalResponseSchema.safeParse(rawResponse);
   if (!response.success || response.data.type !== 'TRUSTED_SIGNER_CLAIMED') {
     throw unavailable();
   }
 
+  const requestValidationAtMs = exactNow(now);
   let request: TrustedSignerRequest;
   try {
     request = await validateTrustedSignerRequest(response.data.request, {
-      nowMs: input.nowMs ?? Date.now(),
+      nowMs: requestValidationAtMs,
       signerOrigin: input.signerOrigin,
       extensionId: resume.extensionId,
       ...(isDevelopmentLoopback(input.signerOrigin) ? { allowDevelopmentLoopback: true } : {}),
@@ -126,15 +173,26 @@ export async function resumeTrustedSignerRequest(input: {
     throw unavailable();
   }
 
+  let resumeDigestHex: string;
+  try {
+    resumeDigestHex = await trustedSignerResumeDigest(request.body.capability);
+  } catch {
+    throw unavailable();
+  }
+  const claimValidatedAtMs = exactNow(now);
   if (
+    response.data.revision !== 2 ||
     response.data.capability !== request.body.capability ||
-    (await trustedSignerResumeDigest(request.body.capability)) !== resume.resumeDigestHex ||
-    request.requestDigestHex !== response.data.request.requestDigestHex
+    resumeDigestHex !== resume.resumeDigestHex ||
+    request.requestDigestHex !== response.data.request.requestDigestHex ||
+    claimValidatedAtMs < requestValidationAtMs ||
+    claimValidatedAtMs < request.body.issuedAtMs ||
+    claimValidatedAtMs >= request.body.expiresAtMs
   ) {
     throw unavailable();
   }
 
-  return Object.freeze({
+  const metadata = Object.freeze({
     operation: request.body.operation,
     reviewAction: request.body.reviewAction,
     chain: request.body.context.chain,
@@ -142,4 +200,16 @@ export async function resumeTrustedSignerRequest(input: {
     targetMint: request.body.context.targetMint,
     expiresAtMs: request.body.expiresAtMs,
   });
+  const requestProviderPromptPermit = createTrustedSignerProviderPromptRequester({
+    capability: response.data.capability,
+    claimId: response.data.claimId,
+    claimValidatedAtMs,
+    claimedRevision: response.data.revision,
+    extensionId: resume.extensionId,
+    request,
+    sendExternal,
+    documentWitness,
+    now,
+  });
+  return Object.freeze({ metadata, requestProviderPromptPermit });
 }

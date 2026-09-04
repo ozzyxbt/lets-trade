@@ -392,6 +392,7 @@ async function trustedSignerHarness(input: {
     protocol: 'desk-trusted-wallet',
     version: 1,
     type: 'TRUSTED_SIGNER_PROMPT_STARTED',
+    expectedRevision: 2,
     capability: CAPABILITY,
     requestId: input.request.body.requestId,
     requestDigestHex: input.request.requestDigestHex,
@@ -564,14 +565,19 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       authorizePromptStarted: async (input) => {
         observedClaimId = input.claimId;
         const useClaim = await claimAuthenticatedWalletPromptUse(sessions, { session, ...input });
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = Math.min(
+          useClaim.record.transcript.sessionExpiresAtMs,
+          input.request.body.expiresAtMs,
+        );
+        const committed = await input.commitPromptStarted({
           notBeforeMs: useClaim.persistedAtMs,
-          expiresAtMs: Math.min(
-            useClaim.record.transcript.sessionExpiresAtMs,
-            input.request.body.expiresAtMs,
-          ),
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -606,6 +612,11 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       ok: true,
       claimId: CLAIM_ID,
       revision: 3,
+      receipt: {
+        promptStartedAtMs: PROMPT_STARTED_AT_MS,
+        authorizedAtMs: PROMPT_STARTED_AT_MS,
+        providerExpiresAtMs: request.body.expiresAtMs,
+      },
     });
     expect(storedCapability(value.storage)).toMatchObject({
       phase: 'prompt_started',
@@ -624,11 +635,16 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
       now: () => nowMs,
       authorizePromptStarted: async (input) => {
         const useClaim = await claimAuthenticatedWalletPromptUse(sessions, { session, ...input });
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = useClaim.record.transcript.sessionExpiresAtMs;
+        const committed = await input.commitPromptStarted({
           notBeforeMs: useClaim.persistedAtMs,
-          expiresAtMs: useClaim.record.transcript.sessionExpiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -674,11 +690,16 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
         // Remains after the inbound timestamp but rolls behind the durable
         // session write's immediately-after-persistence observation.
         transportNowMs = authorization.persistedAtMs - 1;
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = input.request.body.expiresAtMs;
+        const committed = await input.commitPromptStarted({
           notBeforeMs: authorization.persistedAtMs,
-          expiresAtMs: input.request.body.expiresAtMs,
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: authorization.persistedAtMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: authorization.persistedAtMs,
+          providerExpiresAtMs,
+        };
       },
     });
     transportNowMs = PROMPT_STARTED_AT_MS;
@@ -707,14 +728,19 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
           ...input,
         });
         nowMs = request.body.expiresAtMs;
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = Math.min(
+          useClaim.record.transcript.sessionExpiresAtMs,
+          input.request.body.expiresAtMs,
+        );
+        const committed = await input.commitPromptStarted({
           notBeforeMs: useClaim.persistedAtMs,
-          expiresAtMs: Math.min(
-            useClaim.record.transcript.sessionExpiresAtMs,
-            input.request.body.expiresAtMs,
-          ),
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -742,14 +768,19 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
           session,
           ...input,
         });
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = Math.min(
+          useClaim.record.transcript.sessionExpiresAtMs,
+          input.request.body.expiresAtMs,
+        );
+        const committed = await input.commitPromptStarted({
           notBeforeMs: useClaim.persistedAtMs,
-          expiresAtMs: Math.min(
-            useClaim.record.transcript.sessionExpiresAtMs,
-            input.request.body.expiresAtMs,
-          ),
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: nowMs,
+          providerExpiresAtMs,
+        };
       },
     });
     nowMs = PROMPT_STARTED_AT_MS;
@@ -775,14 +806,19 @@ describe('authenticated wallet session PROMPT_STARTED authorization', () => {
           session,
           ...input,
         });
-        await input.commitPromptStarted({
+        const providerExpiresAtMs = Math.min(
+          useClaim.record.transcript.sessionExpiresAtMs,
+          input.request.body.expiresAtMs,
+        );
+        const committed = await input.commitPromptStarted({
           notBeforeMs: useClaim.persistedAtMs,
-          expiresAtMs: Math.min(
-            useClaim.record.transcript.sessionExpiresAtMs,
-            input.request.body.expiresAtMs,
-          ),
+          expiresAtMs: providerExpiresAtMs,
         });
-        return { acknowledgementNotBeforeMs: nowMs };
+        return {
+          promptStartedAtMs: committed.promptStartedAtMs,
+          authorizedAtMs: nowMs,
+          providerExpiresAtMs,
+        };
       },
       now: () => nowMs,
       createClaimId: () => CLAIM_ID,

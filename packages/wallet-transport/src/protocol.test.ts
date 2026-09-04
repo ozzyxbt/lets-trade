@@ -11,6 +11,7 @@ import {
   TRUSTED_SIGNER_PATH,
   TRUSTED_SIGNER_RESUME_PATH,
   TrustedSignerClaimedResponseSchema,
+  TrustedSignerExternalMessageSchema,
   TrustedSignerExternalResponseSchema,
   trustedSignerLaunchUrl,
   trustedSignerResumeDigest,
@@ -238,6 +239,28 @@ describe('trusted signer request binding', () => {
 });
 
 describe('trusted signer external response envelopes', () => {
+  it('requires the claimed revision gate on prompt-start messages', async () => {
+    const request = await createTrustedSignerRequest(await signMessageBody());
+    const promptStarted = {
+      protocol: 'desk-trusted-wallet' as const,
+      version: 1 as const,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED' as const,
+      expectedRevision: 2 as const,
+      capability,
+      claimId: 'B'.repeat(43),
+      requestId: request.body.requestId,
+      requestDigestHex: request.requestDigestHex,
+    };
+
+    expect(TrustedSignerExternalMessageSchema.parse(promptStarted)).toEqual(promptStarted);
+    expect(() =>
+      TrustedSignerExternalMessageSchema.parse({ ...promptStarted, expectedRevision: 1 }),
+    ).toThrow();
+    const missingRevision: Partial<typeof promptStarted> = { ...promptStarted };
+    delete missingRevision.expectedRevision;
+    expect(() => TrustedSignerExternalMessageSchema.parse(missingRevision)).toThrow();
+  });
+
   it('strictly binds a claimed request and transition acknowledgements', async () => {
     const request = await createTrustedSignerRequest(await signMessageBody());
     const claimed = {
@@ -247,11 +270,12 @@ describe('trusted signer external response envelopes', () => {
       ok: true as const,
       capability,
       claimId: 'B'.repeat(43),
-      revision: 1,
+      revision: 2,
       request,
     };
     expect(TrustedSignerClaimedResponseSchema.parse(claimed)).toEqual(claimed);
     expect(TrustedSignerExternalResponseSchema.parse(claimed)).toEqual(claimed);
+    expect(() => TrustedSignerExternalResponseSchema.parse({ ...claimed, revision: 1 })).toThrow();
     expect(() =>
       TrustedSignerExternalResponseSchema.parse({
         ...claimed,
@@ -270,17 +294,43 @@ describe('trusted signer external response envelopes', () => {
       claimId: claimed.claimId,
       requestId: request.body.requestId,
       requestDigestHex: request.requestDigestHex,
-      revision: 2,
+      revision: 4,
     };
-    for (const type of [
-      'TRUSTED_SIGNER_PROMPT_STARTED_ACK',
-      'TRUSTED_SIGNER_COMPLETE_ACK',
-      'TRUSTED_SIGNER_CANCEL_ACK',
-    ] as const) {
+    const promptStartedAck = {
+      ...correlation,
+      type: 'TRUSTED_SIGNER_PROMPT_STARTED_ACK' as const,
+      revision: 3 as const,
+      receipt: {
+        promptStartedAtMs: request.body.issuedAtMs + 1,
+        authorizedAtMs: request.body.issuedAtMs + 2,
+        providerExpiresAtMs: request.body.expiresAtMs,
+      },
+    };
+    expect(TrustedSignerExternalResponseSchema.parse(promptStartedAck)).toEqual(promptStartedAck);
+    expect(() =>
+      TrustedSignerExternalResponseSchema.parse({ ...promptStartedAck, revision: 2 }),
+    ).toThrow();
+    for (const type of ['TRUSTED_SIGNER_COMPLETE_ACK', 'TRUSTED_SIGNER_CANCEL_ACK'] as const) {
       expect(TrustedSignerExternalResponseSchema.parse({ ...correlation, type })).toEqual({
         ...correlation,
         type,
       });
+    }
+
+    for (const receipt of [
+      {
+        ...promptStartedAck.receipt,
+        promptStartedAtMs: promptStartedAck.receipt.authorizedAtMs + 1,
+      },
+      {
+        ...promptStartedAck.receipt,
+        providerExpiresAtMs: promptStartedAck.receipt.authorizedAtMs,
+      },
+      { ...promptStartedAck.receipt, extra: true },
+    ]) {
+      expect(() =>
+        TrustedSignerExternalResponseSchema.parse({ ...promptStartedAck, receipt }),
+      ).toThrow();
     }
   });
 

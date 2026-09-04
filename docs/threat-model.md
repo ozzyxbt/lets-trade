@@ -2,7 +2,7 @@
 
 Status: **Provisional; partial native-local candidate evidence, economic activation blocked**
 
-Last reviewed: 2026-09-02
+Last reviewed: 2026-09-04
 
 ## Source and assurance notice
 
@@ -77,13 +77,15 @@ Untrusted marketplace page / DOM / page JS
 Reviewed transaction/message workflows <-> dormant handoff controller
               | session-only capability/claim; nonsecret outer correlation
 Configured-build-only inert Desk signer router <-> exact-origin session protocol state
-              | pending -> fragment_redeemed -> claimed; one-shot and session-only
+              | v1: pending -> fragment_redeemed -> claimed revision 2
 
 Undeployed two-document Desk signer scaffold
               | A: secret, import-free/provider-free -> durable SECRET_HELLO ACK
               | full-document replace
               | B: derived one-time resume bearer -> synchronous scrub -> one RESUME
-              | [no provider, live wallet session, send, or activation]
+              | same-document witness -> one PROMPT_STARTED expected revision 2
+              | revision-3 ACK + strict receipt -> RAM-only one-use permit
+              | [UI does not request permit; no provider/session/send/activation]
 
 Dormant proof-of-control session-state core [configured background only]
               | canonical address/page/document proof; session-only <= 15 min
@@ -288,12 +290,32 @@ capped by session expiry, and the durable burn's post-write time must precede
 monotonic browser,
 capability-persistence, and ACK clocks. New reviewed-message state is first
 persisted with its prompt claim rather than as an empty deterministic-ID record.
+
+The signer now implements the matching local gate without changing the `v1`
+protocol path or wire version. This undeployed schema is replaced in lockstep,
+not offered as mixed-peer backward compatibility. It accepts only a revision-2
+`CLAIMED` response, sends one `PROMPT_STARTED` with `expectedRevision: 2`, and
+validates the exact correlated revision-3 ACK plus
+`promptStartedAtMs <= authorizedAtMs < providerExpiresAtMs`. The import-free
+bootstrap installs lifecycle guards before dynamic import and passes a frozen
+exact-`Document` guard to the client. An identity-only witness bound before the
+asynchronous RESUME must remain the same clean, top-level, opener-free, visible,
+focused document at prompt dispatch, ACK receipt, and immediate pre-provider
+entry. Lifecycle loss permanently invalidates it, including during application
+chunk loading, and local timestamps must remain monotonic and before both
+deadlines. The prompt attempt is latched before dispatch; an accepted ACK creates
+an opaque RAM-only `WeakMap` permit that is burned before final checks and
+synchronous callback entry. The main/UI never requests that permit.
+
+The generic synchronous helper guarantees callback entry, not that the callback
+actually invokes the intended provider method before doing other work. Before
+activation it must be replaced by, or bound to, a pinned concrete adapter with
+no `await`, `.then`, import, discovery, storage, network, or user callback between
+the final check and provider call, enforced by an AST test and real-wallet E2E.
 There is still no live wallet-confirmation creation path, provider-established
-wallet session, deployed signer origin/provider, or real-wallet E2E. The future
-signer must independently validate the exact ACK, clean current document, and
-deadline immediately on receipt and before invoking its provider.
-Both immutable activation flags must remain literal `false` until those
-remaining controls exist and pass a fresh review.
+wallet session, deployed signer origin, provider/SDK, signing, or real-wallet
+E2E. `TRUSTED_WALLET_TRANSPORT_AVAILABLE` and `ECONOMIC_ACTIONS_ENABLED` must
+remain literal `false` until those controls exist and pass a fresh review.
 
 ### Chain projection
 
@@ -396,12 +418,18 @@ Native-local P0 candidate (narrow harness scope only):
       Reviewed workflows expose only configured trusted-signer launch/recovery
       and explicit no-prompt abandonment, while the wallet-transport policy
       exposes no callable provider operation.
+- [x] The dormant signer-side gate accepts only the exact revision-2 claim and
+      correlated revision-3 prompt ACK receipt, preserves a pre-RESUME clean
+      same-document/lifecycle witness and monotonic deadlines, latches one
+      prompt attempt, and burns its opaque RAM-only permit before synchronous
+      callback entry. The main/UI does not request it and no provider is present.
 - [ ] The deployed signer origin, live provider-established wallet session,
       trusted confirmation/creation UI, raw-sign adapter, visited-history/
       browser-restart/crash/session-restore/BFCache evidence, and real Chrome/
-      Brave wallet E2E pass a fresh security review. The signer-side ACK receipt
-      and immediate pre-provider correlation/document/deadline gates are part of
-      that required implementation.
+      Brave wallet E2E pass a fresh security review. The generic callback helper
+      must first be replaced by, or bound to, a pinned concrete provider adapter
+      with no asynchronous/import/discovery/storage/network/user-callback gap
+      after the final check, enforced by an AST test and real-wallet E2E.
       Activation is forbidden until this passes.
 
 Before any devnet demo is represented as complete:

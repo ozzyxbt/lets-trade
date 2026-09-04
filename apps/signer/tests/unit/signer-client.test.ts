@@ -10,6 +10,8 @@ import {
   createChromeExternalMessageSender,
   resumeTrustedSignerRequest,
   type ExternalMessageSender,
+  type TrustedSignerBootstrapDocumentGuard,
+  type TrustedSignerDocumentScope,
 } from '../../src/signer-client';
 
 const SIGNER_ORIGIN = 'https://signer.desk.example';
@@ -23,6 +25,45 @@ const MESSAGE_BASE64 = 'aGVsbG8=';
 const MESSAGE_DIGEST = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
 const NOW_MS = 2_000;
 const RESUME_HASH = `#extension=${EXTENSION_ID}&resume=${RESUME_DIGEST}`;
+
+function documentScope(): TrustedSignerDocumentScope {
+  const document = {
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    addEventListener: () => undefined,
+  };
+  const scope = {
+    document,
+    history: { state: null },
+    location: {
+      hash: '',
+      href: `${SIGNER_ORIGIN}/extension-wallet/v1/resume/`,
+      origin: SIGNER_ORIGIN,
+      pathname: '/extension-wallet/v1/resume/',
+      search: '',
+    },
+    opener: null,
+    self: null,
+    top: null,
+    addEventListener: () => undefined,
+  };
+  Object.assign(scope, { self: scope, top: scope });
+  return scope;
+}
+
+function documentContext(): Readonly<{
+  bootstrapDocumentGuard: TrustedSignerBootstrapDocumentGuard;
+  documentScope: TrustedSignerDocumentScope;
+}> {
+  const scope = documentScope();
+  return {
+    bootstrapDocumentGuard: Object.freeze({
+      documentIdentity: scope.document,
+      isInvalidated: () => false,
+    }),
+    documentScope: scope,
+  };
+}
 
 async function request(): Promise<TrustedSignerRequest> {
   return createTrustedSignerRequest({
@@ -59,7 +100,7 @@ async function claimedResponse(overrides: Record<string, unknown> = {}): Promise
     ok: true,
     capability: CAPABILITY,
     claimId: CLAIM_ID,
-    revision: 1,
+    revision: 2,
     request: await request(),
     ...overrides,
   };
@@ -73,10 +114,11 @@ describe('inert trusted signer client', () => {
       return claimedResponse();
     };
 
-    const metadata = await resumeTrustedSignerRequest({
+    const resumed = await resumeTrustedSignerRequest({
       capturedHash: RESUME_HASH,
       signerOrigin: SIGNER_ORIGIN,
-      nowMs: NOW_MS,
+      now: () => NOW_MS,
+      ...documentContext(),
       sendExternal,
     });
 
@@ -91,7 +133,7 @@ describe('inert trusted signer client', () => {
         },
       },
     ]);
-    expect(metadata).toEqual({
+    expect(resumed.metadata).toEqual({
       operation: 'signMessage',
       reviewAction: 'offer',
       chain: 'solana:localnet',
@@ -99,7 +141,8 @@ describe('inert trusted signer client', () => {
       targetMint: ADDRESS,
       expiresAtMs: 10_000,
     });
-    const exposed = JSON.stringify(metadata);
+    expect(resumed.requestProviderPromptPermit).toEqual(expect.any(Function));
+    const exposed = JSON.stringify(resumed);
     for (const forbidden of [CAPABILITY, CLAIM_ID, EXTENSION_ID, REQUEST_ID, MESSAGE_BASE64]) {
       expect(exposed).not.toContain(forbidden);
     }
@@ -122,7 +165,8 @@ describe('inert trusted signer client', () => {
         resumeTrustedSignerRequest({
           capturedHash,
           signerOrigin: SIGNER_ORIGIN,
-          nowMs: NOW_MS,
+          now: () => NOW_MS,
+          ...documentContext(),
           sendExternal,
         }),
       ).rejects.toThrow();
@@ -149,6 +193,7 @@ describe('inert trusted signer client', () => {
         },
       }),
       await claimedResponse({ capability: 'B'.repeat(43) }),
+      await claimedResponse({ revision: 1 }),
     ];
 
     for (const response of responses) {
@@ -156,7 +201,8 @@ describe('inert trusted signer client', () => {
         resumeTrustedSignerRequest({
           capturedHash: RESUME_HASH,
           signerOrigin: SIGNER_ORIGIN,
-          nowMs: NOW_MS,
+          now: () => NOW_MS,
+          ...documentContext(),
           sendExternal: async () => response,
         }),
       ).rejects.toThrow('Trusted signer request unavailable');
@@ -166,7 +212,8 @@ describe('inert trusted signer client', () => {
       resumeTrustedSignerRequest({
         capturedHash: `#extension=${EXTENSION_ID}&resume=${'c'.repeat(64)}`,
         signerOrigin: SIGNER_ORIGIN,
-        nowMs: NOW_MS,
+        now: () => NOW_MS,
+        ...documentContext(),
         sendExternal: async () => claimedResponse(),
       }),
     ).rejects.toThrow('Trusted signer request unavailable');
@@ -208,6 +255,31 @@ describe('inert trusted signer client', () => {
     await expect(failing(EXTENSION_ID, { type: 'probe' })).rejects.toThrow(
       'Trusted signer request unavailable',
     );
+  });
+
+  it('settles callback-form Chrome messaging only once', async () => {
+    let lastErrorReads = 0;
+    const sender = createChromeExternalMessageSender({
+      chrome: {
+        runtime: {
+          get lastError() {
+            lastErrorReads += 1;
+            return undefined;
+          },
+          sendMessage(
+            _extensionId: string,
+            _message: unknown,
+            callback: (response: unknown) => void,
+          ) {
+            callback({ sequence: 1 });
+            callback({ sequence: 2 });
+          },
+        },
+      },
+    } as never);
+
+    await expect(sender(EXTENSION_ID, { type: 'probe' })).resolves.toEqual({ sequence: 1 });
+    expect(lastErrorReads).toBe(2);
   });
 
   it('consumes lastError even when the callback arrives after its timeout', async () => {

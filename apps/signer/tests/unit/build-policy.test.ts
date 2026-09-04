@@ -45,18 +45,51 @@ describe('signer build and security policy', () => {
       "globalThis.history.replaceState(null, '', TRUSTED_SIGNER_RESUME_PATH)",
     );
     const dynamicImport = bootstrap.indexOf("import('./main')");
+    const pagehideGuard = bootstrap.indexOf(
+      "globalThis.addEventListener('pagehide', invalidateBootstrapDocument)",
+    );
+    const freezeGuard = bootstrap.indexOf(
+      "bootstrapDocumentIdentity.addEventListener('freeze', invalidateBootstrapDocument)",
+    );
     expect(capture).toBeGreaterThan(-1);
     expect(scrub).toBeGreaterThan(capture);
+    expect(pagehideGuard).toBeGreaterThan(-1);
+    expect(freezeGuard).toBeGreaterThan(pagehideGuard);
+    expect(pagehideGuard).toBeLessThan(capture);
     expect(dynamicImport).toBeGreaterThan(scrub);
+    expect(dynamicImport).toBeGreaterThan(freezeGuard);
+    expect(bootstrap.indexOf('bootstrapDocumentGuard,', dynamicImport)).toBeGreaterThan(
+      dynamicImport,
+    );
+
+    const client = await text('src/signer-client.ts');
+    const documentCapture = client.indexOf('captureTrustedSignerDocumentWitness({');
+    const parse = client.indexOf('parseTrustedSignerResumeFragment', documentCapture);
+    const resumeSend = client.indexOf("type: 'TRUSTED_SIGNER_RESUME'", parse);
+    expect(documentCapture).toBeGreaterThan(-1);
+    expect(parse).toBeGreaterThan(documentCapture);
+    expect(resumeSend).toBeGreaterThan(parse);
   });
 
-  it('contains no provider, prompt, persistence, telemetry, or side-channel source', async () => {
+  it('keeps the prompt gate dormant and contains no real provider or side-channel source', async () => {
     const sourceFiles = (await readdir(resolve(signerRoot, 'src'))).filter((name) =>
       /\.(?:ts|css)$/u.test(name),
     );
-    const source = (await Promise.all(sourceFiles.map((name) => text(`src/${name}`)))).join('\n');
+    const sources = await Promise.all(
+      sourceFiles.map(async (name) => ({ name, source: await text(`src/${name}`) })),
+    );
+    const source = sources.map(({ source: contents }) => contents).join('\n');
+    expect(
+      sources
+        .filter(({ source: contents }) =>
+          contents.includes("type: 'TRUSTED_SIGNER_PROMPT_STARTED'"),
+        )
+        .map(({ name }) => name),
+    ).toEqual(['provider-authorization.ts']);
+    const main = await text('src/main.ts');
+    expect(main).not.toContain('requestProviderPromptPermit()');
+    expect(main).not.toContain('invokeWithTrustedSignerProviderPermit');
     for (const forbidden of [
-      'TRUSTED_SIGNER_PROMPT_STARTED',
       'TRUSTED_SIGNER_COMPLETE',
       'TRUSTED_SIGNER_CANCEL',
       "type: 'TRUSTED_SIGNER_HELLO'",
@@ -74,6 +107,38 @@ describe('signer build and security policy', () => {
     ]) {
       expect(source).not.toContain(forbidden);
     }
+  });
+
+  it('burns a permit and enters its callback without an async gap', async () => {
+    const authorization = await text('src/provider-authorization.ts');
+    const start = authorization.indexOf('export function invokeWithTrustedSignerProviderPermit');
+    expect(start).toBeGreaterThan(-1);
+    const implementation = authorization.slice(start);
+    const executable = implementation.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/\/\/.*$/gmu, '');
+    expect(executable).not.toMatch(
+      /\basync\b|\bawait\b|\.then\s*\(|queueMicrotask\s*\(|import\s*\(/u,
+    );
+    const burn = executable.indexOf('PROVIDER_PERMITS.delete(permit)');
+    const documentCheck = executable.indexOf('requireCurrentDocumentWitness', burn);
+    const clockCheck = executable.indexOf('const nowMs = exactNow', documentCheck);
+    const providerEntry = executable.indexOf('return invokeProvider(state.command)', clockCheck);
+    expect(burn).toBeGreaterThan(-1);
+    expect(documentCheck).toBeGreaterThan(burn);
+    expect(clockCheck).toBeGreaterThan(documentCheck);
+    expect(providerEntry).toBeGreaterThan(clockCheck);
+  });
+
+  it('keeps both production activation flags literally disabled', async () => {
+    const extensionRoot = resolve(signerRoot, '../extension');
+    const background = await readFile(resolve(extensionRoot, 'entrypoints/background.ts'), 'utf8');
+    const walletPolicy = await readFile(
+      resolve(extensionRoot, 'src/bridge/wallet-transport-policy.ts'),
+      'utf8',
+    );
+    expect(background).toContain('const ECONOMIC_ACTIONS_ENABLED = false as const;');
+    expect(walletPolicy).toContain(
+      'export const TRUSTED_WALLET_TRANSPORT_AVAILABLE = false as const;',
+    );
   });
 
   it('builds only the exact launch and resume routes without maps or eager preload', async () => {

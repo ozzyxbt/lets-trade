@@ -5,7 +5,9 @@ import {
   trustedSignerResumeDigest,
   TrustedSignerCapabilitySchema,
   TrustedSignerExtensionIdSchema,
+  TrustedSignerPromptAuthorizationReceiptSchema,
   validatePersistedTrustedSignerRequest,
+  type TrustedSignerPromptAuthorizationReceipt,
 } from './protocol.js';
 import {
   cancelTrustedSignerCapability,
@@ -99,17 +101,6 @@ export type TrustedSignerPromptStartAuthorization = z.infer<
   typeof TrustedSignerPromptStartAuthorizationSchema
 >;
 
-/** Latest outer-workflow proof observed after the capability commit. */
-export const TrustedSignerPromptStartAcknowledgementSchema = z
-  .object({
-    acknowledgementNotBeforeMs: NonnegativeSafeIntegerSchema,
-  })
-  .strict();
-
-export type TrustedSignerPromptStartAcknowledgement = z.infer<
-  typeof TrustedSignerPromptStartAcknowledgementSchema
->;
-
 export type TrustedSignerCommitPromptStarted = (
   authorization: TrustedSignerPromptStartAuthorization,
 ) => Promise<TrustedSignerPromptStartedCapabilityRecord>;
@@ -120,7 +111,12 @@ export type TrustedSignerCommitPromptStarted = (
  */
 export type TrustedSignerPromptStartAuthorizer = (
   context: TrustedSignerPromptStartAuthorizationContext,
-) => TrustedSignerPromptStartAcknowledgement | Promise<TrustedSignerPromptStartAcknowledgement>;
+) => TrustedSignerPromptAuthorizationReceipt | Promise<TrustedSignerPromptAuthorizationReceipt>;
+
+export type TrustedSignerPromptStartedResult = Readonly<{
+  record: TrustedSignerPromptStartedCapabilityRecord;
+  receipt: TrustedSignerPromptAuthorizationReceipt;
+}>;
 
 export interface TrustedSignerCapabilityCoordinatorOptions {
   authorizePromptStart?: TrustedSignerPromptStartAuthorizer;
@@ -369,15 +365,10 @@ export class TrustedSignerCapabilityCoordinator {
 
   async markPromptStarted(
     input: TrustedSignerCapabilityPromptStartedInput,
-  ): Promise<TrustedSignerCapabilityRecord> {
+  ): Promise<TrustedSignerPromptStartedResult> {
     const capability = TrustedSignerCapabilitySchema.parse(input.capability);
     if (this.#authorizePromptStart === undefined) {
-      return this.#serialized(capability, async () => {
-        const record = await this.#readRequired(capability);
-        const next = markTrustedSignerPromptStarted({ ...input, record });
-        await this.#persistence.write(capability, next);
-        return next;
-      });
+      throw new Error('Trusted signer prompt start requires provider-time authorization');
     }
     if (ACTIVE_PROMPT_START_ATTEMPTS.has(capability)) {
       throw new Error('Trusted signer prompt start is already being authorized');
@@ -490,9 +481,9 @@ export class TrustedSignerCapabilityCoordinator {
 
       let authorizerFailed = false;
       let authorizerError: unknown;
-      let rawAcknowledgement: unknown;
+      let rawReceipt: unknown;
       try {
-        rawAcknowledgement = await this.#authorizePromptStart({
+        rawReceipt = await this.#authorizePromptStart({
           // Give the authorizer independent parsed copies; neither callback
           // mutation nor its workflow lock can alter the internal CAS snapshot.
           current: authorizationCurrent,
@@ -519,19 +510,20 @@ export class TrustedSignerCapabilityCoordinator {
         }
         throw authorizerError;
       }
-      const parsedAcknowledgement =
-        TrustedSignerPromptStartAcknowledgementSchema.safeParse(rawAcknowledgement);
+      const parsedReceipt = TrustedSignerPromptAuthorizationReceiptSchema.safeParse(rawReceipt);
       const committed = await commitPromise;
       if (commitAuthorization === undefined || commitPersistedAtMs === undefined) {
         throw new Error('Trusted signer prompt authorization commit invariant failed');
       }
       if (
-        !parsedAcknowledgement.success ||
-        parsedAcknowledgement.data.acknowledgementNotBeforeMs < commitAuthorization.notBeforeMs ||
-        parsedAcknowledgement.data.acknowledgementNotBeforeMs < committed.promptStartedAtMs ||
-        parsedAcknowledgement.data.acknowledgementNotBeforeMs < commitPersistedAtMs
+        !parsedReceipt.success ||
+        parsedReceipt.data.promptStartedAtMs !== committed.promptStartedAtMs ||
+        parsedReceipt.data.authorizedAtMs < commitAuthorization.notBeforeMs ||
+        parsedReceipt.data.authorizedAtMs < committed.promptStartedAtMs ||
+        parsedReceipt.data.authorizedAtMs < commitPersistedAtMs ||
+        parsedReceipt.data.providerExpiresAtMs !== commitAuthorization.expiresAtMs
       ) {
-        throw new Error('Trusted signer prompt acknowledgement proof is invalid');
+        throw new Error('Trusted signer prompt authorization receipt is invalid');
       }
       const acknowledgementNowMs = this.#now?.();
       if (
@@ -540,9 +532,9 @@ export class TrustedSignerCapabilityCoordinator {
         acknowledgementNowMs < committed.promptStartedAtMs ||
         acknowledgementNowMs < commitAuthorization.notBeforeMs ||
         acknowledgementNowMs < commitPersistedAtMs ||
-        acknowledgementNowMs < parsedAcknowledgement.data.acknowledgementNotBeforeMs ||
+        acknowledgementNowMs < parsedReceipt.data.authorizedAtMs ||
         acknowledgementNowMs >= committed.request.body.expiresAtMs ||
-        acknowledgementNowMs >= commitAuthorization.expiresAtMs
+        acknowledgementNowMs >= parsedReceipt.data.providerExpiresAtMs
       ) {
         // The authorizer may perform awaited work after committing while its
         // outer lock is still held. Recheck at the actual coordinator return
@@ -550,7 +542,7 @@ export class TrustedSignerCapabilityCoordinator {
         // clock rollback behind an already-successful commit.
         throw new Error('Trusted signer prompt start expired before acknowledgement');
       }
-      return committed;
+      return Object.freeze({ record: committed, receipt: Object.freeze(parsedReceipt.data) });
     } finally {
       ACTIVE_PROMPT_START_ATTEMPTS.delete(capability);
     }

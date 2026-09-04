@@ -21,10 +21,46 @@ The handoff deliberately uses two full documents:
    must not load until the runtime has atomically consumed the resume bearer and
    rejects every replay.
 
-The inert client displays safe metadata in a disabled state. It never sends
-`PROMPT_STARTED`, `COMPLETE`, or `CANCEL`; discovers or invokes a wallet;
-writes authority to application storage or logs; submits a transaction; loads
-analytics or third-party code; or registers a service worker.
+The application entry point displays safe metadata in a disabled state. It does
+not request prompt authority or send `COMPLETE` or `CANCEL`; discover or invoke
+a wallet; write authority to application storage or logs; submit a transaction;
+load analytics or third-party code; or register a service worker.
+
+## Dormant pre-provider gate
+
+The protocol path and wire version remain `/extension-wallet/v1/` and `v1`.
+After the resume bearer is consumed, the signer accepts only a correlated
+`TRUSTED_SIGNER_CLAIMED` response at revision 2. Its dormant prompt requester
+sends exactly one `TRUSTED_SIGNER_PROMPT_STARTED` attempt with
+`expectedRevision: 2` and accepts only the exact correlated revision-3 ACK. The
+ACK carries a strict receipt satisfying
+`promptStartedAtMs <= authorizedAtMs < providerExpiresAtMs`.
+
+Before its dynamic application import, the import-free resume bootstrap installs
+lifecycle guards and passes a frozen exact-`Document` guard into the client. The
+client binds that guard into an identity-only witness before the first
+asynchronous `TRUSTED_SIGNER_RESUME`. The same document must remain top-level,
+opener-free, visible, focused, at the exact origin and clean path, with null
+history state. Blur, hide, freeze, pagehide, or a BFCache restore permanently
+invalidates that document, including while the application chunk is loading.
+Claim validation, prompt dispatch, ACK receipt, and immediate pre-provider checks
+also enforce a monotonic local clock chain and the request/provider deadlines.
+
+A one-shot latch burns the sole prompt attempt before dispatch. A successful
+ACK mints an opaque, RAM-only permit whose authority lives in a module-private
+`WeakMap`; structural copies, serialization, and replay have no authority. The
+permit is irreversibly burned before final document/deadline checks and before
+entering a synchronous callback in the same JavaScript stack. `connect` is not
+admitted by this economic prompt gate.
+
+This helper proves only synchronous callback entry. It does not prove that an
+arbitrary callback immediately invokes the intended wallet method. Before
+activation it must be replaced by, or bound inside, a pinned concrete provider
+adapter with no `await`, `.then`, dynamic import, provider discovery, storage,
+network work, or user callback between the final check and the provider call.
+That adapter needs an AST-level policy test and real-wallet E2E evidence. The
+current main/UI does not call the prompt requester or permit consumer, and the
+repository still contains no wallet provider/SDK or signing implementation.
 
 ## Local checks
 
@@ -71,9 +107,10 @@ add analytics/third-party scripts, add a service worker, or weaken these
 headers.
 
 No production or staging signer origin, hosting provider, stable extension ID,
-wallet provider/SDK, authenticated wallet-account session, or provider-time
-adapter has been selected or deployed. The extension's trusted-transport and
-economic-action flags must remain literal `false`. Activation still requires a
-fresh security review plus hostile-page and real Chrome/Brave wallet evidence,
-including browser restart/session restore, cancellation, slow-prompt, and exact
-post-prompt recovery cases.
+wallet provider/SDK, authenticated wallet-account session, pinned concrete
+provider adapter, or signing deployment has been selected or deployed.
+`TRUSTED_WALLET_TRANSPORT_AVAILABLE` and `ECONOMIC_ACTIONS_ENABLED` must remain
+literal `false`. Activation still requires a fresh security review plus
+hostile-page and real Chrome/Brave wallet evidence, including browser
+restart/session restore, cancellation, slow-prompt, and exact post-prompt
+recovery cases.
