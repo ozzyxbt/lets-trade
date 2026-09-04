@@ -62,7 +62,7 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
 
   expect(extensionWorker.url()).toBe(`chrome-extension://${extensionId}/background.js`);
   expect(diskManifest.manifest_version).toBe(3);
-  expect(diskManifest.minimum_chrome_version).toBe('106');
+  expect(diskManifest.minimum_chrome_version).toBe('116');
   expect(diskManifest.externally_connectable).toBeUndefined();
   expect(diskManifest.background?.service_worker).toBe('background.js');
   expect(diskManifest.permissions).toEqual(
@@ -88,7 +88,7 @@ test('loads the real MV3 output and injects Collector Crypt at document start', 
   });
   expect(runtimeManifest).toMatchObject({
     manifest_version: 3,
-    minimum_chrome_version: '106',
+    minimum_chrome_version: '116',
     background: { service_worker: 'background.js' },
   });
   expect(hasExternalMessageListener).toBe(false);

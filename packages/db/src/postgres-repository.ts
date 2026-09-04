@@ -52,6 +52,10 @@ import {
 } from './repository.js';
 
 type SqlClient = ReturnType<typeof postgres>;
+type ProjectionSql = (
+  strings: TemplateStringsArray,
+  ...values: (string | number | boolean)[]
+) => PromiseLike<unknown>;
 type OfferRow = typeof offers.$inferSelect;
 
 type IndexedEventRow = {
@@ -121,6 +125,9 @@ export class PostgresDeskRepository implements DeskRepository {
       const idempotencyLock = JSON.stringify([idempotency.scope, idempotency.key]);
       await transaction.execute(
         drizzleSql`select pg_advisory_xact_lock(hashtextextended(${idempotencyLock}, 0))`,
+      );
+      await transaction.execute(
+        drizzleSql`select pg_advisory_xact_lock(hashtextextended(${input.maker}, 7))`,
       );
       await transaction.execute(
         drizzleSql`select pg_advisory_xact_lock(hashtextextended(${input.offerHash}, 1))`,
@@ -254,6 +261,27 @@ export class PostgresDeskRepository implements DeskRepository {
             sourceTokenAccount: input.usdc.sourceTokenAccount,
           });
         }
+        // Both writers hold the same locks: an earlier event is visible here, or
+        // a later event sees the committed offer. Dedupe can remain unchanged.
+        const evidence = await transaction.execute<IndexedEventRow>(drizzleSql`
+          select commitment, payload_json from indexed_chain_events
+          where payload_json ->> 'offerHash' = ${input.offerHash} and program_id_verified
+            and kind in ('offer_settled_v1', 'offer_cancelled_v1')
+          order by slot, tx_signature, instruction_index, event_index
+        `);
+        for (const row of evidence) {
+          await this.#applyProjectionSql(
+            (strings, ...values) => transaction.execute(drizzleSql(strings, ...values)),
+            row.payload_json,
+          );
+        }
+        await transaction.execute(drizzleSql`
+          update offers set status = 'cancelled', status_reason = 'maker_min_nonce_advanced',
+            status_slot = maker_states.onchain_slot, status_commitment = 'finalized', updated_at = now()
+          from maker_states
+          where offers.offer_hash = ${input.offerHash} and offers.maker = maker_states.maker
+            and offers.nonce < maker_states.min_nonce and offers.status <> 'settled'
+        `);
       }
 
       await transaction.insert(idempotencyKeys).values({
@@ -1006,7 +1034,27 @@ export class PostgresDeskRepository implements DeskRepository {
   }
 
   public async applyIndexedEvent(event: IndexedChainEvent): Promise<ApplyIndexedEventResult> {
-    return this.#sql.begin((transaction) => this.#applyIndexedEventSql(transaction, event));
+    return this.#sql.begin(async (transaction) => {
+      await this.#lockProjectionTargetsSql(transaction, [event]);
+      return this.#applyIndexedEventSql(transaction, event);
+    });
+  }
+
+  async #lockProjectionTargetsSql(client: SqlClient, events: readonly IndexedChainEvent[]) {
+    // Match createOffer's maker-before-offer order. Lock the entire batch in sorted
+    // order before projecting anything, so overlapping batches cannot deadlock.
+    const makers = new Set<string>();
+    const hashes = new Set<string>();
+    for (const event of events) {
+      if ('maker' in event) makers.add(event.maker);
+      if ('offerHash' in event) hashes.add(event.offerHash);
+    }
+    for (const maker of [...makers].sort()) {
+      await client`select pg_advisory_xact_lock(hashtextextended(${maker}, 7))`;
+    }
+    for (const hash of [...hashes].sort()) {
+      await client`select pg_advisory_xact_lock(hashtextextended(${hash}, 1))`;
+    }
   }
 
   async #applyIndexedEventSql(
@@ -1059,7 +1107,7 @@ export class PostgresDeskRepository implements DeskRepository {
     return existing === undefined ? 'applied' : 'upgraded';
   }
 
-  async #applyProjectionSql(client: SqlClient, event: IndexedChainEvent): Promise<void> {
+  async #applyProjectionSql(client: ProjectionSql, event: IndexedChainEvent): Promise<void> {
     switch (event.kind) {
       case 'offer_settled_v1':
         if (event.commitment === 'finalized' && event.fillReceiptVerified) {
@@ -1159,6 +1207,7 @@ export class PostgresDeskRepository implements DeskRepository {
       throw new Error('A finalized batch may contain only finalized events for its stream');
     }
     return this.#sql.begin(async (transaction) => {
+      await this.#lockProjectionTargetsSql(transaction, events);
       const cursorRows = await transaction<
         { readonly last_finalized_slot: string; readonly last_signature: string | null }[]
       >`

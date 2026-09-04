@@ -85,7 +85,7 @@ docs                 decisions, protocol, operations, and evidence
 - Rust `1.89.0` for host Cargo/IDL work
 - Anchor `0.32.1` with Solana CLI `2.3.0`, or the official
   `solanafoundation/anchor:v0.32.1` image
-- Chrome or Brave for extension work
+- Chrome 116+ or a compatible Brave version for extension work
 
 Exact observed versions and host-local tool notes are in
 [docs/versions.md](docs/versions.md).
@@ -157,7 +157,7 @@ pnpm package:extension:local
 ```
 
 Devnet packaging deliberately refuses a missing, malformed, or scaffold program
-ID and requires HTTPS API/RPC origins. Do not invent those values:
+ID and requires HTTPS API/RPC endpoints. Do not invent those values:
 
 ```bash
 WXT_PUBLIC_API_URL=https://your-api.example \
@@ -165,6 +165,11 @@ WXT_PUBLIC_SOLANA_RPC_HTTP=https://your-devnet-rpc.example \
 WXT_PUBLIC_PROGRAM_ID=your_deployed_program_id \
 pnpm package:extension:devnet
 ```
+
+Endpoint paths (for example an API prefix or RPC project path) are preserved in
+the application. Host permissions and CSP use only their origins. Credentials,
+query parameters, fragments, and wildcard hosts remain forbidden in public
+endpoint configuration.
 
 This packaging gate validates bundle policy; it does not prove that the currently
 absent economic actions or E2E flows work.

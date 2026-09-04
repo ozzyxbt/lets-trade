@@ -46,9 +46,9 @@ export default defineConfig({
       name: process.env.WXT_PUBLIC_PRODUCT_NAME || 'Desk Swap',
       description: 'Atomic Solana swaps for allowlisted vaulted collectibles.',
       version: '0.1.0',
-      // Trusted signer sender binding relies on runtime.MessageSender
-      // documentId/documentLifecycle, available from Chromium 106 onward.
-      minimum_chrome_version: '106',
+      // Toolbar opening uses sidePanel.open (Chrome 116+), which also covers
+      // the older MessageSender documentId/documentLifecycle requirement.
+      minimum_chrome_version: '116',
       permissions: [
         'sidePanel',
         'storage',

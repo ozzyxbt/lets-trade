@@ -1,12 +1,52 @@
 # Release evidence
 
-Snapshot date: 2026-09-04 (Europe/Istanbul).
+Latest snapshot date: 2026-09-05 (Europe/Istanbul).
 
-This file records the local verification checkpoint for the current tree.
-The results and digests below are reproducibility evidence for that exact tree;
-they are not deployment evidence and do not make the project release-ready.
+This file records dated local verification checkpoints. Each result and digest
+applies only to its named checkpoint; none is deployment evidence or makes the
+project release-ready.
 
-## Verified checkpoint
+## Review-correctness checkpoint — 2026-09-05
+
+Scope: prevent stale marketplace RPC results and post-navigation candidate
+messages from restoring context; paginate offers, inbox, owned assets, and
+composer candidates; coordinate offer insertion with indexed evidence; preserve
+packaged API/RPC paths and require Chrome 116+. The workflow UI now consumes the
+shared trusted-transport availability flag. Both activation flags remain false.
+
+- `pnpm check` passed formatting, lint, typecheck, tests, and builds across all
+  14 packages. The normal Vitest run passed 745 tests in 84 files; 22 conditional
+  cases were skipped (21 PostgreSQL and one live-validator API case). The root
+  foundation/endpoint suite passed 11/11. This includes 12 background-context,
+  six pagination, and 13 in-memory event-order regression cases.
+- The separately enabled database suite passed 46/46, including all 21 real
+  PostgreSQL cases and three deliberately interleaved insert/event races. Fresh
+  migrations through `0004_offer_event_lookup` passed. A populated `0003 → 0004`
+  upgrade retained 10,000 historical events, and `EXPLAIN` selected the new
+  offer-hash expression index. The owned disposable database and volume were
+  removed after verification; no existing database was changed.
+- Exact-current source passed five read-only browser tests in Chrome for
+  Testing and five in Brave, including a delayed real RPC response after
+  conflicting page hydration. The signer hygiene suite passed 2/2 separately.
+  These tests do not invoke a wallet or execute an economic transaction.
+- Packaging with `/desk` and `/project-id` endpoint paths passed; inspection
+  confirmed both paths in compiled code while manifest permissions/CSP retained
+  origins only. A final default localnet package passed policy checks with
+  Chrome minimum 116 and the unchanged default permission set.
+- The final seven-entry ZIP is 337,654 bytes, 1,215,134 bytes uncompressed, with
+  deterministic 1980 timestamps and SHA-256
+  `dcaf481d18dcb3c65a0375889ff9b1add96b0478f2132a7a17560eaa141506f5`.
+  The ignored output is `apps/extension/.output/deskextension-0.1.0-chrome.zip`.
+
+Migration `0004` adds an index only: the application fix replays evidence for
+new inserts; it does not backfill any previously misprojected existing offers.
+Such data would require a separate evidence-backed repair. No Rust source,
+dependency, or lockfile changed in this slice. Native-validator/reproducible
+Anchor builds and dependency/secret audits were not rerun locally for this
+checkpoint; exact-head CI remains required. All wallet/deployment blockers in
+the MVP TODO remain open.
+
+## Historical verified checkpoint — 2026-09-04
 
 | Gate                                | Command or scope                                                                    | Recorded result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ----------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

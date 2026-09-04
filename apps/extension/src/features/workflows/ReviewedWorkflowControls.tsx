@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { ReviewedTransactionCommand } from '../../bridge/reviewed-signing';
+import { TRUSTED_WALLET_TRANSPORT_AVAILABLE } from '../../bridge/wallet-transport-policy';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { sendReviewedWorkflowCommand, type ReviewedWorkflowView } from './reviewed-workflow';
 
 type Command = Parameters<typeof sendReviewedWorkflowCommand>[0]['command'];
-const TRUSTED_SIGNER_TRANSPORT_AVAILABLE = false;
 
 function phaseLabel(view: ReviewedWorkflowView): string {
   switch (view.orchestration.phase) {
@@ -126,7 +126,7 @@ export function ReviewedWorkflowControls({
     view?.trustedSignerHandoffPhase === 'consumed_pending_ack' ||
     view?.trustedSignerHandoffPhase === 'cancelled_pending_ack';
   const canUseEconomicWorkflow =
-    economicActionsEnabled && TRUSTED_SIGNER_TRANSPORT_AVAILABLE && view?.documentMatches !== false;
+    economicActionsEnabled && TRUSTED_WALLET_TRANSPORT_AVAILABLE && view?.documentMatches !== false;
   return (
     <div className="space-y-2 rounded-xl border border-white/10 bg-black/15 p-3 text-xs">
       <div className="flex items-center justify-between gap-3">

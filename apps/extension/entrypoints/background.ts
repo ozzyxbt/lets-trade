@@ -100,6 +100,7 @@ type TabState = {
   documentId: string | null;
   expectedOrigin: string;
   routeKey: string;
+  detectionGeneration: number | null;
   context: StoredContext | null;
 };
 
@@ -312,6 +313,7 @@ async function initializeTab(
     documentId,
     expectedOrigin: origin,
     routeKey: routeKey(href),
+    detectionGeneration: 0,
     context: null,
   };
   tabStates.set(tabId, state);
@@ -325,13 +327,25 @@ async function acceptCandidate(
   message: PageAssetCandidateMessage,
 ): Promise<{ ok: boolean; reasonCode?: string }> {
   const state = tabStates.get(tabId);
-  if (!state || state.channelId !== message.channelId || state.routeKey !== message.routeKey) {
+  if (
+    !state ||
+    state.detectionGeneration === null ||
+    state.channelId !== message.channelId ||
+    state.routeKey !== message.routeKey
+  ) {
     return { ok: false, reasonCode: 'STALE_TAB_CONTEXT' };
   }
+  const generation = ++state.detectionGeneration;
+  if (state.context?.mint !== message.candidate.mint) state.context = null;
   const verification = await verifySolanaAccount(
     message.candidate.mint,
     message.candidate.standardHint,
   );
+  // A navigation, unresolved detection, or newer candidate supersedes both
+  // successful and failed RPC responses from this attempt.
+  if (tabStates.get(tabId) !== state || state.detectionGeneration !== generation) {
+    return { ok: false, reasonCode: 'STALE_TAB_CONTEXT' };
+  }
   if (!verification.ok) {
     state.context = null;
     return { ok: false, reasonCode: verification.reasonCode };
@@ -1727,7 +1741,12 @@ export default defineBackground({
         if (message.type === 'PAGE_ASSET_UNRESOLVED') {
           if (typeof sender.tab?.id === 'number') {
             const state = tabStates.get(sender.tab.id);
-            if (state?.channelId === message.channelId) {
+            if (
+              state?.channelId === message.channelId &&
+              state.routeKey === message.routeKey &&
+              state.detectionGeneration !== null
+            ) {
+              ++state.detectionGeneration;
               state.context = null;
             }
           }
@@ -1735,7 +1754,10 @@ export default defineBackground({
         }
         if (message.type === 'GET_ACTIVE_TAB_CONTEXT') {
           const tabId = await activeTabId();
-          if (tabId !== null && !tabStates.has(tabId)) {
+          if (
+            tabId !== null &&
+            (!tabStates.has(tabId) || tabStates.get(tabId)?.detectionGeneration === null)
+          ) {
             void chrome.tabs.sendMessage(tabId, { type: 'DESK_REINITIALIZE_CONTENT' }).catch(() => {
               // Unsupported tabs have no content script; the safe result remains null.
             });
@@ -1903,7 +1925,12 @@ export default defineBackground({
     chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (changeInfo.url || changeInfo.status === 'loading') {
         const state = tabStates.get(tabId);
-        if (state) state.context = null;
+        if (state) {
+          // Reject even messages that arrive after navigation, until the
+          // current content script obtains a fresh channel via CONTENT_INIT.
+          state.detectionGeneration = null;
+          state.context = null;
+        }
       }
     });
     chrome.tabs.onRemoved.addListener((tabId) => {

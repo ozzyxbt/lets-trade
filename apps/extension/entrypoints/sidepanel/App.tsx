@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { SolanaAddressSchema } from '@desk/domain';
 import { useEffect, useMemo, useState } from 'react';
 import { z } from 'zod';
@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { Badge } from '../../src/components/ui/Badge';
 import { Button } from '../../src/components/ui/Button';
 import { Card } from '../../src/components/ui/Card';
+import { PaginationControls } from '../../src/components/ui/PaginationControls';
 import { OfferComposer } from '../../src/features/compose/OfferComposer';
 import { CancelReviewPanel } from '../../src/features/inbox/CancelReviewPanel';
 import { InboxPanel } from '../../src/features/inbox/InboxPanel';
@@ -24,10 +25,10 @@ import {
   formatTokenBaseUnits,
   getOffer,
   getProtocolConfig,
-  listOpenOffers,
   type InboxItem,
   type OfferListItem,
 } from '../../src/lib/api';
+import { openOffersQueryOptions, uniquePageItems } from '../../src/lib/paginated-queries';
 import { ReviewedWorkflowControls } from '../../src/features/workflows/ReviewedWorkflowControls';
 import { ReviewedLifecyclePublicationControl } from '../../src/features/workflows/ReviewedLifecyclePublicationControl';
 import { ReviewedMessagePromptRecovery } from '../../src/features/workflows/ReviewedMessagePromptRecovery';
@@ -231,12 +232,7 @@ export function App() {
     refetchInterval: 5_000,
   });
   const context = contextQuery.data;
-  const offersQuery = useQuery({
-    queryKey: ['offers', context?.mint],
-    queryFn: ({ signal }) => listOpenOffers(context!.mint, signal),
-    enabled: Boolean(context?.mint),
-    refetchInterval: 15_000,
-  });
+  const offersQuery = useInfiniteQuery(openOffersQueryOptions(context?.mint));
   const protocolConfigQuery = useQuery({
     queryKey: ['protocol-config'],
     queryFn: ({ signal }) => getProtocolConfig(signal),
@@ -273,9 +269,13 @@ export function App() {
     retry: false,
   });
 
+  const loadedOffers = useMemo(
+    () => uniquePageItems(offersQuery.data?.pages, (offer) => offer.offerHash),
+    [offersQuery.data?.pages],
+  );
   const rankedOffers = useMemo(
-    () => rankReviewableOffers(offersQuery.data?.items ?? [], context?.mint ?? '', nowUnix),
-    [context?.mint, nowUnix, offersQuery.data?.items],
+    () => rankReviewableOffers(loadedOffers, context?.mint ?? '', nowUnix),
+    [context?.mint, nowUnix, loadedOffers],
   );
   const bestOfferHash = rankedOffers[0]?.offerHash;
 
@@ -498,7 +498,7 @@ export function App() {
                   <h2 className="text-sm font-semibold">Open offers</h2>
                   <p className="mt-0.5 text-xs text-slate-500">Exact mint only</p>
                 </div>
-                <Badge>{offersQuery.data?.items.length ?? 0}</Badge>
+                <Badge>{rankedOffers.length} reviewable</Badge>
               </div>
               {rankedOffers.length > 0 ? (
                 <p className="text-xs leading-relaxed text-slate-500">
@@ -509,17 +509,17 @@ export function App() {
               {offersQuery.isLoading ? (
                 <EmptySection>Loading offers without a wallet…</EmptySection>
               ) : null}
-              {offersQuery.isError ? (
+              {offersQuery.isError && !offersQuery.data ? (
                 <EmptySection>
                   Offers are temporarily unavailable. The page asset remains read only.
                 </EmptySection>
               ) : null}
-              {offersQuery.data?.items.length === 0 ? (
+              {offersQuery.data && loadedOffers.length === 0 ? (
                 <EmptySection>No open offers for this exact mint.</EmptySection>
               ) : null}
-              {(offersQuery.data?.items.length ?? 0) > 0 && rankedOffers.length === 0 ? (
+              {loadedOffers.length > 0 && rankedOffers.length === 0 ? (
                 <EmptySection>
-                  No currently valid, unexpired exact-mint offer is reviewable.
+                  No currently valid, unexpired exact-mint offer is reviewable in the loaded offers.
                 </EmptySection>
               ) : null}
               {rankedOffers.map((offer) => (
@@ -534,6 +534,13 @@ export function App() {
                   onReview={() => setSelectedOfferHash(offer.offerHash)}
                 />
               ))}
+              {offersQuery.data ? (
+                <PaginationControls
+                  count={loadedOffers.length}
+                  label="offers"
+                  query={offersQuery}
+                />
+              ) : null}
 
               {selectedOfferHash ? (
                 <Card className="space-y-4 border-cyan-300/20">

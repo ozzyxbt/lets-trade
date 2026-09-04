@@ -1,15 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import {
-  getProtocolConfig,
-  listAllowlistedAssets,
-  type ProtocolConfigResponse,
-  type WalletAsset,
-} from '../../lib/api';
+import { PaginationControls } from '../../components/ui/PaginationControls';
+import { getProtocolConfig, type ProtocolConfigResponse, type WalletAsset } from '../../lib/api';
+import { allowlistedAssetsQueryOptions, uniquePageItems } from '../../lib/paginated-queries';
 import { expiryFromTtl, parseOptionalTokenAmount, retainWithinCodePointLimit } from './amount';
 import {
   loadFinalizedComposerState,
@@ -202,11 +199,7 @@ export function OfferComposer({
     queryFn: ({ signal }) => getProtocolConfig(signal),
     staleTime: 30_000,
   });
-  const assetsQuery = useQuery({
-    queryKey: ['allowlisted-assets', maker],
-    queryFn: ({ signal }) => listAllowlistedAssets(maker, signal),
-    staleTime: 15_000,
-  });
+  const assetsQuery = useInfiniteQuery(allowlistedAssetsQueryOptions(maker));
   const rpcUrl = import.meta.env.WXT_PUBLIC_SOLANA_RPC_HTTP;
   const usdcDecimalsQuery = useQuery({
     queryKey: ['configured-usdc-decimals', configQuery.data?.usdcMint],
@@ -217,14 +210,14 @@ export function OfferComposer({
   });
   const candidates = useMemo(
     () =>
-      (assetsQuery.data?.items ?? []).filter(
+      uniquePageItems(assetsQuery.data?.pages, (asset) => asset.mint).filter(
         (asset) =>
           asset.mint !== context.mint &&
           asset.standard === 'metaplex_nft' &&
           asset.tokenProgram === CLASSIC_TOKEN_PROGRAM &&
           asset.allowlisted,
       ),
-    [assetsQuery.data?.items, context.mint],
+    [assetsQuery.data?.pages, context.mint],
   );
 
   useEffect(() => {
@@ -349,10 +342,15 @@ export function OfferComposer({
           </div>
           {assetsQuery.isLoading ? (
             <p className="text-xs text-slate-500">Loading asset candidates…</p>
+          ) : assetsQuery.isError && !assetsQuery.data ? (
+            <p role="alert" className="text-xs text-red-200">
+              Asset candidates are temporarily unavailable.
+            </p>
           ) : candidates.length === 0 ? (
             <p className="rounded-xl border border-white/8 p-3 text-xs text-slate-500">
-              No classic, allowlisted asset candidate is available. Cash-only creation is not
-              exposed by the Desk MVP composer.
+              {assetsQuery.hasNextPage
+                ? 'No eligible NFT in the loaded assets. Load more assets to continue searching.'
+                : 'No classic, allowlisted asset candidate is available. Cash-only creation is not exposed by the Desk MVP composer.'}
             </p>
           ) : (
             <div className="space-y-2">
@@ -380,6 +378,15 @@ export function OfferComposer({
               })}
             </div>
           )}
+          {assetsQuery.data ? (
+            <div className="mt-3">
+              <PaginationControls
+                count={candidates.length}
+                label="candidates"
+                query={assetsQuery}
+              />
+            </div>
+          ) : null}
           <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
             These are discovery candidates only. Every selected source and allowlist entry is
             independently re-read from finalized Solana RPC before review.
