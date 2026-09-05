@@ -1,6 +1,6 @@
 # Extension MVP TODO
 
-Status: current working-tree checkpoint, 2026-09-04. A checked item means the
+Status: current working-tree checkpoint, 2026-09-05. A checked item means the
 named implementation or narrowly scoped local evidence exists; it does not mean
 the extension is release-ready or deployed.
 
@@ -19,6 +19,11 @@ the extension is release-ready or deployed.
       adapter-specific evidence and safe failure.
 - [x] Render wallet-disconnected, read-only offer, inbox, cancellation-review,
       and owned-asset surfaces.
+- [x] Invalidate pending marketplace lookups on navigation, unresolved detection,
+      or a newer candidate; stale RPC successes and failures cannot replace the
+      current context.
+- [x] Expose cursor pagination for offers, inbox, and owned-asset/composer lists
+      with explicit loading/retry and loaded-count labels.
 - [x] Build canonical composer drafts with exact decimal-to-`u64` conversion,
       chain-time expiry, CSPRNG salt, bounded note, deterministic ordering, and
       the 1–2 NFT plus optional USDC product rule.
@@ -37,6 +42,9 @@ the extension is release-ready or deployed.
       rechecks, and terminal idempotency.
 - [x] Establish canonical/program, API/database, Solana-client, and indexer
       foundations for offer validation and chain-derived lifecycle projection.
+- [x] Coordinate offer insertion with indexed events and replay stored finalized
+      receipt/maker-nonce evidence so either arrival order preserves the correct
+      offer status.
 - [x] Select and test the default-off trusted-channel scaffold: exact HTTPS
       external-connect origin, one-shot capability/request digest, exact Chrome
       tab/two-document/top-frame binding, durable secret-fragment redemption,
@@ -148,10 +156,13 @@ the extension is release-ready or deployed.
       restart/crash/session-restore/BFCache and the remaining
       [ADR A12](adr/A12-trusted-wallet-transport.md) hostile-page plus real
       Chrome/Brave wallet E2E evidence before enabling either immutable flag.
+      Preserve extension/signer schema compatibility: a deployed schema change
+      requires atomic rollout or a new wire version.
 - [ ] Complete and activate the signed maker flow: trusted wallet confirmation,
       durable draft/step discovery after side-panel or browser restart, real
       ALT/approval submission, exact offer signature, ambiguous API recovery,
-      and end-to-end indexer convergence.
+      expired-transaction rebuild without losing the draft/frozen ALT, and
+      end-to-end indexer convergence.
 - [ ] Complete and activate the signed accept flow: trusted wallet confirmation,
       real exact-byte simulation/sign/send, finalized reconciliation, and
       restart-safe lifecycle/API convergence.
@@ -161,6 +172,10 @@ the extension is release-ready or deployed.
 - [ ] Pass a real extension-path browser-wallet/local-validator E2E covering
       create, ALT lifecycle, publish, accept, cancel, failure recovery, and
       indexer convergence. The existing native harness is not this browser E2E.
+- [ ] Connect live owned-asset/current-owner ingestion and a bounded open-offer
+      expiry, balance, and delegation reconciliation loop to the runtime.
+- [ ] Run the native economic regression matrix in CI, including verified
+      collection acceptance/rejection and failure inside settlement transfers.
 
 ## P1 — verified devnet demo
 
@@ -170,6 +185,8 @@ the extension is release-ready or deployed.
       correlation. Its output is observation evidence only; it neither deploys
       nor proves deployment history, issuer provenance, wallet settlement, or
       release readiness.
+- [x] Preserve complete API/RPC endpoint paths during packaging while limiting
+      permissions/CSP to their origins; require Chrome 116+ for sidePanel.open.
 - [ ] Deploy and verify the exact program/config/authority/allowlist build on
       devnet; record genesis, ProgramData's loader-reported last-change slot,
       actual deployment transaction/explorer evidence, reproducible artifact

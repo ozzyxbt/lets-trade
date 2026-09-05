@@ -1,10 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { listAllowlistedAssets, type WalletAsset } from '../../lib/api';
+import { PaginationControls } from '../../components/ui/PaginationControls';
+import type { WalletAsset } from '../../lib/api';
+import { allowlistedAssetsQueryOptions, uniquePageItems } from '../../lib/paginated-queries';
 
 function short(value: string): string {
   return value.length > 18 ? `${value.slice(0, 8)}…${value.slice(-8)}` : value;
@@ -31,12 +33,11 @@ export function MyAssetsPanel({
   economicActionsEnabled: boolean;
   walletChooser: ReactNode;
 }) {
-  const query = useQuery({
-    queryKey: ['allowlisted-assets', address],
-    queryFn: ({ signal }) => listAllowlistedAssets(address!, signal),
-    enabled: Boolean(address),
+  const query = useInfiniteQuery({
+    ...allowlistedAssetsQueryOptions(address),
     refetchInterval: 30_000,
   });
+  const assets = uniquePageItems(query.data?.pages, (asset) => asset.mint);
   return (
     <div className="space-y-4">
       {walletChooser}
@@ -44,16 +45,16 @@ export function MyAssetsPanel({
         <Card className="py-8 text-center text-sm text-slate-400">
           Loading public asset projection…
         </Card>
-      ) : query.isError ? (
+      ) : query.isError && !query.data ? (
         <Card className="py-8 text-center text-sm text-red-200">
           Assets are unavailable. Onchain selection remains disabled.
         </Card>
-      ) : query.data?.items.length === 0 ? (
+      ) : assets.length === 0 ? (
         <Card className="py-8 text-center text-sm text-slate-400">
           No allowlisted classic assets were indexed for this wallet.
         </Card>
       ) : (
-        query.data?.items.map((asset) => (
+        assets.map((asset) => (
           <Card key={asset.mint} className="space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -76,6 +77,9 @@ export function MyAssetsPanel({
           </Card>
         ))
       )}
+      {address && query.data ? (
+        <PaginationControls count={assets.length} label="assets" query={query} />
+      ) : null}
     </div>
   );
 }

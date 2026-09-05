@@ -119,7 +119,7 @@ export class MemoryDeskRepository implements DeskRepository {
   readonly #idempotency = new Map<string, IdempotencyRecord>();
   readonly #events = new Map<string, IndexedEventRecord>();
   readonly #cursors = new Map<string, ChainCursor>();
-  readonly #makerMinNonce = new Map<string, string>();
+  readonly #makerStates = new Map<string, { minNonce: string; slot: string | null }>();
   readonly #assets = new Map<string, StoredAsset>();
   readonly #preferences = new Map<string, StoredAssetPreference>();
   readonly #cancelObservations = new Map<string, StoredCancelObservation>();
@@ -135,7 +135,7 @@ export class MemoryDeskRepository implements DeskRepository {
       this.#assetValidationRecords.set(record.mint, { ...record });
     }
     for (const [maker, nonce] of Object.entries(options.makerMinNonces ?? {})) {
-      this.#makerMinNonce.set(maker, nonce);
+      this.#makerStates.set(maker, { minNonce: nonce, slot: null });
     }
     for (const asset of options.assets ?? []) this.#assets.set(asset.mint, { ...asset });
   }
@@ -206,13 +206,14 @@ export class MemoryDeskRepository implements DeskRepository {
       if (existingOffer === undefined) {
         this.#offers.set(offer.offerHash, offer);
         this.#creationFingerprints.set(offer.offerHash, idempotency.requestHash);
+        this.#replayOfferEvidence(offer);
       }
       this.#idempotency.set(idempotencyId, {
         ...idempotency,
         offerHash: offer.offerHash,
       });
       return {
-        offer: cloneOffer(offer),
+        offer: cloneOffer(this.#offers.get(offer.offerHash)!),
         replayed: existingOffer !== undefined,
         validationCheckedAt: idempotency.validationCheckedAt ?? offer.createdAt,
       };
@@ -465,7 +466,7 @@ export class MemoryDeskRepository implements DeskRepository {
   }
 
   public async getMakerMinNonce(maker: string): Promise<string> {
-    return this.#makerMinNonce.get(maker) ?? '0';
+    return this.#makerStates.get(maker)?.minNonce ?? '0';
   }
 
   public async projectOfferStatus(projection: OfferStatusProjection): Promise<boolean> {
@@ -536,12 +537,42 @@ export class MemoryDeskRepository implements DeskRepository {
 
     const result: ApplyIndexedEventResult = existing === undefined ? 'applied' : 'upgraded';
     this.#events.set(key, { event: { ...event } });
-    if (!event.programIdVerified) return result;
+    this.#applyProjection(event);
+    return result;
+  }
+
+  #replayOfferEvidence(offer: StoredOffer): void {
+    const events = [...this.#events.values()]
+      .map(({ event }) => event)
+      .filter((event) => 'offerHash' in event && event.offerHash === offer.offerHash)
+      .sort((left, right) => {
+        if (left.slot !== right.slot) return BigInt(left.slot) < BigInt(right.slot) ? -1 : 1;
+        return (
+          left.txSignature.localeCompare(right.txSignature) ||
+          left.instructionIndex - right.instructionIndex ||
+          left.eventIndex - right.eventIndex
+        );
+      });
+    for (const event of events) this.#applyProjection(event);
+    const makerState = this.#makerStates.get(offer.maker);
+    if (makerState !== undefined && BigInt(offer.nonce) < BigInt(makerState.minNonce)) {
+      this.#projectOfferStatus({
+        offerHash: offer.offerHash,
+        status: 'cancelled',
+        reason: 'maker_min_nonce_advanced',
+        slot: makerState.slot,
+        commitment: 'finalized',
+      });
+    }
+  }
+
+  #applyProjection(event: IndexedChainEvent): void {
+    if (!event.programIdVerified) return;
 
     switch (event.kind) {
       case 'offer_settled_v1': {
         const offer = this.#offers.get(event.offerHash);
-        if (offer === undefined) return result;
+        if (offer === undefined) return;
         if (event.commitment === 'finalized' && event.fillReceiptVerified) {
           this.#offers.set(event.offerHash, {
             ...offer,
@@ -568,7 +599,7 @@ export class MemoryDeskRepository implements DeskRepository {
             });
           }
         }
-        return result;
+        return;
       }
       case 'offer_cancelled_v1':
         if (
@@ -584,17 +615,19 @@ export class MemoryDeskRepository implements DeskRepository {
             commitment: event.commitment,
           });
         }
-        return result;
+        return;
       case 'maker_state_initialized_v1':
         if (event.commitment === 'finalized' && event.makerStateVerified) {
-          if (!this.#makerMinNonce.has(event.maker)) this.#makerMinNonce.set(event.maker, '0');
+          if (!this.#makerStates.has(event.maker)) {
+            this.#makerStates.set(event.maker, { minNonce: '0', slot: event.slot });
+          }
         }
-        return result;
+        return;
       case 'maker_min_nonce_advanced_v1':
         if (event.commitment === 'finalized' && event.makerStateVerified) {
-          const previous = this.#makerMinNonce.get(event.maker);
-          if (previous === undefined || BigInt(event.minNonce) > BigInt(previous)) {
-            this.#makerMinNonce.set(event.maker, event.minNonce);
+          const previous = this.#makerStates.get(event.maker);
+          if (previous === undefined || BigInt(event.minNonce) > BigInt(previous.minNonce)) {
+            this.#makerStates.set(event.maker, { minNonce: event.minNonce, slot: event.slot });
             for (const offer of this.#offers.values()) {
               if (
                 offer.maker === event.maker &&
@@ -612,11 +645,11 @@ export class MemoryDeskRepository implements DeskRepository {
             }
           }
         }
-        return result;
+        return;
       case 'allowlist_updated_v1':
       case 'protocol_initialized_v1':
       case 'protocol_pause_changed_v1':
-        return result;
+        return;
     }
   }
 

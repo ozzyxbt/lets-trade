@@ -56,6 +56,7 @@ type MockServices = {
     requestedPrivateNetwork: string | null;
   }>;
   rpcRequests: RpcObservation[];
+  pauseNextRpc(address: string): { requested: Promise<void>; release(): void };
 };
 
 type ExtensionWorkerFixtures = {
@@ -219,7 +220,24 @@ export const test = base.extend<Record<never, never>, ExtensionWorkerFixtures>({
 
   mockServices: [
     async ({ browserName: _playwrightBrowserName }, use) => {
-      const observations: MockServices = { apiRequests: [], rpcRequests: [] };
+      const heldRequests: Array<{
+        address: string;
+        requested(): void;
+        released: Promise<void>;
+        release(): void;
+      }> = [];
+      const observations: MockServices = {
+        apiRequests: [],
+        rpcRequests: [],
+        pauseNextRpc(address) {
+          let requested!: () => void;
+          let release!: () => void;
+          const requestObserved = new Promise<void>((resolve) => (requested = resolve));
+          const released = new Promise<void>((resolve) => (release = resolve));
+          heldRequests.push({ address, requested, released, release });
+          return { requested: requestObserved, release };
+        },
+      };
       const apiServer = createServer((request, response) => {
         const requestedPrivateNetwork = request.headers['access-control-request-private-network'];
         observations.apiRequests.push({
@@ -239,7 +257,7 @@ export const test = base.extend<Record<never, never>, ExtensionWorkerFixtures>({
       const rpcServer = createServer((request, response) => {
         if (handleOptions(request, response)) return;
         void readJsonBody(request)
-          .then((raw) => {
+          .then(async (raw) => {
             const body = raw as {
               id?: unknown;
               method?: unknown;
@@ -248,6 +266,12 @@ export const test = base.extend<Record<never, never>, ExtensionWorkerFixtures>({
             const method = typeof body?.method === 'string' ? body.method : null;
             const address = typeof body?.params?.[0] === 'string' ? body.params[0] : null;
             observations.rpcRequests.push({ method, address });
+            const heldIndex = heldRequests.findIndex((held) => held.address === address);
+            if (heldIndex !== -1) {
+              const held = heldRequests.splice(heldIndex, 1)[0]!;
+              held.requested();
+              await held.released;
+            }
             sendJson(response, 200, {
               jsonrpc: '2.0',
               id: body?.id ?? null,
@@ -262,6 +286,7 @@ export const test = base.extend<Record<never, never>, ExtensionWorkerFixtures>({
         await listen(rpcServer, 8899);
         await use(observations);
       } finally {
+        for (const held of heldRequests) held.release();
         await Promise.all([
           apiServer.listening ? close(apiServer) : Promise.resolve(),
           rpcServer.listening ? close(rpcServer) : Promise.resolve(),

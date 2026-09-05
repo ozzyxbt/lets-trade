@@ -1,9 +1,11 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { listInbox, type InboxItem } from '../../lib/api';
+import { PaginationControls } from '../../components/ui/PaginationControls';
+import type { InboxItem } from '../../lib/api';
+import { inboxQueryOptions, uniquePageItems } from '../../lib/paginated-queries';
 
 function short(value: string): string {
   return value.length > 18 ? `${value.slice(0, 8)}…${value.slice(-8)}` : value;
@@ -43,12 +45,8 @@ export function InboxPanel({
   economicActionsEnabled: boolean;
   onReviewCancel?(item: InboxItem): void;
 }) {
-  const query = useQuery({
-    queryKey: ['wallet-inbox', address],
-    queryFn: ({ signal }) => listInbox(address!, signal),
-    enabled: Boolean(address),
-    refetchInterval: 15_000,
-  });
+  const query = useInfiniteQuery(inboxQueryOptions(address));
+  const items = uniquePageItems(query.data?.pages, (item) => `${item.direction}:${item.offerHash}`);
   if (!address) {
     return (
       <Card className="py-8 text-center text-sm text-slate-400">
@@ -59,19 +57,19 @@ export function InboxPanel({
   if (query.isLoading) {
     return <Card className="py-8 text-center text-sm text-slate-400">Loading inbox…</Card>;
   }
-  if (query.isError) {
+  if (query.isError && !query.data) {
     return (
       <Card className="py-8 text-center text-sm text-red-200">
         Inbox is temporarily unavailable. No lifecycle action is enabled.
       </Card>
     );
   }
-  if (query.data?.items.length === 0) {
-    return <Card className="py-8 text-center text-sm text-slate-400">No offers yet.</Card>;
-  }
   return (
     <div className="space-y-3">
-      {query.data?.items.map((item) => (
+      {items.length === 0 ? (
+        <Card className="py-8 text-center text-sm text-slate-400">No offers yet.</Card>
+      ) : null}
+      {items.map((item) => (
         <Card key={`${item.direction}:${item.offerHash}`} className="space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -104,6 +102,7 @@ export function InboxPanel({
           ) : null}
         </Card>
       ))}
+      {query.data ? <PaginationControls count={items.length} label="offers" query={query} /> : null}
     </div>
   );
 }

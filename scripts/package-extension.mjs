@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+import { parseExtensionEndpoint } from './extension-endpoint.mjs';
+
 const PLACEHOLDER_PROGRAM_ID = '7b65PDRrqdsUuuAfcyBytzRUEVWae8kegi5Fyp1qJx6j';
 const MARKETPLACE_PATTERNS = new Set([
   'https://collectorcrypt.com/*',
@@ -81,19 +83,7 @@ function decodeBase58Length(value) {
 }
 
 function publicUrl(name, fallback, target) {
-  const raw = process.env[name] || fallback;
-  if (!raw) fail(`${name} is required for ${target}`);
-  const url = new URL(raw);
-  if (url.username || url.password || url.hostname.includes('*') || url.search || url.hash) {
-    fail(`${name} must not contain credentials, query parameters, or a fragment`);
-  }
-  if (target === 'devnet' && url.protocol !== 'https:') {
-    fail(`${name} must use HTTPS for devnet packaging`);
-  }
-  if (target === 'localnet' && !['http:', 'https:'].includes(url.protocol)) {
-    fail(`${name} must use HTTP(S)`);
-  }
-  return url.origin;
+  return parseExtensionEndpoint(name, process.env[name] || fallback, target);
 }
 
 function optionalTrustedSignerOrigin() {
@@ -137,12 +127,12 @@ function sha256(path) {
 
 const target = parseTarget();
 const root = resolve(import.meta.dirname, '..');
-const apiOrigin = publicUrl(
+const { endpoint: apiEndpoint, origin: apiOrigin } = publicUrl(
   'WXT_PUBLIC_API_URL',
   target === 'localnet' ? 'http://127.0.0.1:8787' : undefined,
   target,
 );
-const rpcOrigin = publicUrl(
+const { endpoint: rpcEndpoint, origin: rpcOrigin } = publicUrl(
   'WXT_PUBLIC_SOLANA_RPC_HTTP',
   target === 'localnet' ? 'http://127.0.0.1:8899' : undefined,
   target,
@@ -168,9 +158,9 @@ const build = spawnSync(process.execPath, [packageManager, '--filter', '@desk/ex
   stdio: 'inherit',
   env: {
     ...process.env,
-    WXT_PUBLIC_API_URL: apiOrigin,
+    WXT_PUBLIC_API_URL: apiEndpoint,
     WXT_PUBLIC_SOLANA_CLUSTER: target,
-    WXT_PUBLIC_SOLANA_RPC_HTTP: rpcOrigin,
+    WXT_PUBLIC_SOLANA_RPC_HTTP: rpcEndpoint,
     WXT_PUBLIC_PROGRAM_ID: programId,
   },
 });
@@ -189,8 +179,8 @@ for (const path of walkFiles(outputRoot)) {
 
 const manifest = JSON.parse(readFileSync(resolve(outputRoot, 'manifest.json'), 'utf8'));
 if (manifest.manifest_version !== 3) fail('manifest is not MV3');
-if (manifest.minimum_chrome_version !== '106') {
-  fail('minimum Chrome version must preserve document-bound signer sender fields');
+if (manifest.minimum_chrome_version !== '116') {
+  fail('minimum Chrome version must support sidePanel.open and document-bound signer fields');
 }
 const externalMatches = manifest.externally_connectable?.matches ?? [];
 if (trustedSignerOrigin === null) {

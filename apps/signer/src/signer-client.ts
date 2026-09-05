@@ -83,7 +83,7 @@ function isDevelopmentLoopback(origin: string): boolean {
 }
 
 /**
- * Callback-form web messaging preserves the extension's Chrome 106 floor.
+ * Callback-form web messaging works on the extension's Chrome 116+ baseline.
  * Promise-form web-page messaging was introduced later and is not assumed.
  */
 export function createChromeExternalMessageSender(

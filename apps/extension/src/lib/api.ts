@@ -49,9 +49,9 @@ export function deskApiClient(): DeskApiClient {
   return cachedClient.client;
 }
 
-export async function listOpenOffers(mint: string, signal?: AbortSignal) {
+export async function listOpenOffers(mint: string, signal?: AbortSignal, cursor?: string) {
   return deskApiClient().listOffers(
-    { mint, status: 'open' },
+    { mint, status: 'open', ...(cursor === undefined ? {} : { cursor }) },
     signal === undefined ? undefined : { signal },
   );
 }
@@ -64,16 +64,16 @@ export async function getProtocolConfig(signal?: AbortSignal) {
   return deskApiClient().config(signal === undefined ? undefined : { signal });
 }
 
-export async function listInbox(address: string, signal?: AbortSignal) {
+export async function listInbox(address: string, signal?: AbortSignal, cursor?: string) {
   return deskApiClient().listInbox(
-    { address, limit: 100 },
+    { address, limit: 100, ...(cursor === undefined ? {} : { cursor }) },
     signal === undefined ? undefined : { signal },
   );
 }
 
-export async function listAllowlistedAssets(owner: string, signal?: AbortSignal) {
+export async function listAllowlistedAssets(owner: string, signal?: AbortSignal, cursor?: string) {
   return deskApiClient().listAssets(
-    { owner, allowlisted: true, limit: 100 },
+    { owner, allowlisted: true, limit: 100, ...(cursor === undefined ? {} : { cursor }) },
     signal === undefined ? undefined : { signal },
   );
 }

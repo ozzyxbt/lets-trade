@@ -332,6 +332,7 @@ export const indexedChainEvents = pgTable(
       columns: [table.txSignature, table.instructionIndex, table.eventIndex],
     }),
     index('indexed_chain_events_slot_idx').on(table.slot),
+    index('indexed_chain_events_offer_hash_idx').on(sql`(${table.payloadJson} ->> 'offerHash')`),
     check(
       'indexed_chain_events_positions_nonnegative',
       sql`${table.instructionIndex} >= 0 and ${table.eventIndex} >= 0 and ${table.slot} >= 0 and ${table.slot} <= 18446744073709551615`,

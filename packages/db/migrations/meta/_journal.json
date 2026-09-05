@@ -29,6 +29,13 @@
       "when": 1787875200000,
       "tag": "0003_offer_lookup_table",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1788220800000,
+      "tag": "0004_offer_event_lookup",
+      "breakpoints": true
     }
   ]
 }
