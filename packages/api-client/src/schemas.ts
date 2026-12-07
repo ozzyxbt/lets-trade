@@ -84,7 +84,7 @@ export const ApiErrorEnvelopeSchema = z
         message: z.string(),
         retryable: z.boolean(),
         requestId: z.string().min(1),
-        details: z.record(z.unknown()),
+        details: z.record(z.string(), z.unknown()),
       })
       .strict(),
   })

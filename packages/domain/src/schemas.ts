@@ -98,11 +98,10 @@ function addOfferInvariantIssues(offer: InvariantOffer, context: z.RefinementCtx
 
   if (nftCount > MAX_CANONICAL_GIVE_NFTS) {
     context.addIssue({
-      code: z.ZodIssueCode.too_big,
-      type: 'array',
+      code: 'too_big',
+      origin: 'array',
       maximum: MAX_CANONICAL_GIVE_NFTS,
       inclusive: true,
-      exact: false,
       message: `At most ${MAX_CANONICAL_GIVE_NFTS} give NFTs can be encoded`,
       path: ['give'],
     });

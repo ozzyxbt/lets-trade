@@ -15,9 +15,15 @@
     "pnpm": "9.0.5"
   },
   "pnpm": {
+    "overrides": {
+      "ws@^7.0.0": "7.5.14",
+      "ws@^8.0.0": "8.23.1",
+      "fast-uri@^3.0.0": "3.1.9",
+      "fast-uri@^4.0.0": "4.2.4"
+    },
     "peerDependencyRules": {
       "allowedVersions": {
-        "ws@7.5.13>utf-8-validate": "6.0.6"
+        "ws@7.5.14>utf-8-validate": "6.0.6"
       }
     }
   },

@@ -98,11 +98,10 @@ export const ServerEnvironmentSchema = z
     }
     if (environment.MAX_GIVE_NFTS > 0xffff) {
       context.addIssue({
-        code: z.ZodIssueCode.too_big,
-        type: 'number',
+        code: 'too_big',
+        origin: 'number',
         maximum: 0xffff,
         inclusive: true,
-        exact: false,
         path: ['MAX_GIVE_NFTS'],
         message: 'MAX_GIVE_NFTS exceeds the canonical u16 layout',
       });
