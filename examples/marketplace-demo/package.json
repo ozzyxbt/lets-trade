@@ -1,0 +1,32 @@
+{
+  "name": "@desk/marketplace-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference TCG marketplace card detail page demonstrating @desk/sdk and @desk/widget integration",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --max-warnings=0 src",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@desk/api-client": "workspace:*",
+    "@desk/domain": "workspace:*",
+    "@desk/sdk": "workspace:*",
+    "@desk/widget": "workspace:*",
+    "@solana/web3.js": "1.98.4",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3",
+    "vite": "8.2.2",
+    "vitest": "4.1.9"
+  }
+}

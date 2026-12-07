@@ -118,7 +118,7 @@ export const offers = pgTable(
     ),
     check(
       'offers_marketplace_valid',
-      sql`${table.marketplace} is null or ${table.marketplace} in ('collector_crypt','phygitals')`,
+      sql`${table.marketplace} is null or ${table.marketplace} ~ '^[a-z0-9][a-z0-9_-]{0,63}$'`,
     ),
   ],
 );

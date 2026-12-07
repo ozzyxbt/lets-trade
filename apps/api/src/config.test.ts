@@ -20,6 +20,14 @@ describe('API runtime config', () => {
     expect(() => loadApiRuntimeConfig({ ...environment, MAX_GIVE_NFTS: '3' })).toThrow();
   });
 
+  it('loads marketplace CORS origins from ALLOWED_ORIGINS', () => {
+    const config = loadApiRuntimeConfig({
+      ...environment,
+      ALLOWED_ORIGINS: 'https://cards.example, http://localhost:5173',
+    });
+    expect(config.allowedOrigins).toEqual(['https://cards.example', 'http://localhost:5173']);
+  });
+
   it('fails startup if Token-2022 is enabled before its settlement capability ships', () => {
     expect(() =>
       loadApiRuntimeConfig({

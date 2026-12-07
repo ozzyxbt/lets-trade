@@ -857,4 +857,62 @@ describe('Fastify API v1', () => {
     expect(allowed.headers['access-control-allow-origin']).toBe('chrome-extension://unit-test');
     expect(allowed.headers['access-control-allow-methods']).toContain('PUT');
   });
+
+  it('filters GET /v1/assets strictly to verified collection contracts when collections param is provided', async () => {
+    const owner = wallet().address;
+    const collectionA = ADDRESS[1];
+    const collectionB = ADDRESS[2];
+    const server = createServer({
+      assets: [
+        {
+          mint: ADDRESS[3],
+          collectionMint: collectionA,
+          collectionVerified: true,
+          standard: 'metaplex_nft',
+          tokenProgram: TOKEN_PROGRAM,
+          metadataJson: null,
+          owner,
+          ownerSlot: '10',
+          capability: 'classic_spl',
+          allowlisted: true,
+          updatedAt: NOW.toISOString(),
+        },
+        {
+          mint: ADDRESS[4],
+          collectionMint: collectionB,
+          collectionVerified: true,
+          standard: 'metaplex_nft',
+          tokenProgram: TOKEN_PROGRAM,
+          metadataJson: null,
+          owner,
+          ownerSlot: '11',
+          capability: 'classic_spl',
+          allowlisted: true,
+          updatedAt: NOW.toISOString(),
+        },
+        {
+          mint: ADDRESS[5],
+          collectionMint: collectionA,
+          collectionVerified: false,
+          standard: 'metaplex_nft',
+          tokenProgram: TOKEN_PROGRAM,
+          metadataJson: null,
+          owner,
+          ownerSlot: '12',
+          capability: 'classic_spl',
+          allowlisted: true,
+          updatedAt: NOW.toISOString(),
+        },
+      ],
+    });
+
+    const filtered = await server.inject({
+      method: 'GET',
+      url: `/v1/assets?owner=${owner}&allowlisted=true&collections=${collectionA}`,
+    });
+    expect(filtered.statusCode).toBe(200);
+    expect(
+      (filtered.json() as { items: { mint: string }[] }).items.map((item) => item.mint),
+    ).toEqual([ADDRESS[3]]);
+  });
 });

@@ -1,7 +1,16 @@
 {
   "name": "@desk/ui",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Shared protocol disclosure copy and UI constants for Desk Swap",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ozzyxbt/lets-trade.git",
+    "directory": "packages/ui"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "files": [
     "dist"

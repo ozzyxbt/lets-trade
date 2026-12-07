@@ -77,6 +77,47 @@ describe('DeskApiClient', () => {
     );
   });
 
+  it('accepts arbitrary open-source marketplace slugs with HTTPS URLs and rejects HTTP URLs', async () => {
+    const response = listResponse();
+    const customMarketplaceResponse = {
+      ...response,
+      items: response.items.map((item) => ({
+        ...item,
+        presentation: {
+          note: 'Open marketplace swap',
+          marketplace: 'slab_exchange',
+          pageUrl: 'https://slab-exchange.example/cards/charizard-psa10',
+        },
+      })),
+    };
+    const client = new DeskApiClient({
+      baseUrl: 'https://api.example',
+      fetch: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(customMarketplaceResponse)),
+    });
+    const parsed = await client.listOffers({ mint: ADDRESS[1] });
+    expect(parsed.items[0]?.presentation.marketplace).toBe('slab_exchange');
+
+    const insecureClient = new DeskApiClient({
+      baseUrl: 'https://api.example',
+      fetch: vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          ...response,
+          items: response.items.map((item) => ({
+            ...item,
+            presentation: {
+              note: null,
+              marketplace: 'slab_exchange',
+              pageUrl: 'http://slab-exchange.example/cards/charizard',
+            },
+          })),
+        }),
+      ),
+    });
+    await expect(insecureClient.listOffers({ mint: ADDRESS[1] })).rejects.toBeInstanceOf(
+      DeskApiProtocolError,
+    );
+  });
+
   it('fails closed when a response attributes an arbitrary page URL to a marketplace', async () => {
     const response = listResponse();
     const maliciousResponse = {

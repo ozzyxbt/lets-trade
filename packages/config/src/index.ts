@@ -35,20 +35,16 @@ function commaSeparatedOrigins(value: string, context: z.RefinementCtx): string[
   for (const origin of origins) {
     try {
       const parsed = new URL(origin);
-      if (!['chrome-extension:', 'http:', 'https:'].includes(parsed.protocol)) {
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
         throw new Error('unsupported origin protocol');
       }
-      const normalizedOrigin =
-        parsed.protocol === 'chrome-extension:'
-          ? `${parsed.protocol}//${parsed.host}`
-          : parsed.origin;
-      if (normalizedOrigin !== origin || (parsed.pathname !== '' && parsed.pathname !== '/')) {
+      if (parsed.origin !== origin || (parsed.pathname !== '' && parsed.pathname !== '/')) {
         throw new Error('origin must not include a path');
       }
     } catch {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Invalid extension origin: ${origin}`,
+        message: `Invalid allowed origin: ${origin}`,
       });
       return z.NEVER;
     }
@@ -76,8 +72,7 @@ export const ServerEnvironmentSchema = z
     SOLANA_COMMITMENT: z.enum(['processed', 'confirmed', 'finalized']),
     SOLANA_FINALITY: z.enum(['confirmed', 'finalized']),
     API_PUBLIC_URL: z.string().url(),
-    EXTENSION_ALLOWED_ORIGINS: z.string().transform(commaSeparatedOrigins),
-    ENABLE_BROWSER_NOTIFICATIONS: z.enum(['true', 'false']).transform((value) => value === 'true'),
+    ALLOWED_ORIGINS: z.string().transform(commaSeparatedOrigins),
     MAX_GIVE_NFTS: PositiveIntegerSchema,
     MAX_OFFER_TTL_SECONDS: PositiveIntegerSchema,
     RATE_LIMIT_OFFERS_PER_IP_HOUR: PositiveIntegerSchema,
@@ -91,8 +86,6 @@ export const ServerEnvironmentSchema = z
     POSTGRES_USER: z.string().min(1).optional(),
     POSTGRES_PASSWORD: z.string().min(1).optional(),
     POSTGRES_PORT: PositivePortSchema.optional(),
-    COLLECTOR_CRYPT_HOSTS: z.string().optional(),
-    PHYGITALS_HOSTS: z.string().optional(),
   })
   .passthrough()
   .superRefine((environment, context) => {
@@ -116,26 +109,28 @@ export const ServerEnvironmentSchema = z
     }
   });
 
-export const ExtensionBuildEnvironmentSchema = z
+export const PublicEmbedEnvironmentSchema = z
   .object({
-    WXT_PUBLIC_API_URL: z.string().url(),
-    WXT_PUBLIC_SOLANA_CLUSTER: z.enum(['localnet', 'devnet']),
-    WXT_PUBLIC_SOLANA_RPC_HTTP: z.string().url(),
-    WXT_PUBLIC_PROGRAM_ID: SolanaAddressSchema,
-    WXT_PUBLIC_PRODUCT_NAME: z.string().trim().min(1).max(60).optional(),
-    ENABLE_BROWSER_NOTIFICATIONS: z.enum(['true', 'false']).optional(),
+    VITE_DESK_API_URL: z.string().url(),
+    VITE_DESK_SOLANA_CLUSTER: z.enum(['localnet', 'devnet']),
+    VITE_DESK_SOLANA_RPC_HTTP: z.string().url(),
+    VITE_DESK_PROGRAM_ID: SolanaAddressSchema,
+    VITE_DESK_MARKETPLACE: z
+      .string()
+      .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+      .optional(),
   })
   .passthrough();
 
 export type ServerEnvironment = z.output<typeof ServerEnvironmentSchema>;
-export type ExtensionBuildEnvironment = z.output<typeof ExtensionBuildEnvironmentSchema>;
+export type PublicEmbedEnvironment = z.output<typeof PublicEmbedEnvironmentSchema>;
 
 export function findPublicSecretNames(
   environment: Readonly<Record<string, string | undefined>>,
 ): string[] {
   return Object.keys(environment).filter(
     (name) =>
-      name.startsWith('WXT_PUBLIC_') &&
+      (name.startsWith('VITE_DESK_') || name.startsWith('NEXT_PUBLIC_DESK_')) &&
       SECRET_NAME_FRAGMENTS.some((fragment) => name.includes(fragment)),
   );
 }
@@ -150,14 +145,14 @@ export function parseServerEnvironment(
   return ServerEnvironmentSchema.parse(environment);
 }
 
-export function parseExtensionBuildEnvironment(
+export function parsePublicEmbedEnvironment(
   environment: Readonly<Record<string, string | undefined>>,
-): ExtensionBuildEnvironment {
+): PublicEmbedEnvironment {
   const leakedNames = findPublicSecretNames(environment);
   if (leakedNames.length > 0) {
     throw new Error(`Refusing public secret-like environment names: ${leakedNames.join(', ')}`);
   }
-  return ExtensionBuildEnvironmentSchema.parse(environment);
+  return PublicEmbedEnvironmentSchema.parse(environment);
 }
 
 export { NonNegativeIntegerSchema };

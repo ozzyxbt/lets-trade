@@ -75,7 +75,7 @@ export function loadApiRuntimeConfig(environment: NodeJS.ProcessEnv): ApiRuntime
     offerRateLimitPerMakerAssetHour: PositiveIntegerStringSchema.parse(
       environment.RATE_LIMIT_OFFERS_PER_MAKER_ASSET_HOUR ?? '10',
     ),
-    allowedOrigins: (environment.EXTENSION_ALLOWED_ORIGINS ?? '')
+    allowedOrigins: (environment.ALLOWED_ORIGINS ?? environment.EXTENSION_ALLOWED_ORIGINS ?? '')
       .split(',')
       .map((value) => value.trim())
       .filter((value) => value.length > 0),

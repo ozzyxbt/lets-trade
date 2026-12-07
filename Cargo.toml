@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-license = "UNLICENSED"
+license = "MIT"
 # The host toolchain is pinned to Rust 1.89 for Anchor IDL generation, while
 # Solana 2.3's SBF platform tools compile programs with Rust 1.84.
 rust-version = "1.84.0"

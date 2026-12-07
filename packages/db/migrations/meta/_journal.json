@@ -36,6 +36,13 @@
       "when": 1788220800000,
       "tag": "0004_offer_event_lookup",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795651200000,
+      "tag": "0005_open_marketplace_slug",
+      "breakpoints": true
     }
   ]
 }

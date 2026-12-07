@@ -191,10 +191,17 @@ export const OfferNoteSchema = z
     message: 'Note must contain at most 140 Unicode characters',
   });
 
+export const MarketplaceSlugSchema = z
+  .string()
+  .regex(
+    /^[a-z0-9][a-z0-9_-]{0,63}$/,
+    'Marketplace identifier must be 1-64 lowercase alphanumeric, underscore, or hyphen characters',
+  );
+
 export const OfferPresentationSchema = z
   .object({
     note: OfferNoteSchema.optional(),
-    marketplace: z.enum(['collector_crypt', 'phygitals']).optional(),
+    marketplace: MarketplaceSlugSchema.optional(),
     pageUrl: z.string().url().optional(),
   })
   .strict();

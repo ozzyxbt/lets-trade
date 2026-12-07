@@ -1,7 +1,16 @@
 {
   "name": "@desk/domain",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
+  "description": "Browser-safe canonical V1 binary offer encoding, schemas, and state machine for Desk Swap",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ozzyxbt/lets-trade.git",
+    "directory": "packages/domain"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "files": [
     "dist",

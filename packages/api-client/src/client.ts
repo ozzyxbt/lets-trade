@@ -203,6 +203,7 @@ export class DeskApiClient {
     input: {
       readonly owner: string;
       readonly allowlisted?: boolean;
+      readonly collections?: readonly string[];
       readonly cursor?: string;
       readonly limit?: number;
     },
@@ -212,6 +213,7 @@ export class DeskApiClient {
       .object({
         owner: SolanaAddressSchema,
         allowlisted: z.boolean().optional(),
+        collections: z.array(SolanaAddressSchema).min(1).max(20).optional(),
         cursor: z.string().min(1).optional(),
         limit: z.number().int().min(1).max(100).optional(),
       })
@@ -220,6 +222,9 @@ export class DeskApiClient {
     const parameters = new URLSearchParams({ owner: query.owner });
     if (query.allowlisted !== undefined) {
       parameters.set('allowlisted', query.allowlisted ? 'true' : 'false');
+    }
+    if (query.collections !== undefined && query.collections.length > 0) {
+      parameters.set('collections', [...new Set(query.collections)].join(','));
     }
     if (query.cursor !== undefined) parameters.set('cursor', query.cursor);
     if (query.limit !== undefined) parameters.set('limit', query.limit.toString());

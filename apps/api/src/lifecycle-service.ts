@@ -136,6 +136,7 @@ export class LifecycleService {
   public async listAssets(input: {
     readonly owner: string;
     readonly allowlisted?: boolean;
+    readonly collections?: readonly string[];
     readonly cursor?: string;
     readonly limit: number;
   }) {
@@ -143,6 +144,7 @@ export class LifecycleService {
       owner: input.owner,
       limit: input.limit,
       ...(input.allowlisted === undefined ? {} : { allowlisted: input.allowlisted }),
+      ...(input.collections === undefined ? {} : { collections: input.collections }),
       ...(input.cursor === undefined ? {} : { cursor: decodeAssetCursor(input.cursor) }),
     });
     return {

@@ -514,6 +514,9 @@ export class PostgresDeskRepository implements DeskRepository {
     const rows = await this.#queryAssets({
       owner: query.owner,
       ...(query.allowlisted === undefined ? {} : { allowlisted: query.allowlisted }),
+      ...(query.collections === undefined || query.collections.length === 0
+        ? {}
+        : { collections: query.collections }),
       ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
       limit: query.limit + 1,
     });
@@ -531,9 +534,14 @@ export class PostgresDeskRepository implements DeskRepository {
     readonly mint?: string;
     readonly owner?: string;
     readonly allowlisted?: boolean;
+    readonly collections?: readonly string[];
     readonly cursor?: { readonly updatedAt: string; readonly mint: string };
     readonly limit: number;
   }): Promise<StoredAsset[]> {
+    const collections =
+      query.collections !== undefined && query.collections.length > 0
+        ? [...query.collections]
+        : null;
     const rows = await this.#sql<
       {
         readonly mint: string;
@@ -567,6 +575,10 @@ export class PostgresDeskRepository implements DeskRepository {
             coalesce(m.active and (m.capabilities & 1) = 1, false)
             or coalesce(c.active and (c.capabilities & 1) = 1, false)
           ) = ${query.allowlisted ?? null}
+        )
+        and (
+          ${collections}::text[] is null
+          or (a.collection_verified = true and a.collection_mint = any(${collections}::text[]))
         )
         and (
           ${query.cursor?.updatedAt ?? null}::timestamptz is null
@@ -944,7 +956,7 @@ export class PostgresDeskRepository implements DeskRepository {
         settlementTxSignature: row.settlementTxSignature,
         note: row.note,
         marketplace:
-          row.marketplace === 'collector_crypt' || row.marketplace === 'phygitals'
+          row.marketplace !== null && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.marketplace)
             ? row.marketplace
             : null,
         pageUrl: row.pageUrl,

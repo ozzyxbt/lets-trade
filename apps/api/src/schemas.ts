@@ -1,4 +1,5 @@
 import {
+  MarketplaceSlugSchema,
   OfferNoteSchema,
   SolanaAddressSchema,
   base64ToBytes,
@@ -54,10 +55,8 @@ export const PlainTextOfferNoteSchema = OfferNoteSchema.refine(
   'Note must be plain text without markup delimiters or control characters',
 );
 
-const MarketplaceSchema = z.enum(['collector_crypt', 'phygitals']);
-const MARKETPLACE_ORIGINS: Readonly<
-  Record<z.infer<typeof MarketplaceSchema>, ReadonlySet<string>>
-> = {
+const MarketplaceSchema = MarketplaceSlugSchema;
+const KNOWN_MARKETPLACE_ORIGINS: Readonly<Record<string, ReadonlySet<string>>> = {
   collector_crypt: new Set(['https://collectorcrypt.com', 'https://www.collectorcrypt.com']),
   phygitals: new Set(['https://phygitals.com', 'https://www.phygitals.com']),
 };
@@ -79,8 +78,17 @@ const MarketplacePresentationSchema = z
       });
       return;
     }
-    const origin = new URL(presentation.pageUrl).origin;
-    if (!MARKETPLACE_ORIGINS[presentation.marketplace].has(origin)) {
+    const parsed = new URL(presentation.pageUrl);
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pageUrl'],
+        message: 'pageUrl must be an HTTPS URL without embedded credentials',
+      });
+      return;
+    }
+    const pinnedOrigins = KNOWN_MARKETPLACE_ORIGINS[presentation.marketplace];
+    if (pinnedOrigins !== undefined && !pinnedOrigins.has(parsed.origin)) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['pageUrl'],
@@ -233,6 +241,19 @@ export const InboxQuerySchema = z
   })
   .strict();
 
+const CollectionsQueryParamSchema = z
+  .string()
+  .min(32)
+  .max(1024)
+  .transform((value) =>
+    value
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0),
+  )
+  .pipe(z.array(SolanaAddressSchema).min(1).max(20))
+  .transform((addresses) => [...new Set(addresses)]);
+
 export const ListAssetsQuerySchema = z
   .object({
     owner: SolanaAddressSchema,
@@ -240,6 +261,7 @@ export const ListAssetsQuerySchema = z
       .enum(['true', 'false'])
       .transform((value) => value === 'true')
       .optional(),
+    collections: CollectionsQueryParamSchema.optional(),
     cursor: z.string().min(1).max(1024).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
   })

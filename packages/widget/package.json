@@ -1,0 +1,66 @@
+{
+  "name": "@desk/widget",
+  "version": "0.1.0",
+  "description": "Embeddable React hooks, drop-in swap panel, and Shadow-DOM Web Component for TCG marketplaces integrating Desk Swap",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ozzyxbt/lets-trade.git",
+    "directory": "packages/widget"
+  },
+  "keywords": [
+    "solana",
+    "tcg",
+    "collectibles",
+    "atomic-swap",
+    "react",
+    "web-component",
+    "widget",
+    "marketplace"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./element": {
+      "types": "./dist/element.d.ts",
+      "import": "./dist/element.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "eslint --max-warnings=0 src",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0 <20.0.0",
+    "react-dom": ">=18.0.0 <20.0.0"
+  },
+  "dependencies": {
+    "@desk/api-client": "workspace:*",
+    "@desk/domain": "workspace:*",
+    "@desk/sdk": "workspace:*",
+    "@desk/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "jsdom": "30.0.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}

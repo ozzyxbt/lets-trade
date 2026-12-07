@@ -1,5 +1,6 @@
 import {
   I64DecimalStringSchema,
+  MarketplaceSlugSchema,
   OfferNoteSchema,
   PositiveU64DecimalStringSchema,
   SolanaAddressSchema,
@@ -34,17 +35,15 @@ const CanonicalSignatureBase58Schema = z
     }
   }, 'Expected a canonical base58 64-byte signature');
 
-const MarketplaceSchema = z.enum(['collector_crypt', 'phygitals']);
-const MARKETPLACE_ORIGINS: Readonly<
-  Record<z.infer<typeof MarketplaceSchema>, ReadonlySet<string>>
-> = {
+const MarketplaceSchema = MarketplaceSlugSchema;
+const KNOWN_MARKETPLACE_ORIGINS: Readonly<Record<string, ReadonlySet<string>>> = {
   collector_crypt: new Set(['https://collectorcrypt.com', 'https://www.collectorcrypt.com']),
   phygitals: new Set(['https://phygitals.com', 'https://www.phygitals.com']),
 };
 
 function validateMarketplacePageUrl(
   presentation: {
-    marketplace?: 'collector_crypt' | 'phygitals' | null | undefined;
+    marketplace?: string | null | undefined;
     pageUrl?: string | null | undefined;
   },
   context: z.RefinementCtx,
@@ -58,7 +57,17 @@ function validateMarketplacePageUrl(
     });
     return;
   }
-  if (!MARKETPLACE_ORIGINS[presentation.marketplace].has(new URL(presentation.pageUrl).origin)) {
+  const parsed = new URL(presentation.pageUrl);
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['pageUrl'],
+      message: 'pageUrl must be an HTTPS URL without embedded credentials',
+    });
+    return;
+  }
+  const pinnedOrigins = KNOWN_MARKETPLACE_ORIGINS[presentation.marketplace];
+  if (pinnedOrigins !== undefined && !pinnedOrigins.has(parsed.origin)) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['pageUrl'],
@@ -340,6 +349,10 @@ export const AssetPreferencesResponseSchema = z
   .object({ items: z.array(AssetPreferenceResponseSchema) })
   .strict();
 
+export type OfferStatus = z.infer<typeof OfferStatusSchema>;
+export type LookupTableSnapshot = z.infer<typeof LookupTableSnapshotSchema>;
+export type InboxItem = z.infer<typeof InboxItemSchema>;
+export type AssetItem = z.infer<typeof AssetSchema>;
 export type ProtocolConfigResponse = z.infer<typeof ProtocolConfigResponseSchema>;
 export type OfferListItem = z.infer<typeof OfferListItemSchema>;
 export type OfferListResponse = z.infer<typeof OfferListResponseSchema>;

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   findPublicSecretNames,
-  parseExtensionBuildEnvironment,
+  parsePublicEmbedEnvironment,
   parseServerEnvironment,
 } from './index.js';
 
@@ -23,9 +23,8 @@ function validServerEnvironment(): Record<string, string> {
     SOLANA_COMMITMENT: 'confirmed',
     SOLANA_FINALITY: 'finalized',
     API_PUBLIC_URL: 'http://127.0.0.1:8787',
-    EXTENSION_ALLOWED_ORIGINS: 'chrome-extension://abcdefghijklmnop',
-    ENABLE_BROWSER_NOTIFICATIONS: 'false',
-    MAX_GIVE_NFTS: '4',
+    ALLOWED_ORIGINS: 'https://cards.example,http://127.0.0.1:5173',
+    MAX_GIVE_NFTS: '2',
     MAX_OFFER_TTL_SECONDS: '259200',
     RATE_LIMIT_OFFERS_PER_IP_HOUR: '120',
     RATE_LIMIT_OFFERS_PER_MAKER_HOUR: '30',
@@ -35,12 +34,11 @@ function validServerEnvironment(): Record<string, string> {
 }
 
 describe('environment validation', () => {
-  it('normalizes exact numeric and origin boundaries', () => {
+  it('normalizes exact numeric and marketplace origin boundaries', () => {
     expect(parseServerEnvironment(validServerEnvironment())).toMatchObject({
       PORT: 8787,
-      MAX_GIVE_NFTS: 4,
-      ENABLE_BROWSER_NOTIFICATIONS: false,
-      EXTENSION_ALLOWED_ORIGINS: ['chrome-extension://abcdefghijklmnop'],
+      MAX_GIVE_NFTS: 2,
+      ALLOWED_ORIGINS: ['https://cards.example', 'http://127.0.0.1:5173'],
     });
   });
 
@@ -55,21 +53,22 @@ describe('environment validation', () => {
     ).toThrow();
   });
 
-  it('fails builds when a secret-like name has a public prefix', () => {
+  it('fails builds when a secret-like name has a public embed prefix', () => {
     expect(
       findPublicSecretNames({
-        WXT_PUBLIC_API_URL: 'https://api.example',
-        WXT_PUBLIC_RPC_WEBHOOK_SECRET: 'do-not-bundle',
+        VITE_DESK_API_URL: 'https://api.example',
+        VITE_DESK_RPC_WEBHOOK_SECRET: 'do-not-bundle',
+        NEXT_PUBLIC_DESK_ADMIN_KEYPAIR: '/tmp/key.json',
       }),
-    ).toEqual(['WXT_PUBLIC_RPC_WEBHOOK_SECRET']);
+    ).toEqual(['VITE_DESK_RPC_WEBHOOK_SECRET', 'NEXT_PUBLIC_DESK_ADMIN_KEYPAIR']);
 
     expect(() =>
-      parseExtensionBuildEnvironment({
-        WXT_PUBLIC_API_URL: 'https://api.example',
-        WXT_PUBLIC_SOLANA_CLUSTER: 'devnet',
-        WXT_PUBLIC_SOLANA_RPC_HTTP: 'https://rpc.example',
-        WXT_PUBLIC_PROGRAM_ID: address,
-        WXT_PUBLIC_ADMIN_KEYPAIR: '/tmp/key.json',
+      parsePublicEmbedEnvironment({
+        VITE_DESK_API_URL: 'https://api.example',
+        VITE_DESK_SOLANA_CLUSTER: 'devnet',
+        VITE_DESK_SOLANA_RPC_HTTP: 'https://rpc.example',
+        VITE_DESK_PROGRAM_ID: address,
+        VITE_DESK_ADMIN_KEYPAIR: '/tmp/key.json',
       }),
     ).toThrow(/public secret-like/);
   });

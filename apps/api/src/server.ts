@@ -267,6 +267,7 @@ export function buildApiServer(options: BuildApiServerOptions): FastifyInstance 
       owner: query.owner,
       limit: query.limit,
       ...(query.allowlisted === undefined ? {} : { allowlisted: query.allowlisted }),
+      ...(query.collections === undefined ? {} : { collections: query.collections }),
       ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
     });
   });

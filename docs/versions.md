@@ -58,7 +58,7 @@ The normal `pnpm` Corepack shim still fails inside this managed sandbox while
 opening Corepack's user-cache metadata. The cached executable used successfully is:
 
 ```text
-/Users/ozansen/.cache/node/corepack/v1/pnpm/9.0.5/bin/pnpm.cjs
+/home/<user>/.cache/node/corepack/v1/pnpm/9.0.5/bin/pnpm.cjs
 ```
 
 Invoke it as `node <path>`. This absolute path is host-specific and is not an

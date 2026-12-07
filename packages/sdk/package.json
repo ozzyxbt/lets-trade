@@ -1,0 +1,53 @@
+{
+  "name": "@desk/sdk",
+  "version": "0.1.0",
+  "description": "Framework-agnostic TypeScript SDK for embedding Desk Swap atomic Solana collectible swaps into TCG marketplaces",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ozzyxbt/lets-trade.git",
+    "directory": "packages/sdk"
+  },
+  "keywords": [
+    "solana",
+    "tcg",
+    "collectibles",
+    "nft",
+    "atomic-swap",
+    "marketplace",
+    "sdk"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "eslint --max-warnings=0 src",
+    "test": "vitest run src",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@desk/api-client": "workspace:*",
+    "@desk/domain": "workspace:*",
+    "@desk/solana-client": "workspace:*",
+    "@desk/ui": "workspace:*",
+    "@solana/web3.js": "1.98.4"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}

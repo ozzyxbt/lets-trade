@@ -114,7 +114,7 @@ const offerListItem = {
       properties: {
         note: { anyOf: [{ type: 'string', maxLength: 140 }, { type: 'null' }] },
         marketplace: {
-          anyOf: [{ enum: ['collector_crypt', 'phygitals'] }, { type: 'null' }],
+          anyOf: [{ type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,63}$' }, { type: 'null' }],
         },
         pageUrl: { anyOf: [{ type: 'string', format: 'uri' }, { type: 'null' }] },
       },
@@ -315,7 +315,7 @@ export const CREATE_OFFER_ROUTE_SCHEMA: FastifySchema = {
         additionalProperties: false,
         properties: {
           note: { type: 'string', maxLength: 140 },
-          marketplace: { enum: ['collector_crypt', 'phygitals'] },
+          marketplace: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,63}$' },
           pageUrl: { type: 'string', format: 'uri', maxLength: 2048 },
         },
       },
@@ -501,6 +501,7 @@ export const LIST_ASSETS_ROUTE_SCHEMA: FastifySchema = {
     properties: {
       owner: solanaAddress,
       allowlisted: { enum: ['true', 'false'] },
+      collections: { type: 'string', minLength: 32, maxLength: 1024 },
       cursor: { type: 'string', minLength: 1, maxLength: 1024 },
       limit: { type: 'integer', minimum: 1, maximum: 100 },
     },

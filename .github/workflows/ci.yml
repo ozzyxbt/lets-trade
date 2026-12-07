@@ -51,15 +51,6 @@ jobs:
       - name: Install exact dependencies without lifecycle scripts
         run: pnpm install --frozen-lockfile --ignore-scripts
 
-      # WXT resolves the extension's workspace packages during its postinstall
-      # prepare hook. A clean runner has no package dist/ trees yet, so build
-      # those prerequisites before replaying the deferred lifecycle scripts.
-      - name: Build extension workspace prerequisites
-        run: pnpm exec turbo run build --filter=@desk/extension^...
-
-      - name: Run deferred lifecycle scripts
-        run: pnpm --recursive rebuild --pending
-
       - name: Apply migrations to disposable PostgreSQL
         env:
           DATABASE_URL: postgresql://desk:desk@127.0.0.1:5432/desk_test
@@ -86,76 +77,8 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Enforce local extension packaging policy
-        run: pnpm package:extension:local
-
       - name: Audit production dependencies
         run: pnpm audit --prod --audit-level high
-
-      - name: Upload extension build
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: extension-build
-          path: apps/extension/.output/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
-
-  extension-e2e:
-    name: Unpacked extension browser smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-
-      - name: Activate pinned pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@9.0.5 --activate
-
-      - name: Install exact dependencies without lifecycle scripts
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      - name: Build extension workspace prerequisites
-        run: pnpm exec turbo run build --filter=@desk/extension^...
-
-      - name: Run deferred lifecycle scripts
-        run: pnpm --recursive rebuild --pending
-
-      - name: Build extension workspace dependencies
-        run: pnpm exec turbo run build --filter=@desk/extension
-
-      - name: Build inert signer shell
-        run: pnpm exec turbo run build --filter=@desk/signer
-
-      - name: Install pinned Chrome for Testing runtime
-        run: pnpm exec playwright install --with-deps chromium
-
-      - name: Exercise unpacked MV3 extension
-        run: xvfb-run --auto-servernum pnpm test:e2e:extension
-
-      - name: Exercise signer fragment hygiene
-        run: xvfb-run --auto-servernum pnpm test:e2e:signer
-
-      - name: Upload Playwright failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: extension-e2e-failure
-          path: |
-            apps/extension/test-results/
-            apps/extension/playwright-report/
-            apps/signer/test-results/
-            apps/signer/playwright-report/
-          if-no-files-found: warn
-          retention-days: 7
 
   program:
     name: Anchor program quality gates
@@ -191,9 +114,6 @@ jobs:
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit
 
-      # Clippy/tests with all features leave a large host-mounted target tree.
-      # Reclaim it before the two clean Anchor builds so runner disk pressure
-      # cannot turn deterministic artifact verification into an OS error 28.
       - name: Reclaim Rust target space
         run: |
           cargo clean

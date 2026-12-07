@@ -61,7 +61,7 @@ export type StoredOffer = {
   readonly statusCommitment: ChainCommitment | null;
   readonly settlementTxSignature: string | null;
   readonly note: string | null;
-  readonly marketplace: 'collector_crypt' | 'phygitals' | null;
+  readonly marketplace: string | null;
   readonly pageUrl: string | null;
   readonly lookupTable: StoredOfferLookupTable | null;
   readonly giveNfts: readonly StoredGiveNft[];
@@ -120,6 +120,7 @@ export type AssetCursor = { readonly updatedAt: string; readonly mint: string };
 export type ListAssetsQuery = {
   readonly owner: string;
   readonly allowlisted?: boolean;
+  readonly collections?: readonly string[];
   readonly cursor?: AssetCursor;
   readonly limit: number;
 };

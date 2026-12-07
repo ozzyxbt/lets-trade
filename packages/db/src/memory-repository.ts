@@ -345,11 +345,19 @@ export class MemoryDeskRepository implements DeskRepository {
   }
 
   public async listAssets(query: ListAssetsQuery): Promise<AssetPage> {
+    const collectionSet =
+      query.collections !== undefined && query.collections.length > 0
+        ? new Set(query.collections)
+        : null;
     const matching = [...this.#assets.values()]
       .filter(
         (asset) =>
           asset.owner === query.owner &&
           (query.allowlisted === undefined || asset.allowlisted === query.allowlisted) &&
+          (collectionSet === null ||
+            (asset.collectionVerified &&
+              asset.collectionMint !== null &&
+              collectionSet.has(asset.collectionMint))) &&
           (query.cursor === undefined || assetComesAfterCursor(asset, query.cursor)),
       )
       .sort(compareAssetOrder);

@@ -1,7 +1,16 @@
 {
   "name": "@desk/solana-client",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Deterministic PDA, Ed25519 envelope, frozen ALT, and v0 atomic swap transaction builders for Desk Swap",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ozzyxbt/lets-trade.git",
+    "directory": "packages/solana-client"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "files": [
     "dist"

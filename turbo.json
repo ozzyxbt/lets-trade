@@ -4,7 +4,7 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".output/**", ".wxt/**"]
+      "outputs": ["dist/**"]
     },
     "dev": {
       "cache": false,
